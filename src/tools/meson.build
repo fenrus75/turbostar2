@@ -1,3 +1,20 @@
+# Minimal VFS/task tool subset shared by standalone MCP servers (e.g. turbostar-verilog mcp)
+# and the full libtools target (avoiding duplicate compilation).
+tools_minimal_sources = files(
+  'manage_task/manage_task_entry.cpp',
+  'manage_task/manage_task_security.cpp',
+  'fs_read_lines/fs_read_lines_entry.cpp',
+  'fs_read_lines/fs_read_lines_security.cpp',
+  'fs_read_lines/fs_batch_read_entry.cpp',
+  'fs_read_lines/fs_batch_read_security.cpp',
+  # Backend for fs_batch_read type="symbol" (validator stays in tools_sources so fs_read_symbol isn't exposed separately)
+  'fs_read_symbol/fs_read_symbol_entry.cpp',
+  'fs_list_dir/fs_list_dir_entry.cpp',
+  'fs_list_dir/fs_list_dir_security.cpp',
+  'fs_grep_files/fs_grep_files_entry.cpp',
+  'fs_grep_files/fs_grep_files_security.cpp',
+)
+
 tools_sources = files(
   'agent_mark_episode/agent_mark_episode_entry.cpp',
   'agent_mark_episode/agent_mark_episode_security.cpp',
@@ -45,8 +62,6 @@ tools_sources = files(
   'crashdump_clear/crashdump_clear_security.cpp',
   'fs_file_size/fs_file_size_entry.cpp',
   'fs_file_size/fs_file_size_security.cpp',
-  'fs_list_dir/fs_list_dir_entry.cpp',
-  'fs_list_dir/fs_list_dir_security.cpp',
   'fs_glob/fs_glob_entry.cpp',
   'fs_glob/fs_glob_security.cpp',
   'fs_mkdir/fs_mkdir_entry.cpp',
@@ -85,13 +100,8 @@ tools_sources = files(
   'git_pull/git_pull_security.cpp',
   'git_push/git_push_entry.cpp',
   'git_push/git_push_security.cpp',
-  'fs_read_lines/fs_read_lines_entry.cpp',
-  'fs_read_lines/fs_read_lines_security.cpp',
-  'fs_read_lines/fs_batch_read_entry.cpp',
-  'fs_read_lines/fs_batch_read_security.cpp',
   'fs_file_codemap/fs_file_codemap_entry.cpp',
   'fs_file_codemap/fs_file_codemap_security.cpp',
-  'fs_read_symbol/fs_read_symbol_entry.cpp',
   'fs_read_symbol/fs_read_symbol_security.cpp',
   'fs_read_binary/fs_read_binary_entry.cpp',
   'fs_read_binary/fs_read_binary_security.cpp',
@@ -101,8 +111,6 @@ tools_sources = files(
   'activate_skill/activate_skill_security.cpp',
   'get_current_datetime/get_current_datetime_entry.cpp',
   'get_current_datetime/get_current_datetime_security.cpp',
-  'fs_grep_files/fs_grep_files_entry.cpp',
-  'fs_grep_files/fs_grep_files_security.cpp',
   'fs_regexp_lines/fs_regexp_lines_entry.cpp',
   'fs_regexp_lines/fs_regexp_lines_security.cpp',
   'fs_compile_info/fs_compile_info_entry.cpp',
@@ -170,8 +178,6 @@ tools_sources = files(
   'perform_code_review/perform_code_review_security.cpp',
   'fs_purge_tmp/fs_purge_tmp_entry.cpp',
   'fs_purge_tmp/fs_purge_tmp_security.cpp',
-  'manage_task/manage_task_entry.cpp',
-  'manage_task/manage_task_security.cpp',
   'agent_get_profile_summary/agent_get_profile_summary_entry.cpp',
   'agent_get_profile_summary/agent_get_profile_summary_security.cpp',
   'agent_get_profile_details/agent_get_profile_details_entry.cpp',

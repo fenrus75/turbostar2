@@ -18,9 +18,14 @@
 #include "plugins/verilog/vcd_signal_qualifier_validator.h"
 #include "agentlib/background_task_manager.h"
 #include "agentlib/interactions/action.h"
+#include "agentlib/skill_manager.h"
 #include "agentlib/tool_context.h"
+#include "event_logger.h"
 #include "fs_utils.h"
 #include "markdown_utils.h"
+#include "mcp/mcp_stdio_server.h"
+#include "plugins/verilog/verilog_tool_registration.h"
+#include "project_manager.h"
 
 #include <CLI11.hpp>
 #include <chrono>
@@ -498,7 +503,8 @@ int main(int argc, char **argv)
 		"    vcd-compare   Compare two VCD traces cycle-by-cycle for divergence\n"
 		"    vcd-trace     Trace a VCD signal back to its RTL driver and consumer lines\n"
 		"    vcd-labels    Register or list symbolic value labels for VCD signals\n"
-		"    vcd-qualifier Register or list validity qualifiers for VCD buses"
+		"    vcd-qualifier Register or list validity qualifiers for VCD buses\n"
+		"    mcp           Run standalone Verilog/FPGA MCP stdio server (JSON-RPC 2.0)"
 	};
 	app.require_subcommand(0, 1);
 
@@ -781,8 +787,85 @@ int main(int argc, char **argv)
 	sub_vcd_qual->add_flag("--clear", vqual_clear, "Clear qualifier for the specified signal (or all if omitted)");
 	sub_vcd_qual->add_flag("--local", vqual_local, "Save to '<vcd>.labels.json' instead of project-wide 'vcd_labels.json'");
 
+	// Subcommand: mcp (standalone Verilog/FPGA MCP JSON-RPC 2.0 stdio server)
+	auto *sub_mcp = app.add_subcommand("mcp", "Run standalone Verilog/FPGA MCP stdio server (JSON-RPC 2.0)");
+	std::string untrusted_mcp_identity;
+	std::string untrusted_mcp_project_dir;
+	sub_mcp->add_option("--identity,--mcp-identity", untrusted_mcp_identity,
+	                    "Override MCP tool parameter naming style ('turbostar', 'antigravity', 'copilot')");
+	sub_mcp->add_option("--project-dir,-C", untrusted_mcp_project_dir,
+	                    "Working directory for the RTL project (defaults to current working directory)");
+
 	CLI11_PARSE(app, argc, argv);
 	const bool framed_tables = !no_frames;
+
+	if (*sub_mcp) {
+		// In MCP stdio mode, stdout is strictly reserved for JSON-RPC 2.0 messages.
+		event_logger::get_instance().enable_stdout_logging(false);
+		verilog::fpga_project_settings::set_cli_mode(false);
+
+		if (!untrusted_mcp_project_dir.empty()) {
+			std::error_code dir_ec;
+			fs::path safe_dir = fs::weakly_canonical(untrusted_mcp_project_dir, dir_ec);
+			if (dir_ec || !fs::is_directory(safe_dir, dir_ec)) {
+				std::cerr << std::format("Error: Invalid --project-dir '{}'\n", untrusted_mcp_project_dir);
+				return 1;
+			}
+			fs::current_path(safe_dir, dir_ec);
+			if (dir_ec) {
+				std::cerr << std::format("Error: Failed to change directory to '{}': {}\n",
+				                         safe_dir.string(), dir_ec.message());
+				return 1;
+			}
+		}
+
+		project_manager::get_instance().initialize();
+		agentlib::skill_manager::get_instance().initialize();
+		verilog::register_all_verilog_tools();
+
+		agentlib::mcp_stdio_server server;
+		server.set_server_info("turbostar-verilog", "0.1.0");
+		server.set_instructions(verilog::get_verilog_mcp_instructions());
+		server.set_resources({
+			{"system://tool-families/verilog.md",
+			 "verilog-workflow-guide",
+			 "Verilog/SystemVerilog, FPGA timing, formal verification, and VCD workflow guide",
+			 "text/markdown"},
+			{"system://languages/systemverilog.md",
+			 "systemverilog-guidelines",
+			 "SystemVerilog RTL design, synthesis, and coding guidelines",
+			 "text/markdown"},
+			{"system://verilog/formal_template_props.sv",
+			 "formal-sequential-template",
+			 "Annotated starter template for sequential/FSM/handshake formal property modules",
+			 "text/x-systemverilog"},
+			{"system://verilog/formal_comb_template_props.sv",
+			 "formal-combinational-template",
+			 "Annotated starter template for combinational formal property modules (depth=1)",
+			 "text/x-systemverilog"},
+			{"system://tasks/index.md",
+			 "background-tasks-index",
+			 "Live index of active and recently completed background tasks",
+			 "text/markdown"},
+		});
+
+		if (untrusted_mcp_identity.empty()) {
+			if (const char *untrusted_env_id = std::getenv("TURBOSTAR_MCP_IDENTITY");
+			    untrusted_env_id != nullptr && *untrusted_env_id != '\0') {
+				untrusted_mcp_identity = untrusted_env_id;
+			}
+		}
+		if (!untrusted_mcp_identity.empty() && !server.set_tool_identity(untrusted_mcp_identity)) {
+			std::cerr << std::format(
+				"Error: Invalid --identity '{}' (expected 'turbostar', 'antigravity', or 'copilot')\n",
+				untrusted_mcp_identity);
+			return 1;
+		}
+
+		const int rc = server.run_stdio_loop();
+		agentlib::background_task_manager::get_instance().shutdown();
+		return rc;
+	}
 
 	std::error_code ec;
 	std::string cwd_str = fs::current_path(ec).string();

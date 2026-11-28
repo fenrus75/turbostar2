@@ -163,6 +163,7 @@ agentlib_sources = files(
   'agentlib/data/turn_registry.cpp',
   'mcp/mcp_server.cpp',
   'mcp/mcp_manager.cpp',
+  'mcp/mcp_stdio_server.cpp',
   'a2a/a2a_server.cpp',
   'a2a/a2a_server_manager.cpp',
   'a2a/a2a_client.cpp'
@@ -397,11 +398,17 @@ if graphicsmagick_dep.found()
   tools_deps += [graphicsmagick_dep]
 endif
 
+libtools_minimal = static_library('tools_minimal',
+  tools_minimal_sources,
+  include_directories : inc,
+  dependencies : [nlohmann_json_dep, ctre_dep, pcre2_dep, lsp_dep, magic_dep])
+tools_minimal_dep = declare_dependency(link_whole : libtools_minimal, dependencies : [nlohmann_json_dep, ctre_dep, pcre2_dep, lsp_dep, magic_dep])
+
 libtools = static_library('tools',
   tools_sources,
   include_directories : inc,
   dependencies : tools_deps)
-tools_dep = declare_dependency(link_whole : libtools, dependencies : tools_deps)
+tools_dep = declare_dependency(link_whole : [libtools, libtools_minimal], dependencies : tools_deps)
 
 libturbostar_ui = static_library('turbostar_ui',
   ui_sources + [help_text_h, default_movie_h, fs_compile_project_movie_h, run_shell_command_movie_h, run_python_movie_h, turbostar_movie_h],

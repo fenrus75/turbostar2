@@ -1,6 +1,6 @@
 # @@PROJECT_NAME@@ Development Guidelines
 
-Important: Activate the "verilog" tool family when working on this project to enable the Verilog/FPGA-specific tools.
+Important: When using full `turbostar` / `turbomcp`, activate the "verilog" tool family (`activate_tool_family("verilog")`) to enable the Verilog/FPGA-specific tools. When using standalone `turbostar-verilog mcp`, all Verilog/FPGA tools are already active by default.
 
 ## Project Specific Targets (Edit/Update this section as information becomes available)
 

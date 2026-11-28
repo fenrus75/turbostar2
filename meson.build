@@ -276,7 +276,7 @@ turbostar_semcode_indexer_exe = executable('turbostar-semcode-indexer',
 
 turbostar_verilog_exe = executable('turbostar-verilog',
   'src/verilog_cli_tool_main.cpp',
-  dependencies : [verilog_core_dep],
+  dependencies : [verilog_core_dep, tools_minimal_dep],
   include_directories: inc,
   install : true)
 

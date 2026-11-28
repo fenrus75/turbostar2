@@ -293,6 +293,45 @@ int main()
 
 			std::filesystem::remove(cm_file);
 		}
+
+		// 6. Verify mcp_stdio_server base instructions, serverInfo, and MCP resources/list + resources/read
+		{
+			server.set_server_info("turbostar-verilog", "0.1.0");
+			server.set_instructions("Test Verilog MCP workflow instructions");
+			server.set_resources({
+				{"system://tasks/index.md", "tasks-index", "Background tasks index", "text/markdown"},
+			});
+
+			nlohmann::json init_resp = server.handle_request(
+				{{"jsonrpc", "2.0"}, {"id", "init-res"}, {"method", "initialize"}, {"params", nlohmann::json::object()}});
+			assert(init_resp["result"]["serverInfo"]["name"] == "turbostar-verilog");
+			assert(init_resp["result"]["instructions"] == "Test Verilog MCP workflow instructions");
+			assert(init_resp["result"]["capabilities"].contains("resources"));
+
+			nlohmann::json res_list_resp = server.handle_request(
+				{{"jsonrpc", "2.0"}, {"id", "res-list"}, {"method", "resources/list"}, {"params", nlohmann::json::object()}});
+			assert(res_list_resp["result"]["resources"].is_array());
+			assert(res_list_resp["result"]["resources"].size() == 1);
+			assert(res_list_resp["result"]["resources"][0]["uri"] == "system://tasks/index.md");
+
+			nlohmann::json res_read_resp = server.handle_request(
+				{{"jsonrpc", "2.0"},
+				 {"id", "res-read"},
+				 {"method", "resources/read"},
+				 {"params", {{"uri", "system://tasks/index.md"}}}});
+			assert(res_read_resp["result"]["contents"].is_array());
+			assert(res_read_resp["result"]["contents"].size() == 1);
+			assert(res_read_resp["result"]["contents"][0]["uri"] == "system://tasks/index.md");
+			assert(!res_read_resp["result"]["contents"][0]["text"].get<std::string>().empty());
+
+			// Unregistered resource URI should return JSON-RPC error
+			nlohmann::json res_missing_resp = server.handle_request(
+				{{"jsonrpc", "2.0"},
+				 {"id", "res-missing"},
+				 {"method", "resources/read"},
+				 {"params", {{"uri", "system://nonexistent.md"}}}});
+			assert(res_missing_resp.contains("error"));
+		}
 	}
 
 	std::cout << "test_turbomcp_server passed!" << std::endl;
