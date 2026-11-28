@@ -521,6 +521,52 @@ std::optional<background_task_info> background_task_manager::wait_for_task(std::
 	return info;
 }
 
+std::optional<background_task_info> background_task_manager::wait_for_any_task(int wait_sec,
+                                                                               std::string *out_result)
+{
+	std::unique_lock<std::mutex> ul(mutex_);
+	std::vector<std::shared_ptr<background_task_entry>> active_entries;
+	for (const auto &tid : task_order_) {
+		auto it = tasks_.find(tid);
+		if (it != tasks_.end() && it->second &&
+		    (it->second->status == background_task_status::queued ||
+		     it->second->status == background_task_status::running)) {
+			active_entries.push_back(it->second);
+		}
+	}
+	if (active_entries.empty()) {
+		return std::nullopt;
+	}
+
+	auto find_finished = [&]() -> std::shared_ptr<background_task_entry> {
+		for (const auto &e : active_entries) {
+			if (e->status != background_task_status::queued &&
+			    e->status != background_task_status::running) {
+				return e;
+			}
+		}
+		return nullptr;
+	};
+
+	std::shared_ptr<background_task_entry> finished = find_finished();
+	if (!finished && wait_sec > 0) {
+		cv_.wait_for(ul, std::chrono::seconds(std::clamp(wait_sec, 0, 120)), [&]() {
+			finished = find_finished();
+			return finished != nullptr || shutdown_requested_;
+		});
+	}
+
+	if (!finished) {
+		return std::nullopt;
+	}
+	auto info = snapshot_locked(*finished, std::chrono::steady_clock::now());
+	if (out_result &&
+	    (finished->status == background_task_status::completed || finished->status == background_task_status::failed)) {
+		*out_result = finished->result_output;
+	}
+	return info;
+}
+
 bool background_task_manager::cancel_task(std::string_view task_id, bool &out_had_callback)
 {
 	out_had_callback = false;

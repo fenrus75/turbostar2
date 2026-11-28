@@ -763,6 +763,15 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 
 				p_diag = parse_nextpnr_output(p_out);
 				pnr_ok = fs::exists(timing_json) && p_diag.errors.empty();
+				if (!pnr_ok && p_diag.errors.empty()) {
+					if (p_out.find("Command timed out after ") != std::string::npos) {
+						p_diag.errors.push_back(std::format("nextpnr timed out after {}s (raise timeout_sec if needed)", args_.timeout_sec));
+					} else if (p_out.find("Command cancelled") != std::string::npos) {
+						p_diag.errors.push_back("nextpnr was cancelled");
+					} else {
+						p_diag.errors.push_back(std::format("nextpnr exited without writing timing report (see {})", args_.requested_output_file));
+					}
+				}
 
 				if (fs::exists(timing_json)) {
 					mapped_file mf;

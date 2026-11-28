@@ -22,8 +22,8 @@ nlohmann::json manage_task_validator::get_parameters_schema() const
 		{"properties", {
 			{"action", {
 				{"type", "string"},
-				{"enum", {"list", "status", "cancel", "kill"}},
-				{"description", "Optional action: 'list' (default when task_id is omitted), 'status' (default when task_id is provided), or 'cancel'/'kill' to stop task_id."}
+				{"enum", {"list", "status", "wait_any", "cancel", "kill"}},
+				{"description", "Optional action: 'list' (default when task_id is omitted), 'status' (default when task_id is provided), 'wait_any' (wait until any active task finishes), or 'cancel'/'kill' to stop task_id."}
 			}},
 			{"task_id", {
 				{"type", "string"},
@@ -70,8 +70,9 @@ bool manage_task_validator::validate_args_impl(const nlohmann::json &untrusted_a
 		if (untrusted_action == "kill") {
 			untrusted_action = "cancel";
 		}
-		if (untrusted_action != "list" && untrusted_action != "status" && untrusted_action != "cancel") {
-			out_error = "Parameter 'action' must be one of: 'list', 'status', 'cancel', 'kill'";
+		if (untrusted_action != "list" && untrusted_action != "status" && untrusted_action != "wait_any" &&
+		    untrusted_action != "cancel") {
+			out_error = "Parameter 'action' must be one of: 'list', 'status', 'wait_any', 'cancel', 'kill'";
 			return false;
 		}
 		args_.action = untrusted_action;

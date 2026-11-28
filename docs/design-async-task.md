@@ -77,7 +77,7 @@ Registered in `src/vfs/system_vfs_provider.cpp`:
 ### 2.5 Unified Management Tool (`manage_task`)
 - **Files**: `src/tools/manage_task/` (`base` tool family, exposed in both TUI and MCP).
 - **Parameters**:
-  - `action` (`"list" | "status" | "cancel" | "kill"`, optional): defaults to `"list"` when `task_id` is omitted, `"status"` when `task_id` is provided (`"kill"` aliases `"cancel"`).
+  - `action` (`"list" | "status" | "wait_any" | "cancel" | "kill"`, optional): defaults to `"list"` when `task_id` is omitted, `"status"` when `task_id` is provided (`"kill"` aliases `"cancel"`). `"wait_any"` blocks up to `wait_sec` until *any* currently active task finishes and returns its result alongside remaining outstanding tasks.
   - `task_id` (`string`, optional): target task ID.
   - `wait_sec` (`integer`, optional, `0..120`): defaults to **`0`** when `task_id` is omitted (instant snapshot), and to `ctx.default_wait_sec()` (`30s` TUI / `90s` MCP) when `task_id` is provided for `"status"`.
 - **Output**: Always includes a compact table of currently active (`running`/`queued`) tasks alongside the requested status, inline result (capped at 12 KB with full output pointer to `system://tasks/<task_id>.md`), or cancellation confirmation.

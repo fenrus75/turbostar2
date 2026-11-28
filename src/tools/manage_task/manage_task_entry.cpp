@@ -42,6 +42,73 @@ std::string manage_task_tool::execute(agentlib::tool_context &ctx)
 		return ss.str();
 	}
 
+	// Action: wait_any — wait until any currently active task completes
+	if (args_.action == "wait_any") {
+		int effective_wait = 0;
+		if (args_.wait_sec.has_value()) {
+			effective_wait = std::clamp(*args_.wait_sec, 0, 120);
+		} else {
+			int def_wait = ctx.default_wait_sec();
+			effective_wait = (def_wait < 0) ? 90 : std::clamp(def_wait, 0, 120);
+		}
+
+		std::string result_output;
+		auto info_opt = mgr.wait_for_any_task(effective_wait, &result_output);
+		if (!info_opt.has_value()) {
+			std::string active_tbl = mgr.format_tasks_table(/*include_completed=*/false);
+			if (active_tbl.empty()) {
+				ss << "No active tasks are currently running.\n\n" << mgr.format_index_markdown();
+			} else {
+				ss << std::format("No task finished within {}s.\n\n#### Outstanding Tasks\n\n{}", effective_wait, active_tbl);
+			}
+			set_success(ctx);
+			return ss.str();
+		}
+
+		const auto &info = *info_opt;
+		std::string prog = agentlib::background_task_manager::format_progress(
+			info.progress_current, info.progress_total, info.progress_label
+		);
+		ss << std::format("### Task `{}` (`{}`{})\n\n",
+		                  info.task_id,
+		                  info.tool_name,
+		                  info.target_summary.empty() ? "" : std::format(" — {}", info.target_summary));
+		ss << std::format("- **Status**: **{}**\n", agentlib::background_task_manager::status_to_string(info.status));
+		if (prog != "-") {
+			ss << std::format("- **Progress**: {}\n", prog);
+		}
+		ss << std::format("- **Elapsed**: {:.1f}s\n", info.elapsed_sec);
+		ss << std::format("- **Output URI**: `{}`\n", info.result_vfs_uri);
+
+		if (info.status == agentlib::background_task_status::completed ||
+		    info.status == agentlib::background_task_status::failed) {
+			constexpr size_t kInlineCap = 12000;
+			if (!result_output.empty()) {
+				ss << "\n#### Output\n\n";
+				if (result_output.size() > kInlineCap) {
+					ss << result_output.substr(0, kInlineCap)
+					   << std::format("\n\n... [truncated — read full output at `{}`]\n", info.result_vfs_uri);
+				} else {
+					ss << result_output;
+					if (!result_output.ends_with('\n')) {
+						ss << "\n";
+					}
+				}
+			}
+		}
+
+		std::string active_tbl = mgr.format_tasks_table(/*include_completed=*/false);
+		if (!active_tbl.empty()) {
+			ss << "\n#### Outstanding Tasks\n\n" << active_tbl;
+		}
+		if (info.status == agentlib::background_task_status::failed) {
+			set_failure(ctx, std::format("Task '{}' failed", info.task_id));
+		} else {
+			set_success(ctx);
+		}
+		return ss.str();
+	}
+
 	// Action: list (or no task_id provided) — return instant snapshot of all tasks
 	if (args_.action == "list" || args_.task_id.empty()) {
 		ss << mgr.format_index_markdown();

@@ -136,6 +136,11 @@ class background_task_manager
 	                                                  int wait_sec,
 	                                                  std::string *out_result = nullptr);
 
+	// Wait up to wait_sec for ANY currently queued/running task to finish.
+	// Returns the first task that finishes (with out_result populated), or std::nullopt if none finish in time.
+	std::optional<background_task_info> wait_for_any_task(int wait_sec,
+	                                                      std::string *out_result = nullptr);
+
 	// Cancel a queued or running task. Sets out_had_callback to true if the task registered
 	// an active cancellation callback (e.g. subprocess kill), or false if detached silently.
 	bool cancel_task(std::string_view task_id, bool &out_had_callback);

@@ -321,6 +321,49 @@ static void test_weighted_parallel_slot_budget()
 	mgr.clear_for_test();
 }
 
+static void test_wait_any_via_manage_task()
+{
+	auto &mgr = agentlib::background_task_manager::get_instance();
+	mgr.clear_for_test();
+	mgr.set_soft_concurrency_limit_for_test(4);
+
+	agentlib::tool_context ctx;
+	std::atomic<bool> slow_release{false};
+
+	auto slow = mgr.run_with_wait(
+	    "sim", "verilog_simulate", "slow_tb", 0, false, ctx,
+	    [&](agentlib::background_task_handle &h, std::string &out, std::string &sum) {
+		    while (!slow_release.load(std::memory_order_acquire) && !h.is_cancelled()) {
+			    std::this_thread::sleep_for(10ms);
+		    }
+		    out = "slow_done";
+		    sum = "ok";
+		    return true;
+	    });
+	auto fast = mgr.run_with_wait(
+	    "vlint", "verilog_compile", "fast_mod", 0, false, ctx,
+	    [](agentlib::background_task_handle &, std::string &out, std::string &sum) {
+		    std::this_thread::sleep_for(50ms);
+		    out = "fast_done";
+		    sum = "ok";
+		    return true;
+	    });
+
+	tools::manage_task_validator mt_val;
+	std::string err;
+	nlohmann::json wa_args = {{"action", "wait_any"}, {"wait_sec", 5}};
+	assert(mt_val.validate_args(wa_args, ctx, err));
+	std::string wa_out = mt_val.create_tool(wa_args)->execute(ctx);
+	assert(wa_out.find(fast.task_id) != std::string::npos);
+	assert(wa_out.find("fast_done") != std::string::npos);
+	assert(wa_out.find("Outstanding Tasks") != std::string::npos);
+	assert(wa_out.find(slow.task_id) != std::string::npos);
+
+	slow_release.store(true, std::memory_order_release);
+	assert(mgr.wait_for_task(slow.task_id, 5).has_value());
+	mgr.clear_for_test();
+}
+
 int main()
 {
 	test_watchdog::setup_watchdog(30);
@@ -332,6 +375,7 @@ int main()
 	test_cancel_via_manage_task();
 	test_cli_inline_progress_callback();
 	test_weighted_parallel_slot_budget();
+	test_wait_any_via_manage_task();
 
 	std::cout << "PASS: test_background_task_manager\n";
 	return 0;

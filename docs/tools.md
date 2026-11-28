@@ -361,7 +361,7 @@ Tool discovery, skill discovery, and workspace diagnostic summaries are performe
 ### `manage_task`
 *   **Description:** Lists, inspects, waits for, or cancels background tasks (and active `run_executable` sessions). Always includes a compact table of currently running/queued tasks. Full outputs of completed tasks are persisted at `system://tasks/<task_id>.md`, and the live task index is at `system://tasks/index.md`.
 *   **Arguments:**
-    *   `action` *(string, optional)*: `"list"` (default when `task_id` is omitted), `"status"` (default when `task_id` is provided), or `"cancel"` / `"kill"`.
+    *   `action` *(string, optional)*: `"list"` (default when `task_id` is omitted), `"status"` (default when `task_id` is provided), `"wait_any"` (wait until any active task finishes), or `"cancel"` / `"kill"`.
     *   `task_id` *(string, optional)*: Task ID to inspect, wait for, or cancel (e.g., `"sim-1"`, `"build-2"`, `"app-1001"`).
     *   `wait_sec` *(integer, optional)*: Seconds to wait for `task_id` to finish (`0..120`). Defaults to `0` when `task_id` is omitted (instant snapshot), or `30s` (TUI) / `90s` (MCP) when `task_id` is provided.
 
