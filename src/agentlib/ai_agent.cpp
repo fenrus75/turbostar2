@@ -2695,57 +2695,6 @@ void ai_agent::compact_ephemeral_errors(std::vector<message> &convo)
 	}
 }
 
-void ai_agent::replace_tool_result(const std::string &tool_call_id, const std::string &new_content)
-{
-	std::lock_guard<std::mutex> lock(conversation_mutex_);
-	if (!conversation_)
-		return;
-
-	auto search_in_episode = [&](const std::shared_ptr<Episode> &ep) -> bool {
-		if (!ep)
-			return false;
-		for (const auto &tx : ep->get_transactions()) {
-			for (const auto &turn : tx->get_turns()) {
-				if (turn->get_type() == turn_type::tool_execution) {
-					auto tool_turn = std::dynamic_pointer_cast<tool_execution_turn>(turn);
-					if (tool_turn) {
-						for (const auto &res : tool_turn->get_results()) {
-							if (res.call_id == tool_call_id) {
-								tool_turn->update_result_content(tool_call_id, new_content);
-								return true;
-							}
-						}
-					}
-				}
-			}
-		}
-		return false;
-	};
-
-	bool found = false;
-	if (auto curr_ep = conversation_->get_current_episode()) {
-		found = search_in_episode(curr_ep);
-	}
-	if (!found) {
-		for (const auto &ep : conversation_->get_episodes()) {
-			if (search_in_episode(ep)) {
-				found = true;
-				break;
-			}
-		}
-	}
-
-	if (found) {
-		last_response_id_.clear();
-		if (global_queue_) {
-			editor_event ev;
-			ev.type = event_type::agent_tool_update;
-			ev.key_code = id_;
-			global_queue_->push(ev);
-		}
-	}
-}
-
 struct parsed_turn {
 	std::string prompt;
 	std::string response;

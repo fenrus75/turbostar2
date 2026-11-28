@@ -62,7 +62,6 @@ class ai_agent : public std::enable_shared_from_this<ai_agent>
 	void submit_prompt(const std::string &untrusted_prompt_text);
 	void inject_context(const std::string &role, const std::string &trusted_content, bool trigger_processing = false);
 	void inject_untrusted_context(const std::string &role, const std::string &untrusted_content, bool trigger_processing = false);
-	void replace_tool_result(const std::string &tool_call_id, const std::string &untrusted_new_content);
 	void cancel_current_task();
 	void close();
 

@@ -134,23 +134,6 @@ class tool_validator
 
 		// Centralized Automated Schema Validation
 		nlohmann::json schema = get_parameters_schema();
-		if (!ctx.mutation_possible) {
-			if (schema.contains("properties") && schema["properties"].is_object()) {
-				schema["properties"].erase("async");
-				schema["properties"].erase("is_async");
-			}
-			if (schema.contains("required") && schema["required"].is_array()) {
-				nlohmann::json new_req = nlohmann::json::array();
-				for (const auto &item : schema["required"]) {
-					if (item.is_string() &&
-					    (item.get<std::string>() == "async" || item.get<std::string>() == "is_async")) {
-						continue;
-					}
-					new_req.push_back(item);
-				}
-				schema["required"] = new_req;
-			}
-		}
 
 		// Apply parameter alias rewriting and PascalCase/camelCase -> snake_case normalization
 		// to resolve cross-harness variations to canonical parameter names.

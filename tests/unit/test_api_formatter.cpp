@@ -44,8 +44,8 @@ class mock_normal_validator : public tool_validator
 	nlohmann::json get_parameters_schema() const override
 	{
 		return {{"type", "object"},
-			{"properties", {{"path", {{"type", "string"}}}, {"async", {{"type", "boolean"}}}}},
-			{"required", {"path", "async"}}};
+			{"properties", {{"path", {{"type", "string"}}}}},
+			{"required", {"path"}}};
 	}
 	bool is_pure() const override { return false; }
 	std::unique_ptr<llm_tool> create_tool_impl(const nlohmann::json &) const override { return nullptr; }
@@ -160,7 +160,7 @@ int main()
 					assert(!tool.contains("function")); // flat
 					assert(tool.contains("parameters"));
 					auto params = tool["parameters"];
-					assert(!params["properties"].contains("async"));
+					assert(params["properties"].contains("path"));
 				}
 			}
 		}

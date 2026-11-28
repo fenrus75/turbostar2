@@ -173,22 +173,6 @@ nlohmann::json tool_registry::get_tools_json(bool mutation_possible, const agent
 		}
 
 		nlohmann::json params = validator->get_parameters_schema();
-		if (!mutation_possible) {
-			if (params.contains("properties") && params["properties"].is_object()) {
-				params["properties"].erase("async");
-				params["properties"].erase("is_async");
-			}
-			if (params.contains("required") && params["required"].is_array()) {
-				nlohmann::json new_req = nlohmann::json::array();
-				for (const auto &item : params["required"]) {
-					if (item.is_string() && (item.get<std::string>() == "async" || item.get<std::string>() == "is_async")) {
-						continue;
-					}
-					new_req.push_back(item);
-				}
-				params["required"] = new_req;
-			}
-		}
 
 		nlohmann::json tool_schema = {
 		    {"type", "function"},
