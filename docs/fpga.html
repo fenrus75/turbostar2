@@ -344,11 +344,11 @@ Max Internal Reg -&gt; Reg Depth: 25
       </div>
     </section>
 
-    <!-- Complete 15-Tool Reference Grid -->
+    <!-- Complete 16-Tool Reference Grid -->
     <section class="features-section" id="tools">
       <div class="section-header">
-        <h2 class="section-title">15 Specialized Tools Across the RTL Lifecycle</h2>
-        <p>Activate the <code>verilog</code> tool family in Turbostar or expose it to any external agent CLI via <code>turbomcp</code>.</p>
+        <h2 class="section-title">16 Specialized Tools Across the RTL Lifecycle</h2>
+        <p>Activate the <code>verilog</code> tool family in Turbostar, or expose it directly to any external AI agent via standalone <code><a href="#verilog-mcp">turbostar-verilog mcp</a></code> (or full <code>turbomcp</code>).</p>
       </div>
 
       <div class="grid">
@@ -359,6 +359,7 @@ Max Internal Reg -&gt; Reg Depth: 25
           <p class="card-desc">Fast static verification and persistent FPGA target configuration without manual Makefiles.</p>
           <ul class="detail-list" style="margin-bottom: 1rem;">
             <li><code>verilog_compile</code>: Dual Verilator lint (<code>lint_only=true</code> in ~0.13s) + Yosys synthesis with submodule scoping.</li>
+            <li><code>verilog_project_map</code>: Instant RTL hierarchy tree with module ports, parameters, testbench bindings, and formal status.</li>
             <li><code>verilog_project_settings</code>: Configure target FPGA family, part, package, top module, target clock MHz, and optional <code>sby_path</code>; inspects installed Yosys, <code>nextpnr</code>, <code>sby</code>, and SMT solvers.</li>
           </ul>
         </article>
@@ -425,6 +426,74 @@ Max Internal Reg -&gt; Reg Depth: 25
       </div>
     </section>
 
+    <!-- Standalone Verilog MCP Server Section -->
+    <section class="features-section" id="verilog-mcp">
+      <div class="section-header">
+        <h2 class="section-title">Standalone FPGA MCP Server (<code>turbostar-verilog mcp</code>)</h2>
+        <p>Drop all 16 Verilog, Formal &amp; VCD tools straight into Antigravity, Claude Code, Gemini CLI, or Cursor&mdash;single lightweight binary, zero editor overhead.</p>
+      </div>
+
+      <div class="detail-split">
+        <div class="detail-info">
+          <h3 class="detail-subtitle">Built for External AI Agents</h3>
+          <p class="detail-text">
+            Already using an external AI coding agent and just want Turbostar&rsquo;s hardware engineering engine? Run <code>turbostar-verilog mcp</code> as a dedicated stdio JSON-RPC 2.0 MCP server. All 16 Verilog/VCD tools are statically linked and active immediately&mdash;no <code>activate_tool_family</code> step and no <code>.so</code> plugins required.
+          </p>
+          <ul class="detail-list">
+            <li><strong>Focused 21-Tool Surface:</strong> Exposes all 16 Verilog, Formal, Timing &amp; VCD tools plus 5 minimal companion tools (<code>manage_task</code>, <code>fs_read_lines</code>, <code>fs_batch_read</code>, <code>fs_list_dir</code>, <code>fs_grep_files</code>) so it never clutters or conflicts with your host agent&rsquo;s native file/git/shell tools.</li>
+            <li><strong>Zero-Friction Onboarding:</strong> Automatically delivers the Verilog/FPGA workflow guide in MCP <code>initialize.instructions</code> and serves <code>system://</code> guides, formal property templates, and <code>system://tasks/index.md</code> over MCP Resources (<code>resources/list</code> &amp; <code>resources/read</code>).</li>
+            <li><strong>Parallel Async Execution:</strong> Long simulations, formal proofs, and multi-seed PnR runs auto-background cleanly (or launch immediately with <code>wait_sec=0</code>) and can be tracked or awaited with <code>manage_task(action=&quot;wait_any&quot;)</code>.</li>
+            <li><strong>Host-Aware Schemas &amp; Lean Footprint:</strong> Auto-detects <code>antigravity</code> (<code>PascalCase</code>), <code>copilot</code> (<code>camelCase</code>), or <code>turbostar</code> (<code>snake_case</code>) parameter naming from <code>clientInfo</code> (or <code>--identity</code>), with zero networking, TLS, SQLite, or YAML runtime dependencies.</li>
+          </ul>
+        </div>
+
+        <div class="detail-visual">
+          <pre><code><span class="comment">// Add to mcp_config.json / claude_desktop_config.json / .cursor/mcp.json</span>
+{
+  <span class="keyword">&quot;mcpServers&quot;</span>: {
+    <span class="keyword">&quot;turbostar-verilog&quot;</span>: {
+      <span class="type">&quot;command&quot;</span>: <span class="literal">&quot;turbostar-verilog&quot;</span>,
+      <span class="type">&quot;args&quot;</span>: [
+        <span class="literal">&quot;mcp&quot;</span>
+      ]
+    }
+  }
+}</code></pre>
+          <p class="detail-text" style="font-size: 0.9rem; margin-top: 0.75rem; color: var(--text-dimmed);">
+            <em>Tip:</em> If your MCP host does not launch the server in your RTL repository root, pass <code>&quot;--project-dir&quot;, &quot;/path/to/rtl-project&quot;</code> inside <code>args</code>.
+          </p>
+        </div>
+      </div>
+
+      <div class="grid" style="margin-top: 2rem;">
+        <article class="card" id="fpga-mcp-antigravity">
+          <h3 class="card-title">Antigravity &amp; Gemini CLI</h3>
+          <p class="card-desc">Add to <code>~/.gemini/config/mcp_config.json</code> (auto-detects <code>PascalCase</code> schemas):</p>
+          <pre><code>{
+  <span class="keyword">&quot;mcpServers&quot;</span>: {
+    <span class="keyword">&quot;turbostar-verilog&quot;</span>: {
+      <span class="type">&quot;command&quot;</span>: <span class="literal">&quot;/home/user/.local/bin/turbostar-verilog&quot;</span>,
+      <span class="type">&quot;args&quot;</span>: [<span class="literal">&quot;mcp&quot;</span>, <span class="literal">&quot;--project-dir&quot;</span>, <span class="literal">&quot;/path/to/rtl-project&quot;</span>]
+    }
+  }
+}</code></pre>
+        </article>
+
+        <article class="card" id="fpga-mcp-claude">
+          <h3 class="card-title">Claude Code, Cursor &amp; Generic MCP</h3>
+          <p class="card-desc">Add to <code>~/.claude/mcp.json</code>, <code>claude_desktop_config.json</code>, or <code>.cursor/mcp.json</code>:</p>
+          <pre><code>{
+  <span class="keyword">&quot;mcpServers&quot;</span>: {
+    <span class="keyword">&quot;turbostar-verilog&quot;</span>: {
+      <span class="type">&quot;command&quot;</span>: <span class="literal">&quot;turbostar-verilog&quot;</span>,
+      <span class="type">&quot;args&quot;</span>: [<span class="literal">&quot;mcp&quot;</span>]
+    }
+  }
+}</code></pre>
+        </article>
+      </div>
+    </section>
+
     <!-- Quickstart / EDA Toolchain Section -->
     <section class="features-section" id="quickstart">
       <div class="section-header">
@@ -450,10 +519,9 @@ Max Internal Reg -&gt; Reg Depth: 25
           <pre><code><span class="comment"># 1. Install open-source RTL &amp; FPGA tools (Debian/Ubuntu)</span>
 <span class="keyword">sudo</span> apt install yosys verilator \
   nextpnr-ice40 fpga-icestorm
-<span class="comment"># 2. Activate in an agent session or via MCP</span>
-<span class="comment"># Call activate_tool_family(Name="verilog")</span>
-<span class="comment"># or launch turbomcp with --all-tool-families</span>
-turbomcp --project-dir /path/to/rtl-project
+<span class="comment"># 2. Expose to any external AI agent via standalone MCP</span>
+turbostar-verilog mcp --project-dir /path/to/rtl-project
+<span class="comment"># (or use full turbomcp / activate_tool_family(&quot;verilog&quot;) in Turbostar)</span>
 
 <span class="comment"># 3. Or run the standalone human CLI</span>
 turbostar-verilog config --target ice40 --device hx8k --top main
