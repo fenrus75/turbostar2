@@ -344,8 +344,9 @@ std::vector<mutation_candidate> generate_mutations(const mutation_run_config &cf
 		if (!cand) {
 			continue;
 		}
-		// Resolve staged basename back to project-relative path (e.g. `agi_mod.sv` -> `src/agi_mod.sv`)
-		if (auto it = base_to_rel.find(cand->source_file); it != base_to_rel.end()) {
+		// Resolve staged basename (or symlink-resolved relative path) back to project-relative path
+		std::string src_base = fs::path(cand->source_file).filename().string();
+		if (auto it = base_to_rel.find(src_base); it != base_to_rel.end()) {
 			cand->source_file = it->second;
 		}
 		// Skip any mutation that lacks a source location or accidentally points into formal/
@@ -593,14 +594,24 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 		// Run golden (+MUTSEL=0) and verify baseline passes before trusting mutant failures
 		fs::path gold_run_dir = tb_dir / "run_0";
 		fs::create_directories(gold_run_dir / "wave", ec);
+		fs::path sim_bin_abs = fs::absolute(sim_bin, ec);
+		ec.clear();
 		std::string gold_cmd = std::format("cd {} && {} +MUTSEL=0 2>&1",
 		                                   fs_utils::escape_shell_arg(gold_run_dir.string()),
-		                                   fs_utils::escape_shell_arg(sim_bin.string()));
+		                                   fs_utils::escape_shell_arg(sim_bin_abs.string()));
 		std::string gold_raw = fs_utils::execute_command_sync(gold_cmd, 30, [&handle]() { return handle.is_cancelled(); });
 		if (sim_output_failed(gold_raw)) {
 			if (out_skip_reason.empty()) {
-				out_skip_reason = std::format("Golden +MUTSEL=0 failed for '{}' (skipping TB screening)",
-				                              fs::path(cfg.testbench_files[tb_idx]).filename().string());
+				std::string first_err = trim_sv_str(gold_raw);
+				if (size_t nl = first_err.find('\n'); nl != std::string::npos) {
+					first_err = first_err.substr(0, nl);
+				}
+				if (first_err.size() > 120) {
+					first_err.resize(120);
+				}
+				out_skip_reason = std::format("Golden +MUTSEL=0 failed for '{}' ({}) — skipping TB screening",
+				                              fs::path(cfg.testbench_files[tb_idx]).filename().string(),
+				                              first_err);
 			}
 			continue;
 		}
@@ -632,7 +643,7 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 					fs::create_directories(rdir / "wave", lec);
 					std::string rcmd = std::format("cd {} && {} +MUTSEL={} 2>&1",
 					                               fs_utils::escape_shell_arg(rdir.string()),
-					                               fs_utils::escape_shell_arg(sim_bin.string()),
+					                               fs_utils::escape_shell_arg(sim_bin_abs.string()),
 					                               k + 1);
 					auto t0 = std::chrono::steady_clock::now();
 					std::string rout = fs_utils::execute_command_sync(
@@ -849,8 +860,10 @@ void save_timing_store_locked(std::string_view project_root)
 
 std::string mutation_candidate::dedup_key() const
 {
-	const std::string &target = !wire_name.empty() ? wire_name : cell_name;
-	return std::format("{}:{}:{}", source_file, source_line, target);
+	if (!wire_name.empty()) {
+		return std::format("{}:{}:{}", source_file, source_line, wire_name);
+	}
+	return std::format("{}:{}", source_file, source_line);
 }
 
 std::string mutation_candidate::human_summary() const
@@ -1170,7 +1183,8 @@ module_mutation_report verilog_formal_mutator::run_module(const mutation_run_con
 	}
 
 	std::error_code ec;
-	fs::path tmp_base = fs::path(fs_utils::get_project_tmp_dir()) / "sby_mutate";
+	fs::path tmp_base = fs::absolute(fs::path(fs_utils::get_project_tmp_dir()) / "sby_mutate", ec);
+	ec.clear();
 	fs::create_directories(tmp_base, ec);
 	auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
 	scoped_temp_dir work_guard{tmp_base / std::format("{}_{}_{}", cfg.module_name, ::getpid(), stamp)};
