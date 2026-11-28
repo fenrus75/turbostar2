@@ -1,5 +1,6 @@
 #include <format>
 #include "agentlib/agent_run_registry.h"
+#include "agentlib/background_task_manager.h"
 #include "crashdump_manager.h"
 #include "fs_utils.h"
 #include "perf_manager.h"
@@ -56,6 +57,16 @@ std::string agent_terminate_run_tool::execute(agentlib::tool_context &ctx)
 		std::vector<int> affected_ids;
 		if (ctx.run_registry) {
 			affected_ids = ctx.run_registry->mark_terminated(args_.run_id);
+		}
+		auto &btm = agentlib::background_task_manager::get_instance();
+		if (affected_ids.empty()) {
+			btm.complete_external_task(std::format("app-{}", args_.run_id), agentlib::background_task_status::cancelled, "Terminated");
+			btm.complete_external_task(std::format("gdb-{}", args_.run_id), agentlib::background_task_status::cancelled, "Terminated");
+		} else {
+			for (int id : affected_ids) {
+				btm.complete_external_task(std::format("app-{}", id), agentlib::background_task_status::cancelled, "Terminated");
+				btm.complete_external_task(std::format("gdb-{}", id), agentlib::background_task_status::cancelled, "Terminated");
+			}
 		}
 		set_success(ctx, std::format("Terminated run_id {}", args_.run_id));
 		std::string msg;

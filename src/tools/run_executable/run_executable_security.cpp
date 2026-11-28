@@ -54,7 +54,7 @@ class run_executable_validator : public agentlib::tool_validator
 			{"description",
 			 "If true, starts the application with a split screen debugger (GDB/GDBServer). Defaults to false."},
 			{"default", false}}},
-		      {"wait_for_time",
+		      {"wait_sec",
 		       {{"type", "integer"},
 			{"description",
 			 "Optional time in seconds to wait for the application to finish after starting. Defaults to 0 (async execution, max 300)."},
@@ -97,9 +97,9 @@ class run_executable_validator : public agentlib::tool_validator
 				debugger = untrusted_args_json["debugger"].get<bool>();
 			}
 
-			int wait_for_time = 0;
-			if (untrusted_args_json.contains("wait_for_time") && untrusted_args_json["wait_for_time"].is_number_integer()) {
-				wait_for_time = untrusted_args_json["wait_for_time"].get<int>();
+			int wait_sec = 0;
+			if (untrusted_args_json.contains("wait_sec") && untrusted_args_json["wait_sec"].is_number_integer()) {
+				wait_sec = untrusted_args_json["wait_sec"].get<int>();
 			}
 
 			bool collect_performance = false;
@@ -125,8 +125,8 @@ class run_executable_validator : public agentlib::tool_validator
 					return false;
 				}
 			}
-			if (wait_for_time < 0 || wait_for_time > 300) {
-				out_error = "Validation Error: wait_for_time must be between 0 and 300 seconds.";
+			if (wait_sec < 0 || wait_sec > 300) {
+				out_error = "Validation Error: wait_sec must be between 0 and 300 seconds.";
 				return false;
 			}
 
@@ -186,7 +186,7 @@ class run_executable_validator : public agentlib::tool_validator
 			args_.binary = untrusted_binary;
 			args_.args = untrusted_args;
 			args_.debugger = debugger;
-			args_.wait_for_time = wait_for_time;
+			args_.wait_sec = wait_sec;
 			args_.collect_performance = collect_performance;
 			args_.output = output;
 			return true;

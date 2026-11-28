@@ -11,7 +11,7 @@ struct run_executable_args {
 	std::string binary;
 	std::string args;
 	bool debugger{false};
-	int wait_for_time{0};
+	int wait_sec{0};
 	bool collect_performance{false};
 	bool output{false};
 };

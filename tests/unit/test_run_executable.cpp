@@ -40,6 +40,11 @@ public:
 		return {"Hello from executable\n", "Second line\n"};
 	}
 
+	bool terminate_run(int run_id) override {
+		terminated_run_ids.push_back(run_id);
+		return true;
+	}
+
 	std::string last_args;
 	std::string last_binary;
 	bool last_debugger{false};
@@ -47,6 +52,7 @@ public:
 	std::vector<bool> recording_history;
 	int last_wait_run_id{-1};
 	int last_wait_timeout{0};
+	std::vector<int> terminated_run_ids;
 };
 
 int main()
@@ -169,6 +175,20 @@ int main()
 		// 15. Execution with output: false (should not include output field)
 		std::string exec_res3 = registry.execute_tool("run_executable", R"({"binary": "crash", "output": false})", ctx);
 		assert(exec_res3.find("\"output\":") == std::string::npos);
+
+		// 16. Native wait_sec parameter & manage_task bridge (visibility + cancel)
+		std::string exec_dbg = registry.execute_tool("run_executable", R"({"binary": "crash", "debugger": true, "wait_sec": 0})", ctx);
+		assert(exec_dbg.find("\"task_id\": \"app-1001\"") != std::string::npos);
+		assert(exec_dbg.find("\"gdb_task_id\": \"gdb-2001\"") != std::string::npos);
+
+		std::string list_res = registry.execute_tool("manage_task", R"({"action": "list"})", ctx);
+		assert(list_res.find("app-1001") != std::string::npos);
+		assert(list_res.find("gdb-2001") != std::string::npos);
+
+		dummy.terminated_run_ids.clear();
+		std::string cancel_res = registry.execute_tool("manage_task", R"({"action": "cancel", "task_id": "app-1001"})", ctx);
+		assert(cancel_res.find("cancelled") != std::string::npos || cancel_res.find("Cancelled") != std::string::npos);
+		assert(!dummy.terminated_run_ids.empty() && dummy.terminated_run_ids.back() == 1001);
 
 		std::cout << "run_executable tool verified successfully!" << std::endl;
 	}

@@ -114,6 +114,18 @@ class background_task_manager
 	// an active cancellation callback (e.g. subprocess kill), or false if detached silently.
 	bool cancel_task(std::string_view task_id, bool &out_had_callback);
 
+	// Bridge externally managed interactive sessions (e.g. run_executable app-<id> / gdb-<id>)
+	// into the global task table for unified manage_task visibility and cancellation without
+	// consuming batch concurrency slots.
+	void register_external_task(std::string_view task_id,
+	                            std::string_view tool_name,
+	                            std::string_view target_summary,
+	                            std::function<void()> cancel_cb = nullptr);
+	void complete_external_task(std::string_view task_id,
+	                            background_task_status final_status,
+	                            std::string_view summary = "",
+	                            std::string_view output = "");
+
 	std::optional<background_task_info> get_task_info(std::string_view task_id) const;
 	std::vector<background_task_info> list_tasks() const;
 	std::string read_task_output(std::string_view task_id) const;

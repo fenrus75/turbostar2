@@ -544,6 +544,67 @@ bool background_task_manager::cancel_task(std::string_view task_id, bool &out_ha
 	return true;
 }
 
+void background_task_manager::register_external_task(std::string_view task_id,
+                                                     std::string_view tool_name,
+                                                     std::string_view target_summary,
+                                                     std::function<void()> cancel_cb)
+{
+	if (task_id.empty()) {
+		return;
+	}
+	std::lock_guard<std::mutex> lock(mutex_);
+	auto now = std::chrono::steady_clock::now();
+	auto entry = std::make_shared<background_task_entry>();
+	entry->task_id = std::string(task_id);
+	entry->tool_name = std::string(tool_name);
+	entry->target_summary = std::string(target_summary);
+	entry->result_vfs_uri = std::format("system://tasks/{}.md", entry->task_id);
+	entry->status = background_task_status::running;
+	entry->created_at = now;
+	entry->started_at = now;
+	{
+		std::lock_guard<std::mutex> elock(entry->entry_mutex);
+		entry->cancel_cb = std::move(cancel_cb);
+		entry->progress_label = "Running";
+	}
+
+	bool is_new = (tasks_.find(entry->task_id) == tasks_.end());
+	tasks_[entry->task_id] = entry;
+	if (is_new) {
+		task_order_.push_back(entry->task_id);
+	}
+	prune_completed_locked();
+}
+
+void background_task_manager::complete_external_task(std::string_view task_id,
+                                                     background_task_status final_status,
+                                                     std::string_view summary,
+                                                     std::string_view output)
+{
+	if (task_id.empty()) {
+		return;
+	}
+	std::lock_guard<std::mutex> lock(mutex_);
+	auto it = tasks_.find(std::string(task_id));
+	if (it == tasks_.end() || !it->second) {
+		return;
+	}
+	auto &entry = it->second;
+	if (entry->status != background_task_status::queued &&
+	    entry->status != background_task_status::running) {
+		return;
+	}
+	entry->status = final_status;
+	entry->finished_at = std::chrono::steady_clock::now();
+	if (!summary.empty()) {
+		entry->result_summary = std::string(summary);
+	}
+	if (!output.empty()) {
+		entry->result_output = std::string(output);
+	}
+	cv_.notify_all();
+}
+
 std::optional<background_task_info> background_task_manager::get_task_info(std::string_view task_id) const
 {
 	std::lock_guard<std::mutex> lock(mutex_);
