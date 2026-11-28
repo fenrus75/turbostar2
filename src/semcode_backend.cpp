@@ -10,6 +10,7 @@
 #include "codemap_utils.h"
 #include "event_logger.h"
 #include "fs_utils.h"
+#include "lsp_manager.h"
 #include "project_manager.h"
 #include "utf8.h"
 
@@ -945,3 +946,24 @@ std::string semcode_backend::extract_identifier_at(const std::string &filepath, 
 
 	return token;
 }
+
+namespace
+{
+
+struct semcode_backend_registrar {
+	semcode_backend_registrar()
+	{
+		lsp_manager::register_backend_factory([](const std::string &root) -> std::unique_ptr<lsp_backend> {
+			if (!root.empty() && semcode_backend::is_available(root)) {
+				event_logger::get_instance().log(
+					"semcode index detected in '{}' with semcode-lsp available. Activating semcode_backend.", root);
+				return std::make_unique<semcode_backend>(root);
+			}
+			return nullptr;
+		});
+	}
+};
+
+static semcode_backend_registrar g_semcode_backend_registrar;
+
+} // namespace

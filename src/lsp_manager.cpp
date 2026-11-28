@@ -2,8 +2,31 @@
 #include "event_logger.h"
 #include "project_manager.h"
 #include "rendering_thread_guard.h"
-#include "semcode_backend.h"
 #include "standard_lsp_backend.h"
+#include <mutex>
+
+namespace
+{
+
+std::mutex &backend_factories_mutex()
+{
+	static std::mutex mtx;
+	return mtx;
+}
+
+std::vector<lsp_manager::backend_factory_fn> &backend_factories()
+{
+	static std::vector<lsp_manager::backend_factory_fn> factories;
+	return factories;
+}
+
+} // namespace
+
+void lsp_manager::register_backend_factory(backend_factory_fn factory)
+{
+	std::lock_guard<std::mutex> lock(backend_factories_mutex());
+	backend_factories().push_back(std::move(factory));
+}
 
 std::unique_ptr<lsp_backend> lsp_manager::create_default_backend(const std::string &project_root)
 {
@@ -11,10 +34,19 @@ std::unique_ptr<lsp_backend> lsp_manager::create_default_backend(const std::stri
 	if (root.empty()) {
 		root = project_manager::get_instance().get_project_root();
 	}
-	if (!root.empty() && semcode_backend::is_available(root)) {
-		event_logger::get_instance().log("semcode index detected in '{}' with semcode-lsp available. Activating semcode_backend.",
-						 root);
-		return std::make_unique<semcode_backend>(root);
+	if (!root.empty()) {
+		std::vector<backend_factory_fn> factories_copy;
+		{
+			std::lock_guard<std::mutex> lock(backend_factories_mutex());
+			factories_copy = backend_factories();
+		}
+		for (const auto &factory : factories_copy) {
+			if (factory) {
+				if (auto backend = factory(root)) {
+					return backend;
+				}
+			}
+		}
 	}
 	return std::make_unique<standard_lsp_backend>();
 }

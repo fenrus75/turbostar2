@@ -50,7 +50,7 @@ test('unit_semcode_backend', test_semcode_backend, suite: 'editor')
 
 test_semcode_indexer = executable('test_semcode_indexer',
   ['unit/test_semcode_indexer.cpp'],
-  dependencies : [core_dep, sqlite3_dep, thread_dep],
+  dependencies : [semcode_dep, core_dep, sqlite3_dep, thread_dep],
   include_directories: inc)
 test('unit_semcode_indexer', test_semcode_indexer, suite: 'editor')
 

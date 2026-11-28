@@ -270,7 +270,7 @@ agentcli_replay_exe = executable('agentcli_replay',
 
 turbostar_semcode_indexer_exe = executable('turbostar-semcode-indexer',
   'src/semcode_indexer_main.cpp',
-  dependencies : [core_dep, sqlite3_dep, thread_dep],
+  dependencies : [semcode_dep, core_dep, sqlite3_dep, thread_dep],
   include_directories: inc,
   install : true)
 

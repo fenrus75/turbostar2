@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -24,11 +25,13 @@ class lsp_manager
 	using call_hierarchy_item = lsp_backend::call_hierarchy_item;
 	using outgoing_call_item = lsp_backend::outgoing_call_item;
 	using type_hierarchy_item = lsp_backend::type_hierarchy_item;
+	using backend_factory_fn = std::function<std::unique_ptr<lsp_backend>(const std::string &project_root)>;
 
 	lsp_manager();
 	explicit lsp_manager(std::string_view project_root);
 	explicit lsp_manager(std::unique_ptr<lsp_backend> backend);
 
+	static void register_backend_factory(backend_factory_fn factory);
 	static std::unique_ptr<lsp_backend> create_default_backend(const std::string &project_root = "");
 	~lsp_manager();
 

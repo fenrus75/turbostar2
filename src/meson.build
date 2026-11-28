@@ -85,7 +85,6 @@ core_sources = files(
   'git_manager.cpp',
   'lsp_backend.cpp',
   'standard_lsp_backend.cpp',
-  'semcode_backend.cpp',
   'lsp_manager.cpp',
   'project_manager.cpp',
   'project_template_manager.cpp',
@@ -100,7 +99,6 @@ core_sources = files(
   'process_runner.cpp',
   'command_runner.cpp',
   'call_resolver.cpp',
-  'semcode_indexer.cpp',
   'history_manager.cpp',
   'input_history_manager.cpp',
   'pluginloader.cpp',
@@ -379,12 +377,25 @@ libturbostar_core = static_library('turbostar_core',
   core_sources + [project_templates_embedded_h],
   include_directories : inc,
   cpp_args : ['-DPLUGIN_DIR="@0@"'.format(plugin_dir), '-DTURBOCATCH_DIR="@0@"'.format(turbocatch_dir)],
-  dependencies : [inspector_dep, document_dep, hex_dep, highlighter_dep, codeintel_dep, base_dep, nlohmann_json_dep, thread_dep, ctre_dep, pcre2_dep, lsp_dep, libunwind_dep, zydis_dep, magic_dep, sqlite3_dep, zlib_dep]
+  dependencies : [inspector_dep, document_dep, hex_dep, highlighter_dep, codeintel_dep, base_dep, nlohmann_json_dep, thread_dep, ctre_dep, pcre2_dep, lsp_dep, libunwind_dep, zydis_dep, magic_dep, zlib_dep]
 )
 
 core_dep = declare_dependency(
   link_with : [libturbostar_core, libturbostar_inspector, libturbostar_document, libturbostar_hex, libturbostar_highlighter, libturbostar_codeintel, libturbostar_base],
-  dependencies : [inspector_dep, document_dep, hex_dep, highlighter_dep, codeintel_dep, base_dep, libunwind_dep, zydis_dep, ncurses, sqlite3_dep, zlib_dep, pcre2_dep]
+  dependencies : [inspector_dep, document_dep, hex_dep, highlighter_dep, codeintel_dep, base_dep, libunwind_dep, zydis_dep, ncurses, zlib_dep, pcre2_dep]
+)
+
+# Optional Semcode SQLite C/kernel code-intelligence backend. Kept separate from core_dep so
+# standalone tools like turbostar-verilog do not link libsqlite3.
+libturbostar_semcode = static_library('turbostar_semcode',
+  ['semcode_backend.cpp', 'semcode_indexer.cpp'],
+  include_directories : inc,
+  dependencies : [core_dep, sqlite3_dep, lsp_dep, nlohmann_json_dep, thread_dep]
+)
+
+semcode_dep = declare_dependency(
+  link_whole : libturbostar_semcode,
+  dependencies : [core_dep, sqlite3_dep]
 )
 
 libagentlib = static_library('agentlib',
@@ -392,7 +403,7 @@ libagentlib = static_library('agentlib',
   include_directories : inc,
   dependencies : [core_dep, httplib_dep, nlohmann_json_dep, thread_dep, ctre_dep, pcre2_dep, lsp_dep, curl_dep, openssl_dep, yaml_cpp_dep]
 )
-agent_dep = declare_dependency(link_whole : libagentlib, dependencies : [core_dep, curl_dep, openssl_dep, yaml_cpp_dep])
+agent_dep = declare_dependency(link_whole : libagentlib, dependencies : [core_dep, semcode_dep, curl_dep, openssl_dep, yaml_cpp_dep])
 # Non-link_whole variant for standalone static binaries (e.g. turbostar-verilog) that do not dlopen plugins,
 # allowing the linker to discard unused LLM/A2A/Copilot/HTTP translation units from libagentlib.
 agent_static_dep = declare_dependency(link_with : libagentlib, dependencies : [core_dep, curl_dep, openssl_dep, yaml_cpp_dep])
