@@ -6,7 +6,9 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+#include <memory>
 #include "agentlib/tool_context.h"
+#include "agentlib/virtual_file_system.h"
 
 namespace agentlib
 {
@@ -81,6 +83,7 @@ class mcp_stdio_server
       protected:
 	void refresh_workspace_context();
 
+	std::unique_ptr<virtual_file_system> default_vfs_;
 	tool_context mcp_context_;
 	mcp_tool_identity tool_identity_{mcp_tool_identity::turbostar};
 	bool identity_explicitly_set_{false};

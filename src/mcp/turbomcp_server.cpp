@@ -2,6 +2,7 @@
 #include "mcp/turbomcp_server.h"
 #include <chrono>
 #include "agentlib/ai_agent.h"
+#include "agentlib/skill_manager.h"
 #include "event_logger.h"
 #include "fs_utils.h"
 
@@ -24,6 +25,7 @@ turbomcp_server::turbomcp_server()
 	mcp_context_.active_agent = mcp_root_agent_.get();
 	mcp_context_.queue = &editor_instance_->get_global_queue();
 	mcp_context_.doc_provider = editor_instance_.get();
+	mcp_context_.fs_security.set_vfs(skill_manager::get_instance().get_vfs());
 	refresh_workspace_context();
 	start_event_loop();
 }

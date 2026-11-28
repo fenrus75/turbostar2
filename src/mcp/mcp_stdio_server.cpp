@@ -7,8 +7,8 @@
 #include <string>
 #include <vector>
 #include "agentlib/llm_types.h"
-#include "agentlib/skill_manager.h"
 #include "agentlib/tool_registry.h"
+#include "agentlib/virtual_file_system.h"
 #include "event_logger.h"
 #include "fs_utils.h"
 #include "pcre2_regex.h"
@@ -60,7 +60,12 @@ void mcp_stdio_server::refresh_workspace_context()
 		mcp_context_.fs_security.set_working_directory(workspace_root);
 		mcp_context_.fs_security.add_allowed_root(workspace_root, access_type::write);
 	}
-	mcp_context_.fs_security.set_vfs(skill_manager::get_instance().get_vfs());
+	if (!mcp_context_.fs_security.get_vfs()) {
+		if (!default_vfs_) {
+			default_vfs_ = std::make_unique<virtual_file_system>();
+		}
+		mcp_context_.fs_security.set_vfs(default_vfs_.get());
+	}
 }
 
 void mcp_stdio_server::set_server_info(std::string_view name, std::string_view version)
