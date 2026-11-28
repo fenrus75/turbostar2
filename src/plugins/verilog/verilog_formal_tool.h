@@ -38,6 +38,7 @@ struct formal_pragma_config {
 	std::optional<int> timeout_sec;
 	std::optional<std::string> solver;
 	std::optional<std::string> mode;
+	std::optional<int> mutations;
 	std::set<std::string> ignore_outputs;
 };
 

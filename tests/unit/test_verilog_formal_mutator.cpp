@@ -152,6 +152,31 @@ static void test_no_formal_props_run_module()
 	assert(report.formal_coverage_pct() == 0.0);
 }
 
+static void test_adaptive_budget_and_timing_cache()
+{
+	verilog::verilog_formal_mutator::clear_timing_cache_for_test();
+
+	// Fast module (0.5s/mutant, 4 workers, 20s target -> 160 -> clamped to 100)
+	assert(verilog::verilog_formal_mutator::compute_adaptive_mutation_budget(0.5, 4, 20.0, 8, 100) == 100);
+	// Medium module (2.0s/mutant, 4 workers, 20s target -> 40)
+	assert(verilog::verilog_formal_mutator::compute_adaptive_mutation_budget(2.0, 4, 20.0, 8, 100) == 40);
+	// Heavy module (20.0s/mutant, 4 workers, 20s target -> 4 -> clamped to min 8)
+	assert(verilog::verilog_formal_mutator::compute_adaptive_mutation_budget(20.0, 4, 20.0, 8, 100) == 8);
+
+	// Timing cache roundtrip + EMA update
+	assert(!verilog::verilog_formal_mutator::get_cached_sec_per_mutant("/tmp/proj_a", "alu8").has_value());
+	verilog::verilog_formal_mutator::record_sec_per_mutant("/tmp/proj_a", "alu8", 2.0);
+	auto c1 = verilog::verilog_formal_mutator::get_cached_sec_per_mutant("/tmp/proj_a", "alu8");
+	assert(c1.has_value() && std::abs(*c1 - 2.0) < 0.01);
+
+	// EMA: 0.6 * 4.0 + 0.4 * 2.0 = 3.2
+	verilog::verilog_formal_mutator::record_sec_per_mutant("/tmp/proj_a", "alu8", 4.0);
+	auto c2 = verilog::verilog_formal_mutator::get_cached_sec_per_mutant("/tmp/proj_a", "alu8");
+	assert(c2.has_value() && std::abs(*c2 - 3.2) < 0.01);
+
+	verilog::verilog_formal_mutator::clear_timing_cache_for_test();
+}
+
 int main()
 {
 	test_watchdog::setup_watchdog();
@@ -161,6 +186,7 @@ int main()
 	test_normalize_sim_stdout();
 	test_coverage_metrics_and_dedup_ranking();
 	test_no_formal_props_run_module();
+	test_adaptive_budget_and_timing_cache();
 
 	std::cout << "test_verilog_formal_mutator passed!" << std::endl;
 	return 0;

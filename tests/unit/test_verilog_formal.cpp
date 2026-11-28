@@ -460,6 +460,21 @@ int main()
 	test_formal_comment_pragmas_and_precedence();
 	test_assume_guarantee_audit();
 
+	// Verify // formal: mutations=N pragma parsing
+	{
+		fs::path mut_props = fs::temp_directory_path() / "test_mut_pragma_props.sv";
+		{
+			std::ofstream ofs(mut_props);
+			ofs << "// formal: depth=26 mutations=15 solver=bitwuzla\nmodule m_props; endmodule\n";
+		}
+		std::vector<std::string> files = {mut_props.string()};
+		auto p = tools::verilog_formal_tool::parse_formal_pragmas(files);
+		assert(p.depth.has_value() && *p.depth == 26);
+		assert(p.mutations.has_value() && *p.mutations == 15);
+		assert(p.solver.has_value() && *p.solver == "bitwuzla");
+		fs::remove(mut_props);
+	}
+
 	std::cout << "PASS: test_verilog_formal\n";
 	return 0;
 }

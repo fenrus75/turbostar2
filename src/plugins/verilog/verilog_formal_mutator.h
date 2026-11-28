@@ -75,6 +75,7 @@ struct module_mutation_report {
 	std::string sim_skip_reason;
 	std::string error_message;
 	double elapsed_sec{0.0};
+	double avg_sec_per_mutant{0.0};
 	std::vector<mutation_outcome> outcomes;
 
 	[[nodiscard]] int formal_caught_count() const noexcept
@@ -121,6 +122,10 @@ struct mutation_run_config {
 	bool skip_sim{false};
 	bool gaps_mode{false}; // Early-stop once max_findings distinct non-equivalent gaps are found
 	int max_findings{5};
+	bool adaptive_budget{false};      // Dynamically scale max_mutations from per-module timing cache / pilot batch
+	double target_wall_sec{20.0};     // Target wall-clock budget per module when adaptive_budget is true
+	int min_mutations{8};             // Lower bound for adaptive mutation budget
+	int max_adaptive_mutations{100};  // Upper bound for adaptive mutation budget
 };
 
 /**
@@ -170,6 +175,23 @@ class verilog_formal_mutator
 	                                                        const std::string &project_root);
 
 	[[nodiscard]] static std::string_view verdict_label(mutation_verdict v) noexcept;
+
+	// Compute an adaptive mutation sample budget targeting `target_wall_sec` given
+	// per-mutant average execution time and worker parallelism, clamped to [min_muts, max_muts].
+	[[nodiscard]] static int compute_adaptive_mutation_budget(double avg_sec_per_mutant,
+	                                                          int workers,
+	                                                          double target_wall_sec,
+	                                                          int min_muts = 8,
+	                                                          int max_muts = 100) noexcept;
+
+	// Query/update the in-memory + persisted (<project_tmp>/verilog_mutation_timing.json) per-module
+	// EMA of seconds per evaluated mutant.
+	[[nodiscard]] static std::optional<double> get_cached_sec_per_mutant(std::string_view project_root,
+	                                                                     std::string_view module_name);
+	static void record_sec_per_mutant(std::string_view project_root,
+	                                  std::string_view module_name,
+	                                  double observed_sec_per_mutant);
+	static void clear_timing_cache_for_test();
 };
 
 } // namespace verilog

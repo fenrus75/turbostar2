@@ -3,15 +3,18 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <ctre.hpp>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <mutex>
+#include <nlohmann/json.hpp>
 #include <set>
 #include <sstream>
 #include <thread>
 #include <unistd.h>
+#include <unordered_map>
 
 #include "fs_utils.h"
 #include "mapped_file.h"
@@ -702,6 +705,93 @@ int verdict_priority(mutation_verdict v) noexcept
 	}
 }
 
+/*
+ * timing_cache_mutex() protects g_timing_cache (in-memory per-project/module EMA of seconds/mutant)
+ * and serializes reads/writes to <project_tmp>/verilog_mutation_timing.json.
+ * Locking Rules:
+ * - Held briefly during cache lookup/update and JSON file load/save; never held during subprocess runs.
+ */
+std::mutex &timing_cache_mutex()
+{
+	static std::mutex mtx;
+	return mtx;
+}
+
+std::unordered_map<std::string, double> &timing_cache_map()
+{
+	static std::unordered_map<std::string, double> cache;
+	return cache;
+}
+
+std::string make_timing_key(std::string_view project_root, std::string_view module_name)
+{
+	return std::format("{}::{}", project_root, module_name);
+}
+
+fs::path timing_store_path()
+{
+	return fs::path(fs_utils::get_project_tmp_dir()) / "verilog_mutation_timing.json";
+}
+
+void load_timing_store_locked(std::string_view project_root)
+{
+	std::error_code ec;
+	fs::path p = timing_store_path();
+	if (!fs::is_regular_file(p, ec)) {
+		return;
+	}
+	try {
+		std::ifstream ifs(p);
+		if (!ifs) {
+			return;
+		}
+		nlohmann::json j = nlohmann::json::parse(ifs);
+		if (!j.is_object()) {
+			return;
+		}
+		auto &cache = timing_cache_map();
+		for (const auto &[k, v] : j.items()) {
+			if (v.is_number() && v.get<double>() > 0.0) {
+				std::string full_key = make_timing_key(project_root, k);
+				if (!cache.contains(full_key)) {
+					cache[full_key] = v.get<double>();
+				}
+			}
+		}
+	} catch (...) {
+	}
+}
+
+void save_timing_store_locked(std::string_view project_root)
+{
+	std::error_code ec;
+	fs::path p = timing_store_path();
+	fs::create_directories(p.parent_path(), ec);
+
+	nlohmann::json j = nlohmann::json::object();
+	if (fs::is_regular_file(p, ec)) {
+		try {
+			std::ifstream ifs(p);
+			nlohmann::json existing = nlohmann::json::parse(ifs);
+			if (existing.is_object()) {
+				j = std::move(existing);
+			}
+		} catch (...) {
+		}
+	}
+
+	std::string prefix = std::format("{}::", project_root);
+	for (const auto &[k, v] : timing_cache_map()) {
+		if (k.starts_with(prefix) && v > 0.0) {
+			j[k.substr(prefix.size())] = v;
+		}
+	}
+	std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+	if (ofs) {
+		ofs << j.dump(2) << "\n";
+	}
+}
+
 } // namespace
 
 std::string mutation_candidate::dedup_key() const
@@ -956,6 +1046,63 @@ std::string_view verilog_formal_mutator::verdict_label(mutation_verdict v) noexc
 	}
 }
 
+int verilog_formal_mutator::compute_adaptive_mutation_budget(double avg_sec_per_mutant,
+                                                             int workers,
+                                                             double target_wall_sec,
+                                                             int min_muts,
+                                                             int max_muts) noexcept
+{
+	const int lo = std::max(1, min_muts);
+	const int hi = std::max(lo, max_muts);
+	const int w = std::max(1, workers);
+	if (avg_sec_per_mutant <= 0.001 || target_wall_sec <= 0.0) {
+		return hi;
+	}
+	const double est = (target_wall_sec * static_cast<double>(w)) / avg_sec_per_mutant;
+	const int rounded = static_cast<int>(std::floor(est));
+	return std::clamp(rounded, lo, hi);
+}
+
+std::optional<double> verilog_formal_mutator::get_cached_sec_per_mutant(std::string_view project_root,
+                                                                        std::string_view module_name)
+{
+	std::lock_guard<std::mutex> lock(timing_cache_mutex());
+	load_timing_store_locked(project_root);
+	auto &cache = timing_cache_map();
+	if (auto it = cache.find(make_timing_key(project_root, module_name)); it != cache.end()) {
+		return it->second;
+	}
+	return std::nullopt;
+}
+
+void verilog_formal_mutator::record_sec_per_mutant(std::string_view project_root,
+                                                   std::string_view module_name,
+                                                   double observed_sec_per_mutant)
+{
+	if (observed_sec_per_mutant <= 0.0) {
+		return;
+	}
+	std::lock_guard<std::mutex> lock(timing_cache_mutex());
+	load_timing_store_locked(project_root);
+	auto &cache = timing_cache_map();
+	std::string key = make_timing_key(project_root, module_name);
+	if (auto it = cache.find(key); it != cache.end() && it->second > 0.0) {
+		// Exponential moving average favoring recent runs while smoothing load spikes
+		it->second = 0.6 * observed_sec_per_mutant + 0.4 * it->second;
+	} else {
+		cache[key] = observed_sec_per_mutant;
+	}
+	save_timing_store_locked(project_root);
+}
+
+void verilog_formal_mutator::clear_timing_cache_for_test()
+{
+	std::lock_guard<std::mutex> lock(timing_cache_mutex());
+	timing_cache_map().clear();
+	std::error_code ec;
+	fs::remove(timing_store_path(), ec);
+}
+
 module_mutation_report verilog_formal_mutator::run_module(const mutation_run_config &cfg,
                                                           agentlib::background_task_handle &handle)
 {
@@ -977,11 +1124,27 @@ module_mutation_report verilog_formal_mutator::run_module(const mutation_run_con
 	fs::create_directories(work_guard.path, ec);
 
 	std::string path_prefix = build_path_prefix(cfg);
+	const size_t workers = std::max<size_t>(1, static_cast<size_t>(handle.allocated_workers()));
+
+	// Resolve adaptive mutation budget from cached per-module timing (or cold-start pilot batch)
+	mutation_run_config effective_cfg = cfg;
+	bool need_cold_pilot = false;
+	if (cfg.adaptive_budget && !cfg.gaps_mode) {
+		if (auto cached_sec = get_cached_sec_per_mutant(cfg.project_root, cfg.module_name)) {
+			effective_cfg.max_mutations = compute_adaptive_mutation_budget(
+			    *cached_sec, static_cast<int>(workers), cfg.target_wall_sec,
+			    cfg.min_mutations, cfg.max_adaptive_mutations);
+		} else {
+			// Cold-start: generate up to max_adaptive_mutations, then size after first pilot batch
+			effective_cfg.max_mutations = std::max(cfg.max_mutations, cfg.max_adaptive_mutations);
+			need_cold_pilot = true;
+		}
+	}
 
 	// Stage 1: Generate mutations
 	handle.set_stage(std::format("Generating mutations for {}", cfg.module_name));
 	std::string gen_err;
-	auto candidates = generate_mutations(cfg, work_guard.path, path_prefix, gen_err);
+	auto candidates = generate_mutations(effective_cfg, work_guard.path, path_prefix, gen_err);
 	if (!gen_err.empty()) {
 		report.error_message = gen_err;
 		report.elapsed_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_tp).count();
@@ -994,14 +1157,18 @@ module_mutation_report verilog_formal_mutator::run_module(const mutation_run_con
 		return report;
 	}
 
-	const size_t workers = std::max<size_t>(1, static_cast<size_t>(handle.allocated_workers()));
-	const size_t batch_size = cfg.gaps_mode ? std::max<size_t>(workers * 2, 4) : candidates.size();
-
+	size_t target_eval_count = candidates.size();
 	std::set<std::string> found_gap_keys;
 	size_t cursor = 0;
 
-	while (cursor < candidates.size() && !handle.is_cancelled()) {
-		const size_t batch_end = std::min(candidates.size(), cursor + batch_size);
+	while (cursor < target_eval_count && !handle.is_cancelled()) {
+		size_t batch_size = target_eval_count - cursor;
+		if (cfg.gaps_mode) {
+			batch_size = std::max<size_t>(workers * 2, 4);
+		} else if (need_cold_pilot && cursor == 0) {
+			batch_size = std::min<size_t>(std::max<size_t>(workers, 2), 4);
+		}
+		const size_t batch_end = std::min(target_eval_count, cursor + batch_size);
 		const size_t batch_offset = report.outcomes.size();
 		for (size_t i = cursor; i < batch_end; ++i) {
 			mutation_outcome mo;
@@ -1026,13 +1193,13 @@ module_mutation_report verilog_formal_mutator::run_module(const mutation_run_con
 						break;
 					}
 					size_t idx = batch_offset + local_i;
-					run_formal_on_mutant(cfg, report.outcomes[idx].candidate, work_guard.path, path_prefix, handle,
-					                     report.outcomes[idx]);
+					run_formal_on_mutant(effective_cfg, report.outcomes[idx].candidate, work_guard.path,
+					                     path_prefix, handle, report.outcomes[idx]);
 					size_t done = done_in_batch.fetch_add(1) + 1;
 					handle.set_progress(static_cast<int64_t>(cursor + done),
-					                    static_cast<int64_t>(candidates.size()),
+					                    static_cast<int64_t>(target_eval_count),
 					                    std::format("Formal screening {} ({}/{})",
-					                                cfg.module_name, cursor + done, candidates.size()));
+					                                cfg.module_name, cursor + done, target_eval_count));
 				}
 			});
 		}
@@ -1054,8 +1221,8 @@ module_mutation_report verilog_formal_mutator::run_module(const mutation_run_con
 		if (!formal_survivors.empty() && !handle.is_cancelled()) {
 			handle.set_stage(std::format("Sim screening {} formal survivors for {}",
 			                             formal_survivors.size(), cfg.module_name));
-			run_sim_screening_on_survivors(cfg, formal_survivors, report.outcomes, work_guard.path, path_prefix,
-			                               handle, report.sim_skip_reason);
+			run_sim_screening_on_survivors(effective_cfg, formal_survivors, report.outcomes, work_guard.path,
+			                               path_prefix, handle, report.sim_skip_reason);
 		}
 
 		// Collect remaining survivors for Stage 4 (lazy equivalence miter)
@@ -1081,7 +1248,7 @@ module_mutation_report verilog_formal_mutator::run_module(const mutation_run_con
 						if (k >= eq_survivors.size()) {
 							break;
 						}
-						run_equivalence_check_on_survivor(cfg, work_guard.path, path_prefix, handle,
+						run_equivalence_check_on_survivor(effective_cfg, work_guard.path, path_prefix, handle,
 						                                  report.outcomes[eq_survivors[k]]);
 					}
 				});
@@ -1130,14 +1297,38 @@ module_mutation_report verilog_formal_mutator::run_module(const mutation_run_con
 		}
 
 		cursor = batch_end;
+
+		// After cold-start pilot batch, dynamically resize remaining evaluation budget
+		if (need_cold_pilot) {
+			need_cold_pilot = false;
+			double pilot_sum = 0.0;
+			for (size_t idx = batch_offset; idx < report.outcomes.size(); ++idx) {
+				pilot_sum += report.outcomes[idx].elapsed_sec;
+			}
+			const double pilot_avg = (bcount > 0) ? (pilot_sum / static_cast<double>(bcount)) : 0.0;
+			const int adapted = compute_adaptive_mutation_budget(
+			    pilot_avg, static_cast<int>(workers), cfg.target_wall_sec,
+			    cfg.min_mutations, cfg.max_adaptive_mutations);
+			target_eval_count = std::min(candidates.size(), static_cast<size_t>(adapted));
+			report.total_generated = static_cast<int>(target_eval_count);
+		}
+
 		if (cfg.gaps_mode && cfg.max_findings > 0 &&
 		    static_cast<int>(found_gap_keys.size()) >= cfg.max_findings) {
-			report.early_stopped = (cursor < candidates.size());
+			report.early_stopped = (cursor < target_eval_count);
 			break;
 		}
 	}
 
 	report.elapsed_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_tp).count();
+	if (report.total_evaluated > 0) {
+		double sum_mut_sec = 0.0;
+		for (const auto &o : report.outcomes) {
+			sum_mut_sec += o.elapsed_sec;
+		}
+		report.avg_sec_per_mutant = sum_mut_sec / static_cast<double>(report.total_evaluated);
+		record_sec_per_mutant(cfg.project_root, cfg.module_name, report.avg_sec_per_mutant);
+	}
 	return report;
 }
 

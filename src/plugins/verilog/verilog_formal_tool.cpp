@@ -1125,6 +1125,11 @@ formal_pragma_config verilog_formal_tool::parse_formal_pragmas(std::span<const s
 					    val == "prove+cover" || val == "bmc+cover" || val == "all") {
 						cfg.mode = std::move(val);
 					}
+				} else if (key == "mutations" || key == "mutation_count") {
+					int v = 0;
+					if (parse_int(val, v)) {
+						cfg.mutations = std::clamp(v, 1, 500);
+					}
 				} else if (key == "ignore_outputs" || key == "unchecked_ok") {
 					// Preserve original signal name case; split comma-separated list
 					size_t p_idx = 0;
@@ -1350,7 +1355,6 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 		verilog::fpga_project_settings::load_testbenches(project_root, configured_tbs, tb_cfg_path, tb_err);
 
 		const int default_muts = gaps_mode ? 60 : (mut_targets.size() > 1 ? 20 : 40);
-		const int mut_budget = args_.mutations.value_or(default_muts);
 
 		std::vector<verilog::module_mutation_report> reports;
 		reports.reserve(mut_targets.size());
@@ -1368,7 +1372,6 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 			mcfg.yosys_bin = yosys_bin;
 			mcfg.verilator_bin = verilator_bin;
 			mcfg.use_slang = use_slang_mut;
-			mcfg.max_mutations = mut_budget;
 			mcfg.seed = args_.seed;
 			mcfg.skip_sim = args_.skip_sim;
 			mcfg.gaps_mode = gaps_mode;
@@ -1408,14 +1411,15 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 				}
 			}
 
-			// Apply per-module // formal: pragmas (depth, solver)
+			// Apply per-module // formal: pragmas (depth, solver, timeout, mutations)
 			int mod_depth = args_.depth;
 			bool depth_from_pragma = false;
 			int mod_timeout = args_.timeout_sec;
 			std::string mod_solver_req = args_.solver;
 			std::string mod_mode_unused = "all";
+			formal_pragma_config pragma;
 			if (!mcfg.formal_files.empty()) {
-				formal_pragma_config pragma = parse_formal_pragmas(mcfg.formal_files);
+				pragma = parse_formal_pragmas(mcfg.formal_files);
 				resolve_module_formal_config(args_, pragma, mod_depth, depth_from_pragma, mod_timeout,
 				                             mod_solver_req, mod_mode_unused);
 			}
@@ -1423,6 +1427,19 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 			std::string resolved_mod_solver = detect_smt_solver(sby_dir, mod_solver_req);
 			mcfg.solver = resolved_mod_solver.empty() ? solver : resolved_mod_solver;
 			mcfg.per_mutant_timeout_sec = std::clamp(mod_timeout / 4, 15, 120);
+
+			// Mutation budget precedence: explicit arg > // formal: mutations=N > adaptive timing store
+			if (args_.mutations.has_value()) {
+				mcfg.max_mutations = *args_.mutations;
+				mcfg.adaptive_budget = false;
+			} else if (pragma.mutations.has_value()) {
+				mcfg.max_mutations = *pragma.mutations;
+				mcfg.adaptive_budget = false;
+			} else {
+				mcfg.max_mutations = default_muts;
+				mcfg.adaptive_budget = !gaps_mode;
+				mcfg.target_wall_sec = (mut_targets.size() > 1) ? 20.0 : 45.0;
+			}
 
 			reports.push_back(verilog::verilog_formal_mutator::run_module(mcfg, handle));
 		}
