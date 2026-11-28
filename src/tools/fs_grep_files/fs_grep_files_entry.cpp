@@ -837,12 +837,8 @@ std::string fs_grep_files_tool::execute(agentlib::tool_context &ctx)
 			}
 
 			const size_t total_disk_paths = disk_paths.size();
-			static const size_t cached_online_cpus = []() noexcept -> size_t {
-				long n = ::sysconf(_SC_NPROCESSORS_ONLN);
-				return (n > 0) ? static_cast<size_t>(n) : 1ULL;
-			}();
 			const size_t num_workers =
-			    (total_disk_paths < 32) ? 1 : std::min<size_t>(cached_online_cpus, total_disk_paths);
+			    (total_disk_paths < 32) ? 1 : std::min<size_t>(fs_utils::get_max_parallel_jobs(0), total_disk_paths);
 
 			if (num_workers <= 1) {
 				for (const auto &path : disk_paths) {

@@ -357,8 +357,7 @@ verilog_sim_build_cache::scoped_eda_permit::~scoped_eda_permit()
 
 void verilog_sim_build_cache::acquire_eda_permit()
 {
-	unsigned int hw = std::thread::hardware_concurrency();
-	const size_t max_jobs = std::max<size_t>(2, hw == 0 ? 4u : hw);
+	const size_t max_jobs = fs_utils::get_max_parallel_jobs();
 	std::unique_lock<std::mutex> lk(eda_permit_mutex_);
 	eda_permit_cv_.wait(lk, [&]() { return active_eda_jobs_ < max_jobs; });
 	++active_eda_jobs_;
@@ -848,9 +847,8 @@ void verilog_sim_build_cache::run_aot_precompile_batch(const std::string &projec
 		return;
 	}
 
-	// Rate-limit AOT compiles to half of available CPU cores, running 1 testbench at a time
-	unsigned int hw_threads = std::thread::hardware_concurrency();
-	size_t half_cores = std::max<size_t>(1, (hw_threads == 0 ? 4u : hw_threads) / 2);
+	// Rate-limit AOT compiles to half of available RAM+CPU-bounded parallel jobs, running 1 testbench at a time
+	size_t half_cores = std::max<size_t>(1, fs_utils::get_max_parallel_jobs() / 2);
 
 	for (const auto &tb : targets) {
 		if (stoken.stop_requested() || active_simulate_calls_.load(std::memory_order_acquire) > 0) {

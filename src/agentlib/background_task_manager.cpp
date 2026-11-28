@@ -32,6 +32,7 @@ struct background_task_entry {
 	std::chrono::steady_clock::time_point started_at{};
 	std::chrono::steady_clock::time_point finished_at{};
 	int start_delay_sec{0};
+	size_t allocated_workers{1};
 	bool early_start{false};
 	bool was_backgrounded{false};
 	std::atomic<bool> cancel_requested{false};
@@ -52,8 +53,9 @@ background_task_handle::background_task_handle(std::shared_ptr<background_task_e
 {
 }
 
-background_task_handle::background_task_handle(progress_callback_fn progress_cb)
+background_task_handle::background_task_handle(progress_callback_fn progress_cb, size_t allocated_workers)
 	: progress_cb_(std::move(progress_cb))
+	, cli_allocated_workers_(std::max<size_t>(1, allocated_workers))
 {
 }
 
@@ -118,6 +120,11 @@ std::string_view background_task_handle::task_id() const noexcept
 	return entry_ ? std::string_view(entry_->task_id) : std::string_view{};
 }
 
+size_t background_task_handle::allocated_workers() const noexcept
+{
+	return entry_ ? std::max<size_t>(1, entry_->allocated_workers) : cli_allocated_workers_;
+}
+
 background_task_manager &background_task_manager::get_instance()
 {
 	static background_task_manager instance;
@@ -131,22 +138,17 @@ background_task_manager::~background_task_manager()
 
 size_t background_task_manager::detect_soft_concurrency_limit()
 {
-	unsigned int hw_cores = std::thread::hardware_concurrency();
-	if (hw_cores == 0) {
-		hw_cores = 4;
-	}
-	size_t cpu_slots = std::max<size_t>(2, static_cast<size_t>(hw_cores) / 4);
+	return fs_utils::get_max_parallel_jobs(2, 4);
+}
 
-	size_t mem_slots = cpu_slots;
-	long pages = ::sysconf(_SC_PHYS_PAGES);
-	long page_size = ::sysconf(_SC_PAGESIZE);
-	if (pages > 0 && page_size > 0) {
-		uint64_t total_bytes = static_cast<uint64_t>(pages) * static_cast<uint64_t>(page_size);
-		uint64_t total_gb = total_bytes / (1024ULL * 1024ULL * 1024ULL);
-		mem_slots = std::max<size_t>(2, static_cast<size_t>(total_gb / 4ULL));
+size_t background_task_manager::compute_allocated_slots_locked(task_concurrency_hint hint, size_t total_budget) const noexcept
+{
+	if (hint.mode == task_parallelism::sequential) {
+		return 1;
 	}
-
-	return std::min(cpu_slots, mem_slots);
+	const size_t free_slots = (running_count_ < total_budget) ? (total_budget - running_count_) : 1;
+	const size_t want = (hint.max_needed > 0) ? std::min(hint.max_needed, total_budget) : total_budget;
+	return std::max<size_t>(1, std::min(want, free_slots));
 }
 
 std::string_view background_task_manager::status_to_string(background_task_status st) noexcept
@@ -273,12 +275,20 @@ task_run_result background_task_manager::run_with_wait(std::string_view prefix,
                                                        int wait_sec,
                                                        bool wait_is_default,
                                                        tool_context &ctx,
-                                                       work_fn work)
+                                                       work_fn work,
+                                                       task_concurrency_hint concurrency)
 {
 	// Synchronous inline fast-path (e.g. standalone CLI mode)
 	if (wait_sec < 0) {
 		task_run_result res;
-		background_task_handle cli_handle(ctx.progress_callback);
+		const size_t total_budget = (test_soft_limit_ > 0) ? test_soft_limit_ : detect_soft_concurrency_limit();
+		size_t cli_workers = 1;
+		if (concurrency.mode == task_parallelism::parallel) {
+			cli_workers = (concurrency.max_needed > 0)
+			                  ? std::max<size_t>(1, std::min(concurrency.max_needed, total_budget))
+			                  : std::max<size_t>(1, total_budget);
+		}
+		background_task_handle cli_handle(ctx.progress_callback, cli_workers);
 		std::string summary;
 		res.succeeded = work(cli_handle, res.output, summary);
 		res.completed = true;
@@ -302,9 +312,9 @@ task_run_result background_task_manager::run_with_wait(std::string_view prefix,
 			entry->result_disk_path = (fs::path(tmp_dir) / "tasks" / std::format("{}.md", entry->task_id)).string();
 		}
 
-		size_t soft_limit = (test_soft_limit_ > 0) ? test_soft_limit_ : detect_soft_concurrency_limit();
-		if (running_count_ >= soft_limit) {
-			size_t overflow = (running_count_ - soft_limit) + 1;
+		size_t total_budget = (test_soft_limit_ > 0) ? test_soft_limit_ : detect_soft_concurrency_limit();
+		if (running_count_ >= total_budget) {
+			size_t overflow = (running_count_ - total_budget) + 1;
 			start_delay_ms = std::min<int>(30000, static_cast<int>(overflow) * pacing_step_ms_);
 			entry->start_delay_sec = (start_delay_ms + 999) / 1000;
 			entry->status = background_task_status::queued;
@@ -312,7 +322,8 @@ task_run_result background_task_manager::run_with_wait(std::string_view prefix,
 		} else {
 			entry->status = background_task_status::running;
 			entry->started_at = entry->created_at;
-			++running_count_;
+			entry->allocated_workers = compute_allocated_slots_locked(concurrency, total_budget);
+			running_count_ += entry->allocated_workers;
 		}
 
 		tasks_[entry->task_id] = entry;
@@ -328,7 +339,7 @@ task_run_result background_task_manager::run_with_wait(std::string_view prefix,
 	// Launch tracked worker thread
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
-		worker_threads_.emplace_back([this, entry, start_delay_ms, weak_agent, work = std::move(work)]() mutable {
+		worker_threads_.emplace_back([this, entry, start_delay_ms, weak_agent, concurrency, work = std::move(work)]() mutable {
 			fs_utils::set_current_thread_name(std::format("bg_{}", entry->task_id));
 
 			// 1. Optional gradual pacing delay (cancelled early if another task frees a slot)
@@ -353,9 +364,11 @@ task_run_result background_task_manager::run_with_wait(std::string_view prefix,
 					return;
 				}
 
+				size_t total_budget = (test_soft_limit_ > 0) ? test_soft_limit_ : detect_soft_concurrency_limit();
 				entry->status = background_task_status::running;
 				entry->started_at = std::chrono::steady_clock::now();
-				++running_count_;
+				entry->allocated_workers = compute_allocated_slots_locked(concurrency, total_budget);
+				running_count_ += entry->allocated_workers;
 			}
 
 			// 2. Execute work outside mutex_
@@ -397,9 +410,7 @@ task_run_result background_task_manager::run_with_wait(std::string_view prefix,
 			std::string notify_msg;
 			{
 				std::lock_guard<std::mutex> lock(mutex_);
-				if (running_count_ > 0) {
-					--running_count_;
-				}
+				running_count_ = (running_count_ > entry->allocated_workers) ? (running_count_ - entry->allocated_workers) : 0;
 				entry->finished_at = std::chrono::steady_clock::now();
 				if (cancelled) {
 					entry->status = background_task_status::cancelled;

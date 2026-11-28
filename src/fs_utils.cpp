@@ -28,6 +28,7 @@
 #include <sstream>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <unordered_map>
 #include "event_logger.h"
@@ -973,6 +974,49 @@ std::string filename_suggest_alternative(/* untrusted */ std::string_view untrus
 	});
 
 	return matches.front().rel_path;
+}
+
+size_t get_cpu_core_count() noexcept
+{
+	static const size_t cached_cores = []() noexcept -> size_t {
+		unsigned int hw = std::thread::hardware_concurrency();
+		if (hw > 0) {
+			return static_cast<size_t>(hw);
+		}
+		long n = ::sysconf(_SC_NPROCESSORS_ONLN);
+		return (n > 0) ? static_cast<size_t>(n) : 1ULL;
+	}();
+	return cached_cores;
+}
+
+size_t get_total_ram_gb() noexcept
+{
+	static const size_t cached_ram_gb = []() noexcept -> size_t {
+		long pages = ::sysconf(_SC_PHYS_PAGES);
+		long page_size = ::sysconf(_SC_PAGESIZE);
+		if (pages > 0 && page_size > 0) {
+			uint64_t total_bytes = static_cast<uint64_t>(pages) * static_cast<uint64_t>(page_size);
+			return static_cast<size_t>(total_bytes / (1024ULL * 1024ULL * 1024ULL));
+		}
+		return 0;
+	}();
+	return cached_ram_gb;
+}
+
+size_t get_max_parallel_jobs(size_t ram_gb_per_job, size_t os_reserve_gb) noexcept
+{
+	const size_t cores = get_cpu_core_count();
+	if (ram_gb_per_job == 0) {
+		return cores;
+	}
+	const size_t total_ram_gb = get_total_ram_gb();
+	if (total_ram_gb == 0) {
+		// Unable to query host RAM; fall back conservatively to CPU cores
+		return cores;
+	}
+	const size_t usable_ram_gb = (total_ram_gb > os_reserve_gb) ? (total_ram_gb - os_reserve_gb) : 0;
+	const size_t mem_slots = usable_ram_gb / ram_gb_per_job; // rounds down
+	return std::max<size_t>(1, std::min(cores, mem_slots));
 }
 
 } // namespace fs_utils

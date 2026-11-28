@@ -57,6 +57,25 @@ struct background_task_entry;
 // Thread-safe handle passed into long-running tool work lambdas for live progress
 // reporting and cooperative cancellation. Default-constructed handles are safe no-ops
 // for synchronous CLI/test invocations.
+enum class task_parallelism {
+	sequential, // Uses 1 worker slot
+	parallel    // Elastic: claims available slots up to max_needed (0 = unbounded)
+};
+
+struct task_concurrency_hint {
+	task_parallelism mode{task_parallelism::sequential};
+	size_t max_needed{1};
+
+	static constexpr task_concurrency_hint sequential() noexcept
+	{
+		return {task_parallelism::sequential, 1};
+	}
+	static constexpr task_concurrency_hint parallel(size_t max_needed = 0) noexcept
+	{
+		return {task_parallelism::parallel, max_needed};
+	}
+};
+
 class background_task_handle
 {
       public:
@@ -64,17 +83,19 @@ class background_task_handle
 
 	background_task_handle() = default;
 	explicit background_task_handle(std::shared_ptr<background_task_entry> entry);
-	explicit background_task_handle(progress_callback_fn progress_cb);
+	explicit background_task_handle(progress_callback_fn progress_cb, size_t allocated_workers = 1);
 
 	void set_progress(int64_t current, int64_t total, std::string_view stage = "");
 	void set_stage(std::string_view stage);
 	void set_cancel_callback(std::function<void()> cb);
 	bool is_cancelled() const noexcept;
 	std::string_view task_id() const noexcept;
+	size_t allocated_workers() const noexcept;
 
       private:
 	std::shared_ptr<background_task_entry> entry_;
 	progress_callback_fn progress_cb_;
+	size_t cli_allocated_workers_{1};
 };
 
 // Process-wide manager for bounded-wait auto-backgrounded tool tasks.
@@ -88,8 +109,8 @@ class background_task_manager
 
 	static background_task_manager &get_instance();
 
-	// Computes soft concurrency limit from host CPU cores and RAM:
-	// min(max(2, cores / 4), max(2, ram_gb / 4)).
+	// Computes total parallel worker slot budget from host CPU cores and RAM:
+	// fs_utils::get_max_parallel_jobs(2, 4) — reserves 4 GB for OS, 2 GB per job, >= 1.
 	static size_t detect_soft_concurrency_limit();
 
 	static std::string_view status_to_string(background_task_status st) noexcept;
@@ -106,7 +127,8 @@ class background_task_manager
 	                              int wait_sec,
 	                              bool wait_is_default,
 	                              tool_context &ctx,
-	                              work_fn work);
+	                              work_fn work,
+	                              task_concurrency_hint concurrency = task_concurrency_hint::sequential());
 
 	// Wait up to wait_sec (0 = instant snapshot) for task_id to finish.
 	// Optionally populates out_result with the task's output if completed.
@@ -153,6 +175,7 @@ class background_task_manager
 	background_task_manager(const background_task_manager &) = delete;
 	background_task_manager &operator=(const background_task_manager &) = delete;
 
+	size_t compute_allocated_slots_locked(task_concurrency_hint hint, size_t total_budget) const noexcept;
 	void wake_earliest_queued_locked();
 	void prune_completed_locked();
 	void reap_finished_threads_locked();

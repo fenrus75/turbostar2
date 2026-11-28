@@ -1,6 +1,7 @@
 // Tested source file: src/agentlib/background_task_manager.cpp, src/tools/manage_task/manage_task_entry.cpp
 #include "agentlib/background_task_manager.h"
 #include "agentlib/tool_context.h"
+#include "fs_utils.h"
 #include "test_watchdog.h"
 #include "tools/manage_task/manage_task.h"
 #include "vfs/system_vfs_provider.h"
@@ -246,16 +247,91 @@ static void test_cli_inline_progress_callback()
 	assert(updates[2].find("3/3") != std::string::npos && updates[2].find("mod_c") != std::string::npos);
 }
 
+static void test_weighted_parallel_slot_budget()
+{
+	assert(fs_utils::get_cpu_core_count() >= 1);
+	assert(fs_utils::get_max_parallel_jobs() >= 1);
+	assert(fs_utils::get_max_parallel_jobs() <= fs_utils::get_cpu_core_count());
+	assert(fs_utils::get_max_parallel_jobs(0) == fs_utils::get_cpu_core_count());
+
+	auto &mgr = agentlib::background_task_manager::get_instance();
+	mgr.clear_for_test();
+	mgr.set_soft_concurrency_limit_for_test(4);
+	mgr.set_pacing_step_ms_for_test(3000);
+
+	agentlib::tool_context ctx;
+	std::atomic<bool> gate{false};
+	std::atomic<size_t> t1_workers{0};
+	std::atomic<size_t> t2_workers{0};
+
+	// Launch parallel task needing at most 3 of 4 slots -> should get 3 slots
+	auto r1 = mgr.run_with_wait(
+	    "sim", "verilog_simulate", "3 tbs", 0, false, ctx,
+	    [&](agentlib::background_task_handle &h, std::string &out, std::string &sum) {
+		    t1_workers.store(h.allocated_workers(), std::memory_order_release);
+		    while (!gate.load(std::memory_order_acquire) && !h.is_cancelled()) {
+			    std::this_thread::sleep_for(10ms);
+		    }
+		    out = "r1";
+		    sum = "ok";
+		    return true;
+	    },
+	    agentlib::task_concurrency_hint::parallel(3));
+	assert(!r1.completed);
+
+	// Wait briefly for r1 to record allocated_workers
+	for (int i = 0; i < 50 && t1_workers.load(std::memory_order_acquire) == 0; ++i) {
+		std::this_thread::sleep_for(5ms);
+	}
+	assert(t1_workers.load(std::memory_order_acquire) == 3);
+
+	// Launch unbounded parallel task while 1 of 4 slots remains -> should immediately claim the 1 remaining slot
+	auto r2 = mgr.run_with_wait(
+	    "build", "fs_compile_project", "build", 0, false, ctx,
+	    [&](agentlib::background_task_handle &h, std::string &out, std::string &sum) {
+		    t2_workers.store(h.allocated_workers(), std::memory_order_release);
+		    while (!gate.load(std::memory_order_acquire) && !h.is_cancelled()) {
+			    std::this_thread::sleep_for(10ms);
+		    }
+		    out = "r2";
+		    sum = "ok";
+		    return true;
+	    },
+	    agentlib::task_concurrency_hint::parallel());
+	assert(!r2.completed);
+	for (int i = 0; i < 50 && t2_workers.load(std::memory_order_acquire) == 0; ++i) {
+		std::this_thread::sleep_for(5ms);
+	}
+	assert(t2_workers.load(std::memory_order_acquire) == 1);
+
+	// Now 4/4 slots are occupied; a 3rd task must enter queued state
+	auto r3 = mgr.run_with_wait(
+	    "formal", "verilog_formal", "mod", 0, false, ctx,
+	    [](agentlib::background_task_handle &, std::string &out, std::string &sum) {
+		    out = "r3";
+		    sum = "ok";
+		    return true;
+	    },
+	    agentlib::task_concurrency_hint::sequential());
+	auto info3 = mgr.get_task_info(r3.task_id);
+	assert(info3.has_value() && info3->status == agentlib::background_task_status::queued);
+
+	gate.store(true, std::memory_order_release);
+	assert(mgr.wait_for_task(r3.task_id, 5).has_value());
+	mgr.clear_for_test();
+}
+
 int main()
 {
 	test_watchdog::setup_watchdog(30);
 
-	assert(agentlib::background_task_manager::detect_soft_concurrency_limit() >= 2);
+	assert(agentlib::background_task_manager::detect_soft_concurrency_limit() >= 1);
 	test_fast_path_sync_and_cli();
 	test_async_progress_vfs_and_manage_task();
 	test_gradual_pacing_single_fifo_early_start();
 	test_cancel_via_manage_task();
 	test_cli_inline_progress_callback();
+	test_weighted_parallel_slot_budget();
 
 	std::cout << "PASS: test_background_task_manager\n";
 	return 0;

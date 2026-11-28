@@ -51,28 +51,7 @@ std::string fs_compile_project_tool::execute(agentlib::tool_context &ctx)
 			build_dir = project_manager::get_instance().resolve_build_dir();
 		}
 	}
-	std::string cmd;
-
-	if (build_system == "meson") {
-		cmd = "meson compile -C " + build_dir;
-		if (args_.clean) {
-			cmd = "ninja -C " + build_dir + " clean && " + cmd;
-		}
-	} else if (build_system == "cmake") {
-		cmd = "cmake --build " + build_dir;
-		if (args_.clean) {
-			cmd = "cmake --build " + build_dir + " --target clean && " + cmd;
-		}
-	} else if (build_system == "make") {
-		cmd = "make -C " + build_dir;
-		if (args_.clean) {
-			cmd = "make -C " + build_dir + " clean && " + cmd;
-		}
-	} else {
-		cmd = build_system + " " + build_dir; // Fallback
-	}
-
-	cmd = "export LC_ALL=C.UTF-8 LANG=C.UTF-8 && " + cmd;
+	bool clean = args_.clean;
 
 	bool wait_is_default = (args_.wait_sec < 0);
 	int wait_sec = wait_is_default ? ctx.default_wait_sec() : std::clamp(args_.wait_sec, 0, 120);
@@ -86,15 +65,37 @@ std::string fs_compile_project_tool::execute(agentlib::tool_context &ctx)
 	}
 	std::string attribution_notes = agentlib::get_all_file_health_attribution_notes(ctx);
 	std::string workspace_dir = ctx.fs_security.get_working_directory().string();
-	std::string target_summary = args_.clean ? std::format("{} (clean)", build_dir) : build_dir;
+	std::string target_summary = clean ? std::format("{} (clean)", build_dir) : build_dir;
 	auto interaction = interaction_;
 	auto trigger_ui_update = ctx.trigger_ui_update;
 	int timeout = args_.timeout_sec;
 
 	auto task_res = agentlib::background_task_manager::get_instance().run_with_wait(
 	    "build", "fs_compile_project", target_summary, wait_sec, wait_is_default, ctx,
-	    [cmd, workspace_dir, timeout, interaction, trigger_ui_update, weak_agent, attribution_notes](
+	    [build_system, build_dir, clean, workspace_dir, timeout, interaction, trigger_ui_update, weak_agent, attribution_notes](
 		agentlib::background_task_handle &handle, std::string &out_result, std::string &out_summary) -> bool {
+		    const size_t jobs = handle.allocated_workers();
+		    std::string cmd;
+		    if (build_system == "meson") {
+			    cmd = std::format("meson compile -j {} -C {}", jobs, build_dir);
+			    if (clean) {
+				    cmd = std::format("ninja -C {} clean && {}", build_dir, cmd);
+			    }
+		    } else if (build_system == "cmake") {
+			    cmd = std::format("cmake --build {} -j {}", build_dir, jobs);
+			    if (clean) {
+				    cmd = std::format("cmake --build {} --target clean && {}", build_dir, cmd);
+			    }
+		    } else if (build_system == "make") {
+			    cmd = std::format("make -j {} -C {}", jobs, build_dir);
+			    if (clean) {
+				    cmd = std::format("make -C {} clean && {}", build_dir, cmd);
+			    }
+		    } else {
+			    cmd = build_system + " " + build_dir; // Fallback
+		    }
+		    cmd = "export LC_ALL=C.UTF-8 LANG=C.UTF-8 && " + cmd;
+
 		    handle.set_stage("Building project");
 		    terminal_command_runner runner(interaction, trigger_ui_update);
 		    runner.set_enable_crash_catcher(true);
@@ -172,7 +173,8 @@ std::string fs_compile_project_tool::execute(agentlib::tool_context &ctx)
 		    out_result = std::format("{}```bash\n$ {}\n{}\n```", summary_header, cmd, output);
 		    out_summary = (exit_code == 0) ? "Build succeeded" : std::format("Build failed (exit {})", exit_code);
 		    return exit_code == 0;
-	    });
+	    },
+	    agentlib::task_concurrency_hint::parallel());
 
 	if (task_res.completed) {
 		if (task_res.succeeded) {

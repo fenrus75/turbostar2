@@ -283,8 +283,7 @@ std::shared_ptr<standard_lsp_backend::server_instance> standard_lsp_backend::get
 	// Try to start the server on demand
 	if (lang_id == "cpp") {
 		std::string build_dir = config_manager::get_instance().get_build_directory();
-		unsigned int num_cores = std::thread::hardware_concurrency();
-		unsigned int clangd_jobs = std::clamp(num_cores / 2, 2u, 8u);
+		size_t clangd_jobs = std::clamp<size_t>(fs_utils::get_max_parallel_jobs() / 2, 1, 8);
 		start_server("clangd",
 			     {"-log=error", std::format("--compile-commands-dir={}", build_dir), std::format("-j={}", clangd_jobs),
 			      "--malloc-trim", "--background-index"},

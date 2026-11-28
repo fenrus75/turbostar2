@@ -133,6 +133,14 @@ std::string get_project_perf_dir();
 std::string get_turbocatch_lib_path();
 std::string find_executable(std::string_view name);
 
+// Central hardware parallelism helpers (cached once per process).
+// Reserves os_reserve_gb (default 4 GB) for the OS before dividing remaining RAM by ram_gb_per_job
+// (rounding down), clamps to CPU core count, and always returns at least 1.
+// Pass ram_gb_per_job == 0 for lightweight memory-neutral CPU scans (returns CPU core count).
+size_t get_cpu_core_count() noexcept;
+size_t get_total_ram_gb() noexcept;
+size_t get_max_parallel_jobs(size_t ram_gb_per_job = 2, size_t os_reserve_gb = 4) noexcept;
+
 // Formatted overload of execute_command_sync (excludes cancel-predicate overloads where an argument is invocable)
 template <typename... Args>
 	requires(sizeof...(Args) > 0 && !(std::invocable<Args> || ...))

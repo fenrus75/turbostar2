@@ -218,37 +218,38 @@ std::string fs_run_tests_tool::execute(agentlib::tool_context &ctx)
 	const auto &resolved = res.resolved_names;
 	bool did_substring_expand = res.did_substring_expand;
 
-	std::string cmd;
-
-	if (build_system == "meson") {
-		cmd = "CCACHE_DISABLE=1 MESON_TESTTHREADS=2 meson test --print-errorlogs -C " + build_path.string();
-		if (verbose_ == "true") {
-			cmd += " -v";
-		}
-
-		for (const auto &t : resolved) {
-			cmd += " " + fs_utils::escape_shell_arg(t);
-		}
-	} else if (build_system == "cmake") {
-		cmd = "ctest --output-on-failure --test-dir " + build_path.string();
-		if (verbose_ == "true") {
-			cmd += " -V";
-		}
-		if (!resolved.empty()) {
-			cmd += " -R \"^(";
-			for (size_t i = 0; i < resolved.size(); ++i) {
-				cmd += escape_ctest_regex(resolved[i]);
-				if (i < resolved.size() - 1)
-					cmd += "|";
+	std::string build_path_str = build_path.string();
+	auto build_test_cmd = [build_system, build_path_str, verbose = verbose_, resolved](size_t jobs) -> std::string {
+		std::string c;
+		if (build_system == "meson") {
+			c = std::format("CCACHE_DISABLE=1 MESON_TESTTHREADS={} meson test --print-errorlogs -C {}", jobs, build_path_str);
+			if (verbose == "true") {
+				c += " -v";
 			}
-			cmd += ")$\"";
+			for (const auto &t : resolved) {
+				c += " " + fs_utils::escape_shell_arg(t);
+			}
+		} else if (build_system == "cmake") {
+			c = std::format("ctest -j {} --output-on-failure --test-dir {}", jobs, build_path_str);
+			if (verbose == "true") {
+				c += " -V";
+			}
+			if (!resolved.empty()) {
+				c += " -R \"^(";
+				for (size_t i = 0; i < resolved.size(); ++i) {
+					c += escape_ctest_regex(resolved[i]);
+					if (i < resolved.size() - 1)
+						c += "|";
+				}
+				c += ")$\"";
+			}
+		} else if (build_system == "make") {
+			c = "make test -C " + build_path_str;
+		} else {
+			c = build_system + " test " + build_path_str; // Fallback
 		}
-	} else if (build_system == "make") {
-		cmd = "make test -C " + build_path.string();
-		// Make doesn't have a standard way to run individual tests via 'make test'
-	} else {
-		cmd = build_system + " test " + build_path.string(); // Fallback
-	}
+		return c;
+	};
 
 	// If the agent passed specific test names but none resolved, surface suggestions if
 	// candidate tests were found, or a pointer to the testlist discovery file.
@@ -300,10 +301,12 @@ std::string fs_run_tests_tool::execute(agentlib::tool_context &ctx)
 	int timeout = timeout_;
 	std::string verbose = verbose_;
 
+	const size_t max_test_workers = resolved.empty() ? 0 : resolved.size();
 	auto task_res = agentlib::background_task_manager::get_instance().run_with_wait(
 	    "test", "fs_run_tests", target_summary, wait_sec, wait_is_default, ctx,
-	    [cmd, workspace_dir, bypass_sandbox, interaction, trigger_ui_update, timeout, verbose, did_substring_expand, weak_agent,
-	     res](agentlib::background_task_handle &handle, std::string &out_result, std::string &out_summary) -> bool {
+	    [build_test_cmd, workspace_dir, bypass_sandbox, interaction, trigger_ui_update, timeout, verbose, did_substring_expand,
+	     weak_agent, res](agentlib::background_task_handle &handle, std::string &out_result, std::string &out_summary) -> bool {
+		    const std::string cmd = build_test_cmd(handle.allocated_workers());
 		    handle.set_stage("Running tests");
 		    terminal_command_runner runner(interaction, trigger_ui_update);
 		    runner.set_enable_crash_catcher(true);
@@ -390,7 +393,8 @@ std::string fs_run_tests_tool::execute(agentlib::tool_context &ctx)
 			std::format("{}```bash\n$ {}\n{}\n```{}", notes_prefix, cmd, output, unresolved_suffix));
 		    out_summary = (exit_code == 0) ? "Tests passed" : std::format("Tests failed (exit {})", exit_code);
 		    return exit_code == 0;
-	    });
+	    },
+	    agentlib::task_concurrency_hint::parallel(max_test_workers));
 
 	return task_res.completed ? task_res.output : task_res.status_text;
 }

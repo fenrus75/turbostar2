@@ -879,7 +879,8 @@ std::string verilog_simulate_tool::execute(agentlib::tool_context &ctx)
 			bool ok = true;
 			out_result = worker_tool.execute_with_handle(worker_ctx, handle, ok, out_summary);
 			return ok;
-		});
+		},
+		agentlib::task_concurrency_hint::parallel(args_.requested_testbench.empty() ? 0 : 1));
 
 	if (!run_res.completed) {
 		set_success(ctx, std::format("Background task {}", run_res.task_id));
@@ -1276,9 +1277,8 @@ std::string verilog_simulate_tool::execute_with_handle(agentlib::tool_context &c
 		}
 	}
 
-	// Phase 1: Compile all planned testbenches in parallel across available CPU cores
-	unsigned int hw_threads = std::thread::hardware_concurrency();
-	size_t total_cores = static_cast<size_t>(std::max(1u, hw_threads == 0 ? 4u : hw_threads));
+	// Phase 1: Compile all planned testbenches in parallel within our allocated worker budget
+	size_t total_cores = handle.allocated_workers();
 	size_t num_workers = std::min(plans.size(), total_cores);
 	size_t build_jobs = std::max<size_t>(1, total_cores / std::max<size_t>(1, num_workers));
 

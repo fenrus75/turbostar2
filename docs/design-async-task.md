@@ -37,16 +37,20 @@ Instead of a separate `async: bool` flag, long-running tools accept a single sta
   - Wakes any blocked `manage_task(task_id=...)` callers via `cv_.notify_all()`.
   - If `was_backgrounded` and `ctx.active_agent` is still alive (native TUI), injects a reactive system completion notice via `agent->inject_untrusted_context("system", ..., true)` (suppressed if cancelled).
 
-### 2.2 Resource-Aware Gradual Pacing (No Hard Cliff)
-Rather than a hard concurrency cap or a fixed constant, `background_task_manager` scales dynamically to host hardware:
+### 2.2 Resource-Aware Gradual Pacing & Weighted Slot Budget (No $O(N^2)$ Oversubscription)
+Rather than a hard concurrency cap or letting nested parallel tools spawn $N \times N$ workers, all tools share a central hardware helper (`fs_utils::get_max_parallel_jobs(ram_gb_per_job = 2, os_reserve_gb = 4)`) and weighted slot accounting in `background_task_manager`:
 
-1. **Dynamic `soft_limit`**:
-   - `cpu_slots = max(2, hardware_concurrency / 4)`
-   - `mem_slots = max(2, total_ram_gb / 4)`
-   - `soft_limit = min(cpu_slots, mem_slots)`
-2. **Gradual start delay**:
-   - When `running_count_ < soft_limit`: `start_delay_sec = 0` (immediate start).
-   - When `running_count_ >= soft_limit`: `overflow = (running_count_ - soft_limit) + 1`, `start_delay_sec = min(30, overflow * 2)` seconds (`2s, 4s, 6s, ...`, capped at `30s`).
+1. **Central Hardware Worker Budget (`fs_utils::get_max_parallel_jobs`)**:
+   - Reserves **`4 GB`** for the OS before computing memory capacity: `usable_ram_gb = max(0, total_ram_gb - 4)`.
+   - Allocates **`2 GB`** per heavy parallel job (integer division rounds down): `mem_slots = usable_ram_gb / 2`.
+   - `total_budget = max(1, min(cpu_cores, mem_slots))` (always at least `1`).
+   - Pass `ram_gb_per_job = 0` for lightweight memory-neutral CPU scans (e.g. `fs_grep_files`).
+2. **Per-Task Concurrency Profile (`task_concurrency_hint`) & Elastic Worker Allocation**:
+   - Each tool declares either `task_concurrency_hint::sequential()` (1 slot) or `task_concurrency_hint::parallel(max_needed)` (elastic: claims remaining free slots up to `max_needed`, or `total_budget` when `max_needed == 0`).
+   - Tools query `handle.allocated_workers()` inside their worker lambda and pass it directly to `meson compile -j <N>`, `cmake --build -j <N>`, `MESON_TESTTHREADS=<N>`, `ctest -j <N>`, or Verilator parallel build workers.
+3. **Gradual start delay**:
+   - When `running_count_ < total_budget`: `start_delay_sec = 0` (immediate start, claiming `allocated_workers` slots).
+   - When `running_count_ >= total_budget`: `overflow = (running_count_ - total_budget) + 1`, `start_delay_sec = min(30, overflow * 2)` seconds (`2s, 4s, 6s, ...`, capped at `30s`).
    - Queued workers wait on `cv_` in FIFO order (`queued_task_ids_`).
 3. **Single-task FIFO early start (no thundering herd)**:
    - Whenever a running task finishes or is cancelled, `wake_earliest_queued_locked()` pops **only the single earliest-queued task** from `queued_task_ids_`, sets `early_start = true`, and notifies `cv_` so that one task starts immediately while remaining queued tasks keep pacing.
