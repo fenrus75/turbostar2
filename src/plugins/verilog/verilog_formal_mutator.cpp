@@ -572,6 +572,7 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 			}
 			sf << cmd_with_ctrl << "\n";
 		}
+		sf << "memory_map\n";
 		sf << "opt_clean\n";
 		sf << std::format("select {}\n", cfg.module_name);
 		sf << std::format("write_verilog -noattr -selected {}\n", mut_v.string());
@@ -676,8 +677,13 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 		if (!fs::is_regular_file(sim_bin, ec)) {
 			if (out_skip_reason.empty()) {
 				std::string first_err = extract_first_matching_line(vout, "%Error");
-				if (first_err.size() > 140) {
-					first_err.resize(140);
+				// Strip verbose temp directory prefix so the actual Verilator diagnostic isn't truncated
+				std::string sim_prefix = sim_dir.string() + "/";
+				if (size_t p = first_err.find(sim_prefix); p != std::string::npos) {
+					first_err.erase(p, sim_prefix.size());
+				}
+				if (first_err.size() > 240) {
+					first_err.resize(240);
 				}
 				if (!first_err.empty()) {
 					out_skip_reason = std::format("Verilator compile skipped for '{}' ({})",
