@@ -573,6 +573,7 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 			sf << cmd_with_ctrl << "\n";
 		}
 		sf << "memory_map\n";
+		sf << "techmap t:$bwmux t:$bmux t:$demux t:$lut t:$sop t:$alu t:$fa t:$lcu t:$macc\n";
 		sf << "opt_clean\n";
 		sf << std::format("select {}\n", cfg.module_name);
 		sf << std::format("write_verilog -noattr -selected {}\n", mut_v.string());
