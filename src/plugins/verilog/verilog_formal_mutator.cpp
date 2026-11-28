@@ -355,9 +355,22 @@ std::vector<mutation_candidate> generate_mutations(const mutation_run_config &cf
 		}
 		sf << std::format("prep -top {}\n", cfg.module_name);
 		sf << std::format("write_rtlil {}\n", out_prepped_il.string());
-		// Request 3x max_mutations so filtering out any candidates inside formal/*_props.sv
-		// still yields the full requested RTL mutation budget.
-		const int req_count = std::max(cfg.max_mutations * 3, cfg.max_mutations + 32);
+		// Exclude bound formal property modules and independently verified child submodules
+		// from mutation generation so 100% of the sample budget targets this module's own
+		// logic, its submodule port/glue connections, and any unverified helper submodules.
+		sf << "select *\n";
+		const auto formal_mods = verilog_module_scanner::discover_modules_in_files(cfg.formal_files);
+		for (const auto &fm : formal_mods) {
+			sf << std::format("select -del {}\n", fm.module_name);
+		}
+		sf << "select -del *_props\n";
+		for (const auto &sub : cfg.skip_submodules) {
+			if (!sub.empty() && sub != cfg.module_name) {
+				sf << std::format("select -del {}\n", sub);
+			}
+		}
+		// Request 2x max_mutations so any post-filtered lines still yield the full requested budget.
+		const int req_count = std::max(cfg.max_mutations * 2, cfg.max_mutations + 16);
 		sf << std::format("mutate -list {} -seed {} -o {}\n", req_count, cfg.seed, mut_list_file.string());
 	}
 
@@ -389,8 +402,9 @@ std::vector<mutation_candidate> generate_mutations(const mutation_run_config &cf
 		if (!cand) {
 			continue;
 		}
-		// Skip any mutation inside bound formal property modules
-		if (cand->module_name.ends_with("_props") || cand->cell_name.find("u_props") != std::string::npos) {
+		// Skip any mutation inside bound formal property modules or independently verified submodules
+		if (cand->module_name.ends_with("_props") || cand->cell_name.find("u_props") != std::string::npos ||
+		    (cand->module_name != cfg.module_name && cfg.skip_submodules.contains(cand->module_name))) {
 			continue;
 		}
 		std::string src_base = fs::path(cand->source_file).filename().string();

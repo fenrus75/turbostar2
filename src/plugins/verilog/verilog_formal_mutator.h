@@ -3,6 +3,7 @@
 #include <map>
 #include <optional>
 #include <semaphore>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -110,6 +111,10 @@ struct mutation_run_config {
 	std::vector<std::string> rtl_files;
 	std::vector<std::string> formal_files;    // Empty => immediate 0% formal coverage report
 	std::vector<std::string> testbench_files; // Optional; empty or skip_sim=true skips Stage 3
+	// Child submodules that already have their own formal properties or unit testbenches.
+	// Excluded from `mutate -list` so parent runs focus on the parent's own logic and
+	// submodule glue/muxes without double-counting independently verified children.
+	std::set<std::string> skip_submodules;
 	std::map<std::string, std::string> parameters;
 	std::string sby_bin;
 	std::string yosys_bin;

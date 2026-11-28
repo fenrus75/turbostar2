@@ -1356,6 +1356,18 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 		std::string tb_cfg_path, tb_err;
 		verilog::fpga_project_settings::load_testbenches(project_root, configured_tbs, tb_cfg_path, tb_err);
 
+		// Child submodules that already have their own formal properties or unit testbenches
+		// are verified in their own rows; skip descending into their internal cells when mutating parents.
+		std::set<std::string> verified_submodules;
+		for (const auto &[bmod, _] : bindings) {
+			verified_submodules.insert(bmod);
+		}
+		for (const auto &tb : configured_tbs) {
+			for (const auto &tb_mod : tb.modules) {
+				verified_submodules.insert(tb_mod);
+			}
+		}
+
 		const int default_muts = gaps_mode ? 60 : (mut_targets.size() > 1 ? 20 : 40);
 
 		std::vector<verilog::mutation_run_config> mut_configs;
@@ -1388,6 +1400,11 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 			    verilog::verilog_module_scanner::discover_submodule_hierarchy(mod, rtl_files);
 			std::set<std::string> needed_mods(hier.begin(), hier.end());
 			needed_mods.insert(mod);
+			for (const auto &sub : hier) {
+				if (sub != mod && verified_submodules.contains(sub)) {
+					mcfg.skip_submodules.insert(sub);
+				}
+			}
 			std::vector<std::string> mod_rtl;
 			std::set<std::string> seen_rtl;
 			for (const auto &dm : discovered_mods) {
