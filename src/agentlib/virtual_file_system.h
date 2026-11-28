@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -8,11 +9,6 @@
 #include <string_view>
 #include <vector>
 #include <mutex>
-
-namespace httplib
-{
-class Client;
-}
 
 namespace agentlib
 {
@@ -109,9 +105,9 @@ using vfs_write_handle = std::unique_ptr<vfs_writer>;
 | subclass             | filename                           |
 | -------------------- | ---------------------------------- |
 | memory_vfs_provider  | src/agentlib/virtual_file_system.h |
-| github_vfs_provider  | src/agentlib/virtual_file_system.h |
+| github_vfs_provider  | src/vfs/github_vfs_provider.h      |
 | file_vfs_provider    | src/agentlib/virtual_file_system.h |
-| images_vfs_provider  | src/agentlib/virtual_file_system.h |
+| images_vfs_provider  | src/vfs/images_vfs_provider.h      |
 | include_vfs_provider | src/agentlib/virtual_file_system.h |
 | system_vfs_provider  | src/vfs/system_vfs_provider.h      |
 
@@ -200,52 +196,6 @@ class memory_vfs_provider : public vfs_provider
 	void ensure_directories_exist(const std::string &file_uri);
 };
 
-class github_vfs_provider : public vfs_provider
-{
-      public:
-	github_vfs_provider() = default;
-	~github_vfs_provider() override = default;
-
-	bool exists(const std::string &uri) const override;
-	std::optional<vfs_file_handle> read_file(const std::string &uri) override;
-	std::optional<vfs_file_info> get_file_info(const std::string &uri) const override;
-	std::vector<vfs_file_info> list_directory(const std::string &prefix) const override;
-
-      private:
-	struct github_uri {
-		std::string owner;
-		std::string repo;
-		std::string branch;
-		std::string path;
-		bool is_user_only{false};
-		bool is_repo_root{false};
-	};
-
-	std::optional<github_uri> parse_uri(const std::string &uri) const;
-
-	std::string http_get(const std::string &url, int &out_status) const;
-	std::string get_default_branch(const std::string &owner, const std::string &repo) const;
-
-	std::optional<vfs_file_info> get_file_info_unlocked(const std::string &uri) const;
-	bool exists_unlocked(const std::string &uri) const;
-
-	std::optional<std::string> cache_get(const std::string &key) const;
-	void cache_put(const std::string &key, const std::string &data) const;
-	void update_lru(const std::string &key) const;
-
-	mutable std::map<std::string, std::string> file_cache_;
-	mutable std::vector<std::string> file_lru_;
-	mutable std::map<std::string, std::vector<vfs_file_info>> dir_cache_;
-	mutable std::map<std::string, std::string> branch_cache_;
-	/*
-	 * mutex_ protects the internal GitHub VFS cache maps and LRU lists (file_cache_,
-	 * file_lru_, dir_cache_, branch_cache_).
-	 * Locking Rules:
-	 * - Held briefly when querying or putting items into the VFS cache, or updating the LRU.
-	 */
-	mutable std::mutex mutex_;
-};
-
 class file_vfs_provider : public vfs_provider
 {
       public:
@@ -269,21 +219,6 @@ class file_vfs_provider : public vfs_provider
 	std::string root_dir_;
 	std::string get_base_dir() const;
 	std::string parse_uri(const std::string &uri) const;
-};
-
-class images_vfs_provider : public vfs_provider
-{
-      public:
-	images_vfs_provider() = default;
-	~images_vfs_provider() override = default;
-
-	bool exists(const std::string &uri) const override;
-	std::optional<vfs_file_handle> read_file(const std::string &uri) override;
-	std::optional<vfs_file_info> get_file_info(const std::string &uri) const override;
-	std::vector<vfs_file_info> list_directory(const std::string &prefix) const override;
-	std::optional<vfs_write_handle> create_file(const std::string &uri) override;
-	bool is_local_path_available(const std::string &uri) const override;
-	std::string get_local_path(const std::string &uri) const override;
 };
 
 class include_vfs_provider : public vfs_provider
@@ -333,7 +268,16 @@ class virtual_file_system
 	bool is_local_path_available(const std::string &uri) const;
 	std::string get_local_path(const std::string &uri) const;
 
+	using provider_factory_fn = std::function<std::shared_ptr<vfs_provider>()>;
+
 	void register_provider(const std::string &scheme, std::shared_ptr<vfs_provider> provider);
+
+	/**
+	 * @brief Registers a factory for an optional scheme-specific VFS provider (e.g. github://, images://).
+	 * Invoked automatically during virtual_file_system construction so optional providers
+	 * can live in separate translation units without pulling libcurl/libcrypto into minimal binaries.
+	 */
+	static void register_default_provider_factory(std::string scheme, provider_factory_fn factory);
 
       private:
 	std::shared_ptr<vfs_provider> get_provider_for_uri(const std::string &uri) const;
