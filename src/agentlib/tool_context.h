@@ -48,19 +48,27 @@ class tool_context
 	agent_properties properties;
 	bool mutation_possible = true;
 	bool is_cli_mode = false;
+	bool is_mcp_mode = false;
 	std::string tool_call_id;
 	std::shared_ptr<agent_run_registry> run_registry{std::make_shared<agent_run_registry>()};
 
+	// Returns true when this tool context belongs to a native interactive TUI ai_agent
+	// that can receive reactive completion notifications via inject_untrusted_context().
+	bool supports_reactive_notify() const noexcept
+	{
+		return active_agent != nullptr && !is_mcp_mode && !is_cli_mode;
+	}
+
 	// Default bounded-wait window (seconds) before long-running tools auto-background:
 	// - CLI mode: -1 (synchronous, no backgrounding)
-	// - Native TUI agent (active_agent != nullptr): 30s (reactive wakeup makes backgrounding cheap)
-	// - External MCP client (active_agent == nullptr): 90s (safely below 180s MCP timeout)
+	// - Native TUI agent: 30s (reactive wakeup makes backgrounding cheap)
+	// - External MCP client (is_mcp_mode or active_agent == nullptr): 90s (safely below 180s MCP timeout)
 	int default_wait_sec() const noexcept
 	{
 		if (is_cli_mode) {
 			return -1;
 		}
-		return (active_agent != nullptr) ? 30 : 90;
+		return supports_reactive_notify() ? 30 : 90;
 	}
 
 	// Callback to trigger a UI redraw during long-running tool executions

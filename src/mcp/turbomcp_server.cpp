@@ -35,6 +35,7 @@ turbomcp_server::turbomcp_server()
 	, mcp_root_agent_(ai_agent::create(9999, "mcp_root", ai_model_registry::get_instance().get_default_model(), &editor_instance_->get_global_queue(), editor_instance_.get()))
 {
 	mcp_context_.active_agent = mcp_root_agent_.get();
+	mcp_context_.is_mcp_mode = true;
 	mcp_context_.properties.active_families = tool_registry::get_instance().get_all_registered_families();
 	mcp_context_.queue = &editor_instance_->get_global_queue();
 	mcp_context_.doc_provider = editor_instance_.get();

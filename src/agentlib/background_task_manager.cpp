@@ -310,7 +310,7 @@ task_run_result background_task_manager::run_with_wait(std::string_view prefix,
 	}
 
 	std::weak_ptr<ai_agent> weak_agent;
-	if (ctx.active_agent) {
+	if (ctx.supports_reactive_notify()) {
 		weak_agent = ctx.active_agent->shared_from_this();
 	}
 
@@ -465,7 +465,7 @@ task_run_result background_task_manager::run_with_wait(std::string_view prefix,
 	ss << std::format("- **Output URI**: `{}`\n", info.result_vfs_uri);
 	ss << std::format("- **Check / Wait**: `manage_task(task_id=\"{}\")` or `manage_task()` to list all active tasks.\n",
 	                  info.task_id);
-	if (ctx.active_agent != nullptr) {
+	if (ctx.supports_reactive_notify()) {
 		ss << "- **Auto-Notify**: You will be notified automatically when this task completes.\n";
 	}
 	res.completed = false;

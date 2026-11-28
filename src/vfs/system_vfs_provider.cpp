@@ -1867,6 +1867,8 @@ std::vector<agentlib::vfs_file_info> system_vfs_provider::list_directory(const s
 					info.details = "Directory containing tool family activation guides and member tool specifications.";
 				} else if (dir_name == "project") {
 					info.details = "Directory containing project-level build status, diagnostics, and workspace information.";
+				} else if (dir_name == "tasks") {
+					info.details = "Directory containing live background task status (system://tasks/index.md) and task outputs (system://tasks/<task_id>.md).";
 				}
 				results.push_back(info);
 			}
