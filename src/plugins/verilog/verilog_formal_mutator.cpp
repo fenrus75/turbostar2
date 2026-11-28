@@ -1,0 +1,1265 @@
+#include "plugins/verilog/verilog_formal_mutator.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <ctre.hpp>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <mutex>
+#include <set>
+#include <sstream>
+#include <thread>
+#include <unistd.h>
+
+#include "fs_utils.h"
+#include "mapped_file.h"
+#include "plugins/verilog/verilog_module_scanner.h"
+
+namespace fs = std::filesystem;
+
+namespace verilog
+{
+
+namespace
+{
+
+struct scoped_temp_dir {
+	fs::path path;
+	~scoped_temp_dir()
+	{
+		if (!path.empty()) {
+			std::error_code ec;
+			fs::remove_all(path, ec);
+		}
+	}
+};
+
+std::string trim_sv_str(std::string_view sv)
+{
+	while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
+		sv.remove_prefix(1);
+	}
+	while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n')) {
+		sv.remove_suffix(1);
+	}
+	return std::string(sv);
+}
+
+// Split a Yosys mutate command line into whitespace-delimited tokens (respecting single/double quotes).
+std::vector<std::string> tokenize_mutate_line(std::string_view line)
+{
+	std::vector<std::string> tokens;
+	size_t i = 0;
+	while (i < line.size()) {
+		while (i < line.size() && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r' || line[i] == '\n')) {
+			++i;
+		}
+		if (i >= line.size()) {
+			break;
+		}
+		std::string tok;
+		if (line[i] == '"' || line[i] == '\'') {
+			char q = line[i++];
+			while (i < line.size() && line[i] != q) {
+				tok.push_back(line[i++]);
+			}
+			if (i < line.size()) {
+				++i;
+			}
+		} else {
+			while (i < line.size() && line[i] != ' ' && line[i] != '\t' && line[i] != '\r' && line[i] != '\n') {
+				tok.push_back(line[i++]);
+			}
+		}
+		if (!tok.empty()) {
+			tokens.push_back(std::move(tok));
+		}
+	}
+	return tokens;
+}
+
+// Parse a Yosys `-src` tag such as `/abs/path/alu.sv:9.13-9.35` or `src/alu.sv:42`.
+bool parse_src_tag(std::string_view tag, std::string_view project_root, std::string &out_file, int &out_line)
+{
+	size_t colon = tag.rfind(':');
+	if (colon == std::string_view::npos || colon == 0 || colon + 1 >= tag.size()) {
+		return false;
+	}
+	std::string_view path_part = tag.substr(0, colon);
+	std::string_view loc_part = tag.substr(colon + 1);
+
+	int line_num = 0;
+	size_t digits = 0;
+	while (digits < loc_part.size() && loc_part[digits] >= '0' && loc_part[digits] <= '9') {
+		line_num = line_num * 10 + (loc_part[digits] - '0');
+		++digits;
+	}
+	if (digits == 0 || line_num <= 0) {
+		return false;
+	}
+
+	std::string file_str(path_part);
+	if (!project_root.empty()) {
+		std::error_code ec;
+		fs::path rel = fs::relative(fs::path(file_str), fs::path(project_root), ec);
+		if (!ec && !rel.empty() && !rel.generic_string().starts_with("..")) {
+			file_str = rel.generic_string();
+		}
+	}
+
+	out_file = std::move(file_str);
+	out_line = line_num;
+	return true;
+}
+
+std::string read_rtl_snippet(const std::string &source_file, int line_num, const std::string &project_root)
+{
+	if (source_file.empty() || line_num <= 0) {
+		return "";
+	}
+	std::error_code ec;
+	fs::path resolved(source_file);
+	if (!resolved.is_absolute() && !project_root.empty()) {
+		resolved = fs::path(project_root) / resolved;
+	}
+	if (!fs::is_regular_file(resolved, ec)) {
+		return "";
+	}
+	std::string err;
+	auto mf = mapped_file::get_cached(resolved.string(), err, /*populate=*/false);
+	if (!mf) {
+		return "";
+	}
+	const auto lines = mf->lines();
+	if (static_cast<size_t>(line_num) > lines.size()) {
+		return "";
+	}
+	const int start_ln = std::max(1, line_num - 1);
+	const int end_ln = std::min(static_cast<int>(lines.size()), line_num + 1);
+	std::ostringstream oss;
+	for (int ln = start_ln; ln <= end_ln; ++ln) {
+		oss << std::format("{} {:>4}: {}\n",
+		                   (ln == line_num ? "-->" : "   "),
+		                   ln,
+		                   lines[static_cast<size_t>(ln) - 1]);
+	}
+	return oss.str();
+}
+
+std::string build_yosys_read_commands(const mutation_run_config &cfg,
+                                      std::span<const std::string> source_files,
+                                      bool use_filenames_only,
+                                      bool include_formal_flag)
+{
+	std::string file_args;
+	for (const auto &src : source_files) {
+		std::string name = use_filenames_only ? fs::path(src).filename().string() : src;
+		file_args += " ";
+		file_args += use_filenames_only ? name : fs_utils::escape_shell_arg(name);
+	}
+
+	std::ostringstream oss;
+	if (cfg.use_slang) {
+		std::string param_args;
+		for (const auto &[pk, pv] : cfg.parameters) {
+			param_args += std::format(" -G {}={}", pk, pv);
+		}
+		oss << "plugin -i slang\n";
+		oss << std::format("read_slang{} --top {}{}{}\n",
+		                   param_args,
+		                   cfg.module_name,
+		                   include_formal_flag ? " -DFORMAL" : "",
+		                   file_args);
+	} else {
+		oss << std::format("read -sv{}{}\n", include_formal_flag ? " -formal" : "", file_args);
+		for (const auto &[pk, pv] : cfg.parameters) {
+			oss << std::format("chparam -set {} {} {}\n", pk, pv, cfg.module_name);
+		}
+	}
+	return oss.str();
+}
+
+std::string build_path_prefix(const mutation_run_config &cfg)
+{
+	std::string prefix;
+	auto prepend_dir = [&](const std::string &bin) {
+		if (bin.empty()) {
+			return;
+		}
+		fs::path dir = fs::path(bin).parent_path();
+		if (!dir.empty()) {
+			if (!prefix.empty()) {
+				prefix += ":";
+			}
+			prefix += dir.string();
+		}
+	};
+	prepend_dir(cfg.sby_bin);
+	prepend_dir(cfg.yosys_bin);
+	prepend_dir(cfg.verilator_bin);
+	if (const char *env_path = std::getenv("PATH"); env_path != nullptr && *env_path != '\0') {
+		if (!prefix.empty()) {
+			prefix += ":";
+		}
+		prefix += env_path;
+	}
+	return prefix;
+}
+
+bool sby_log_has_fail(std::string_view out, std::string_view task_name)
+{
+	std::string needle = std::format("_{}] DONE (FAIL", task_name);
+	if (out.find(needle) != std::string_view::npos) {
+		return true;
+	}
+	return out.find("DONE (FAIL") != std::string_view::npos;
+}
+
+std::string extract_first_matching_line(std::string_view text, std::string_view needle)
+{
+	size_t pos = text.find(needle);
+	if (pos == std::string_view::npos) {
+		return "";
+	}
+	size_t line_start = text.rfind('\n', pos);
+	line_start = (line_start == std::string_view::npos) ? 0 : line_start + 1;
+	size_t line_end = text.find('\n', pos);
+	if (line_end == std::string_view::npos) {
+		line_end = text.size();
+	}
+	return trim_sv_str(text.substr(line_start, line_end - line_start));
+}
+
+// Stage 1: Generate up to `max_mutations` candidates via `yosys mutate -list`.
+std::vector<mutation_candidate> generate_mutations(const mutation_run_config &cfg,
+                                                   const fs::path &work_dir,
+                                                   const std::string &path_prefix,
+                                                   std::string &out_error)
+{
+	std::vector<mutation_candidate> result;
+	fs::path mut_list_file = work_dir / "mutations.txt";
+	fs::path gen_script = work_dir / "gen_mutations.ys";
+
+	{
+		std::ofstream sf(gen_script, std::ios::binary | std::ios::trunc);
+		if (!sf) {
+			out_error = "Failed to write Yosys mutation generation script.";
+			return result;
+		}
+		// Read ONLY RTL files (never formal/*_props.sv) so mutations target RTL logic exclusively.
+		std::string file_args;
+		for (const auto &src : cfg.rtl_files) {
+			std::error_code ec;
+			fs::path canon = fs::weakly_canonical(src, ec);
+			file_args += " " + (ec ? src : canon.string());
+		}
+		if (cfg.use_slang) {
+			std::string param_args;
+			for (const auto &[pk, pv] : cfg.parameters) {
+				param_args += std::format(" -G {}={}", pk, pv);
+			}
+			sf << "plugin -i slang\n";
+			sf << std::format("read_slang{} --top {}{}\n", param_args, cfg.module_name, file_args);
+		} else {
+			sf << std::format("read_verilog -sv{}\n", file_args);
+			for (const auto &[pk, pv] : cfg.parameters) {
+				sf << std::format("chparam -set {} {} {}\n", pk, pv, cfg.module_name);
+			}
+		}
+		sf << std::format("prep -top {}\n", cfg.module_name);
+		// Request slightly more than max_mutations so filtering non-RTL lines still yields max_mutations.
+		const int req_count = std::max(cfg.max_mutations + 8, cfg.max_mutations);
+		sf << std::format("mutate -list {} -seed {} -o {}\n", req_count, cfg.seed, mut_list_file.string());
+	}
+
+	std::string yosys_exe = cfg.yosys_bin.empty() ? "yosys" : cfg.yosys_bin;
+	std::string cmd = std::format("PATH={} {} -q -s {} 2>&1",
+	                              fs_utils::escape_shell_arg(path_prefix),
+	                              fs_utils::escape_shell_arg(yosys_exe),
+	                              fs_utils::escape_shell_arg(gen_script.string()));
+	std::string out = fs_utils::execute_command_sync(cmd, 60);
+	std::error_code ec;
+	if (!fs::is_regular_file(mut_list_file, ec)) {
+		out_error = std::format("Yosys mutate -list failed for module '{}': {}", cfg.module_name, trim_sv_str(out));
+		return result;
+	}
+
+	std::ifstream mf(mut_list_file);
+	std::string line;
+	int next_id = 1;
+	while (std::getline(mf, line) && static_cast<int>(result.size()) < cfg.max_mutations) {
+		auto cand = verilog_formal_mutator::parse_mutation_line(line, next_id, cfg.project_root);
+		if (!cand) {
+			continue;
+		}
+		// Skip any mutation that lacks a source location or accidentally points into formal/
+		if (cand->source_file.empty() || cand->source_line <= 0) {
+			continue;
+		}
+		if (cand->source_file.find("_props.sv") != std::string::npos) {
+			continue;
+		}
+		result.push_back(std::move(*cand));
+		++next_id;
+	}
+	return result;
+}
+
+// Stage 2: Run SBY (bmc + cover) on a single mutant.
+// Returns true if formal caught the mutant (sets out_outcome.verdict & detail).
+bool run_formal_on_mutant(const mutation_run_config &cfg,
+                          const mutation_candidate &cand,
+                          const fs::path &work_dir,
+                          const std::string &path_prefix,
+                          agentlib::background_task_handle &handle,
+                          mutation_outcome &out_outcome)
+{
+	auto t0 = std::chrono::steady_clock::now();
+	fs::path mdir = work_dir / std::format("f_{}", cand.id);
+	std::error_code ec;
+	fs::create_directories(mdir, ec);
+
+	std::vector<std::string> all_sources = cfg.rtl_files;
+	all_sources.insert(all_sources.end(), cfg.formal_files.begin(), cfg.formal_files.end());
+
+	fs::path sby_file = mdir / "mut.sby";
+	{
+		std::ofstream sf(sby_file, std::ios::binary | std::ios::trunc);
+		sf << "[tasks]\nbmc\ncover\n\n[options]\n";
+		sf << std::format("bmc: mode bmc\nbmc: depth {}\n", cfg.formal_depth);
+		sf << std::format("cover: mode cover\ncover: depth {}\n", cfg.formal_depth);
+		sf << "\n[engines]\n";
+		sf << std::format("smtbmc {}\n", cfg.solver);
+		sf << "\n[script]\n";
+		sf << build_yosys_read_commands(cfg, all_sources, /*use_filenames_only=*/true, /*include_formal_flag=*/true);
+		sf << std::format("prep -top {}\n", cfg.module_name);
+		sf << cand.raw_command << "\n";
+		sf << "\n[files]\n";
+		for (const auto &src : all_sources) {
+			fs::path canon = fs::weakly_canonical(src, ec);
+			sf << (ec ? src : canon.string()) << "\n";
+			ec.clear();
+		}
+	}
+
+	std::string cmd = std::format("cd {} && PATH={} {} -f mut.sby 2>&1",
+	                              fs_utils::escape_shell_arg(mdir.string()),
+	                              fs_utils::escape_shell_arg(path_prefix),
+	                              fs_utils::escape_shell_arg(cfg.sby_bin));
+	std::string out = fs_utils::execute_command_sync(
+	    cmd, cfg.per_mutant_timeout_sec, [&handle]() { return handle.is_cancelled(); });
+	auto t1 = std::chrono::steady_clock::now();
+	out_outcome.elapsed_sec += std::chrono::duration<double>(t1 - t0).count();
+
+	// Check BMC failure first (assert triggered = caught!)
+	if (sby_log_has_fail(out, "bmc")) {
+		out_outcome.verdict = mutation_verdict::formal_caught_assert;
+		out_outcome.detail = extract_first_matching_line(out, "Assert failed");
+		if (out_outcome.detail.empty()) {
+			out_outcome.detail = "Formal BMC assertion failed on mutant";
+		}
+		fs::remove_all(mdir, ec);
+		return true;
+	}
+	// Check Cover failure (coverpoint became unreachable = caught!)
+	if (sby_log_has_fail(out, "cover")) {
+		out_outcome.verdict = mutation_verdict::formal_caught_cover;
+		out_outcome.detail = extract_first_matching_line(out, "Unreached cover statement");
+		if (out_outcome.detail.empty()) {
+			out_outcome.detail = "Formal coverpoint became unreachable on mutant";
+		}
+		fs::remove_all(mdir, ec);
+		return true;
+	}
+
+	fs::remove_all(mdir, ec);
+	return false;
+}
+
+// Helper to read a file completely into a string (for fast VCD byte comparison).
+std::string read_file_bytes(const fs::path &p)
+{
+	std::ifstream ifs(p, std::ios::binary);
+	if (!ifs) {
+		return "";
+	}
+	return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+}
+
+fs::path find_first_vcd_in_dir(const fs::path &dir)
+{
+	std::error_code ec;
+	for (const auto &entry : fs::recursive_directory_iterator(dir, ec)) {
+		if (entry.is_regular_file(ec) && entry.path().extension() == ".vcd") {
+			return entry.path();
+		}
+	}
+	return {};
+}
+
+// Stage 3: Compile-once Verilator simulation screening for a batch of formal survivors.
+void run_sim_screening_on_survivors(const mutation_run_config &cfg,
+                                    const std::vector<size_t> &survivor_indices,
+                                    std::vector<mutation_outcome> &outcomes,
+                                    const fs::path &work_dir,
+                                    const std::string &path_prefix,
+                                    agentlib::background_task_handle &handle,
+                                    std::string &out_skip_reason)
+{
+	if (cfg.skip_sim || cfg.testbench_files.empty() || cfg.verilator_bin.empty() || survivor_indices.empty()) {
+		return;
+	}
+
+	std::error_code ec;
+	fs::path sim_dir = work_dir / std::format("sim_batch_{}", survivor_indices.front());
+	fs::create_directories(sim_dir, ec);
+
+	// 1. Build a single multiplexed mutated_<mod>.v using `mutate -ctrl mutsel 16 <k>`
+	fs::path mut_v = sim_dir / std::format("mutated_{}.v", cfg.module_name);
+	fs::path ys_file = sim_dir / "make_mut_sim.ys";
+	{
+		std::ofstream sf(ys_file, std::ios::binary | std::ios::trunc);
+		std::string file_args;
+		for (const auto &src : cfg.rtl_files) {
+			fs::path canon = fs::weakly_canonical(src, ec);
+			file_args += " " + (ec ? src : canon.string());
+			ec.clear();
+		}
+		if (cfg.use_slang) {
+			std::string param_args;
+			for (const auto &[pk, pv] : cfg.parameters) {
+				param_args += std::format(" -G {}={}", pk, pv);
+			}
+			sf << "plugin -i slang\n";
+			sf << std::format("read_slang{} --top {}{}\n", param_args, cfg.module_name, file_args);
+		} else {
+			sf << std::format("read_verilog -sv{}\n", file_args);
+			for (const auto &[pk, pv] : cfg.parameters) {
+				sf << std::format("chparam -set {} {} {}\n", pk, pv, cfg.module_name);
+			}
+		}
+		sf << std::format("prep -top {}\n", cfg.module_name);
+		for (size_t k = 0; k < survivor_indices.size(); ++k) {
+			const auto &cand = outcomes[survivor_indices[k]].candidate;
+			// Insert `-ctrl mutsel 16 <k+1>` right after `mutate `
+			std::string cmd_with_ctrl = cand.raw_command;
+			if (cmd_with_ctrl.starts_with("mutate ")) {
+				cmd_with_ctrl = std::format("mutate -ctrl mutsel 16 {} {}", k + 1, cmd_with_ctrl.substr(7));
+			}
+			sf << cmd_with_ctrl << "\n";
+		}
+		sf << std::format("write_verilog -noattr {}\n", mut_v.string());
+	}
+
+	std::string yosys_exe = cfg.yosys_bin.empty() ? "yosys" : cfg.yosys_bin;
+	std::string ys_cmd = std::format("PATH={} {} -q -s {} 2>&1",
+	                                 fs_utils::escape_shell_arg(path_prefix),
+	                                 fs_utils::escape_shell_arg(yosys_exe),
+	                                 fs_utils::escape_shell_arg(ys_file.string()));
+	std::string ys_out = fs_utils::execute_command_sync(ys_cmd, 60, [&handle]() { return handle.is_cancelled(); });
+	if (!fs::is_regular_file(mut_v, ec)) {
+		out_skip_reason = "Yosys write_verilog for multiplexed simulation mutant failed";
+		fs::remove_all(sim_dir, ec);
+		return;
+	}
+
+	// 2. Rewrite `mutsel` from module port into internal `$value$plusargs("MUTSEL=%d", mutsel)` reg
+	std::string raw_v = read_file_bytes(mut_v);
+	std::string patched_v = verilog_formal_mutator::rewrite_mutsel_port_to_plusargs(raw_v, cfg.module_name, "mutsel", 16);
+	{
+		std::ofstream ofs(mut_v, std::ios::binary | std::ios::trunc);
+		ofs << patched_v;
+	}
+
+	// 3. Identify which RTL file defines `cfg.module_name` so we replace ONLY that file with `mut_v`
+	std::string target_def_file;
+	auto discovered = verilog_module_scanner::discover_modules_in_files(cfg.rtl_files);
+	for (const auto &d : discovered) {
+		if (d.module_name == cfg.module_name) {
+			target_def_file = fs::weakly_canonical(d.source_file, ec).string();
+			ec.clear();
+			break;
+		}
+	}
+
+	// 4. For each configured testbench, compile ONCE with Verilator and screen remaining survivors
+	for (size_t tb_idx = 0; tb_idx < cfg.testbench_files.size(); ++tb_idx) {
+		if (handle.is_cancelled()) {
+			break;
+		}
+		// Check if any survivors remain un-caught
+		bool any_left = false;
+		for (size_t idx : survivor_indices) {
+			if (outcomes[idx].verdict == mutation_verdict::error) {
+				any_left = true;
+				break;
+			}
+		}
+		if (!any_left) {
+			break;
+		}
+
+		fs::path tb_dir = sim_dir / std::format("tb_{}", tb_idx);
+		fs::path obj_dir = tb_dir / "obj_dir";
+		fs::create_directories(tb_dir, ec);
+
+		std::string compile_files;
+		for (const auto &src : cfg.rtl_files) {
+			fs::path canon = fs::weakly_canonical(src, ec);
+			ec.clear();
+			if (!target_def_file.empty() && canon.string() == target_def_file) {
+				continue; // Replaced by mut_v
+			}
+			compile_files += " " + fs_utils::escape_shell_arg(canon.string());
+		}
+		compile_files += " " + fs_utils::escape_shell_arg(mut_v.string());
+		fs::path tb_canon = fs::weakly_canonical(cfg.testbench_files[tb_idx], ec);
+		compile_files += " " + fs_utils::escape_shell_arg(ec ? cfg.testbench_files[tb_idx] : tb_canon.string());
+
+		std::string vcmd = std::format(
+		    "cd {} && PATH={} {} --binary --sv --timing --assert --trace -Wno-fatal -Wno-WIDTH -Wno-UNOPTFLAT "
+		    "--Mdir {} -o Vmut_tb {} 2>&1",
+		    fs_utils::escape_shell_arg(tb_dir.string()),
+		    fs_utils::escape_shell_arg(path_prefix),
+		    fs_utils::escape_shell_arg(cfg.verilator_bin),
+		    fs_utils::escape_shell_arg(obj_dir.string()),
+		    compile_files);
+		std::string vout = fs_utils::execute_command_sync(vcmd, 90, [&handle]() { return handle.is_cancelled(); });
+		fs::path sim_bin = obj_dir / "Vmut_tb";
+		if (!fs::is_regular_file(sim_bin, ec)) {
+			if (out_skip_reason.empty()) {
+				out_skip_reason = std::format("Verilator compile skipped for '{}' (port/parameter mismatch with write_verilog)",
+				                              fs::path(cfg.testbench_files[tb_idx]).filename().string());
+			}
+			continue;
+		}
+
+		// Run golden (+MUTSEL=0)
+		fs::path gold_run_dir = tb_dir / "run_0";
+		fs::create_directories(gold_run_dir / "wave", ec);
+		std::string gold_cmd = std::format("cd {} && {} +MUTSEL=0 2>&1",
+		                                   fs_utils::escape_shell_arg(gold_run_dir.string()),
+		                                   fs_utils::escape_shell_arg(sim_bin.string()));
+		std::string gold_raw = fs_utils::execute_command_sync(gold_cmd, 30, [&handle]() { return handle.is_cancelled(); });
+		std::string gold_norm = verilog_formal_mutator::normalize_sim_stdout(gold_raw);
+		fs::path gold_vcd_path = find_first_vcd_in_dir(gold_run_dir);
+		std::string gold_vcd_bytes = gold_vcd_path.empty() ? "" : read_file_bytes(gold_vcd_path);
+
+		// Run each un-caught survivor (+MUTSEL=k+1) in parallel
+		std::atomic<size_t> next_k{0};
+		const size_t n_workers = std::max<size_t>(1, std::min(static_cast<size_t>(handle.allocated_workers()),
+		                                                      survivor_indices.size()));
+		std::vector<std::thread> workers;
+		workers.reserve(n_workers);
+		std::string tb_name = fs::path(cfg.testbench_files[tb_idx]).filename().string();
+
+		for (size_t w = 0; w < n_workers; ++w) {
+			workers.emplace_back([&]() {
+				while (!handle.is_cancelled()) {
+					size_t k = next_k.fetch_add(1);
+					if (k >= survivor_indices.size()) {
+						break;
+					}
+					size_t out_idx = survivor_indices[k];
+					if (outcomes[out_idx].verdict != mutation_verdict::error) {
+						continue; // Already caught by an earlier testbench
+					}
+					fs::path rdir = tb_dir / std::format("run_{}", k + 1);
+					std::error_code lec;
+					fs::create_directories(rdir / "wave", lec);
+					std::string rcmd = std::format("cd {} && {} +MUTSEL={} 2>&1",
+					                               fs_utils::escape_shell_arg(rdir.string()),
+					                               fs_utils::escape_shell_arg(sim_bin.string()),
+					                               k + 1);
+					auto t0 = std::chrono::steady_clock::now();
+					std::string rout = fs_utils::execute_command_sync(
+					    rcmd, 20, [&handle]() { return handle.is_cancelled(); });
+					auto t1 = std::chrono::steady_clock::now();
+					outcomes[out_idx].elapsed_sec += std::chrono::duration<double>(t1 - t0).count();
+
+					const bool sim_failed =
+					    (rout.find("Process exited with code") != std::string::npos) ||
+					    (rout.find("Command timed out") != std::string::npos) ||
+					    (rout.find("FAIL") != std::string::npos) ||
+					    (rout.find("%Error") != std::string::npos) ||
+					    (rout.find("Assertion failed") != std::string::npos);
+
+					if (sim_failed) {
+						outcomes[out_idx].verdict = mutation_verdict::sim_caught_assert;
+						outcomes[out_idx].detail = std::format("Caught by testbench `{}` assertion/failure", tb_name);
+					} else {
+						bool diff_found = false;
+						std::string diff_kind;
+						if (!gold_vcd_bytes.empty()) {
+							fs::path mvcd = find_first_vcd_in_dir(rdir);
+							if (!mvcd.empty() && read_file_bytes(mvcd) != gold_vcd_bytes) {
+								diff_found = true;
+								diff_kind = "VCD waveform diverged";
+							}
+						}
+						if (!diff_found) {
+							std::string mnorm = verilog_formal_mutator::normalize_sim_stdout(rout);
+							if (mnorm != gold_norm) {
+								diff_found = true;
+								diff_kind = "printed stdout diverged";
+							}
+						}
+						if (diff_found) {
+							outcomes[out_idx].verdict = mutation_verdict::sim_caught_diff;
+							outcomes[out_idx].detail =
+							    std::format("Testbench `{}` passed, but {} (weak oracle + formal gap)", tb_name, diff_kind);
+						}
+					}
+					fs::remove_all(rdir, lec);
+				}
+			});
+		}
+		for (auto &t : workers) {
+			if (t.joinable()) {
+				t.join();
+			}
+		}
+	}
+
+	fs::remove_all(sim_dir, ec);
+}
+
+// Stage 4: Lazy bounded formal equivalence miter on a single remaining survivor.
+void run_equivalence_check_on_survivor(const mutation_run_config &cfg,
+                                       const fs::path &work_dir,
+                                       const std::string &path_prefix,
+                                       agentlib::background_task_handle &handle,
+                                       mutation_outcome &outcome)
+{
+	auto t0 = std::chrono::steady_clock::now();
+	fs::path eq_dir = work_dir / std::format("eq_{}", outcome.candidate.id);
+	std::error_code ec;
+	fs::create_directories(eq_dir, ec);
+
+	const int eq_depth = std::max(1, std::min(cfg.formal_depth, 20));
+	fs::path sby_file = eq_dir / "eq.sby";
+	{
+		std::ofstream sf(sby_file, std::ios::binary | std::ios::trunc);
+		sf << "[options]\nmode bmc\n";
+		sf << std::format("depth {}\n", eq_depth);
+		sf << "\n[engines]\n";
+		sf << std::format("smtbmc {}\n", cfg.solver);
+		sf << "\n[script]\n";
+		sf << build_yosys_read_commands(cfg, cfg.rtl_files, /*use_filenames_only=*/true, /*include_formal_flag=*/false);
+		sf << std::format("prep -top {}\n", cfg.module_name);
+		sf << std::format("copy {} {}_gold\n", cfg.module_name, cfg.module_name);
+		sf << outcome.candidate.raw_command << "\n";
+		sf << std::format("miter -equiv -flatten -make_assert -make_outputs {}_gold {} miter\n",
+		                  cfg.module_name, cfg.module_name);
+		sf << "hierarchy -top miter\n";
+		sf << "prep -top miter\n";
+		sf << "\n[files]\n";
+		for (const auto &src : cfg.rtl_files) {
+			fs::path canon = fs::weakly_canonical(src, ec);
+			sf << (ec ? src : canon.string()) << "\n";
+			ec.clear();
+		}
+	}
+
+	std::string cmd = std::format("cd {} && PATH={} {} -f eq.sby 2>&1",
+	                              fs_utils::escape_shell_arg(eq_dir.string()),
+	                              fs_utils::escape_shell_arg(path_prefix),
+	                              fs_utils::escape_shell_arg(cfg.sby_bin));
+	std::string out = fs_utils::execute_command_sync(
+	    cmd, cfg.eq_timeout_sec, [&handle]() { return handle.is_cancelled(); });
+	auto t1 = std::chrono::steady_clock::now();
+	outcome.elapsed_sec += std::chrono::duration<double>(t1 - t0).count();
+
+	if (out.find("DONE (PASS") != std::string::npos) {
+		outcome.verdict = mutation_verdict::equivalent;
+		outcome.detail = "Proven output-equivalent to golden RTL (dead/masked logic)";
+	} else if (out.find("DONE (FAIL") != std::string::npos) {
+		outcome.verdict = mutation_verdict::uncovered;
+		outcome.detail = "Confirmed non-equivalent: changes observable module output while all formal assertions pass";
+	} else {
+		outcome.verdict = mutation_verdict::uncovered_inconclusive;
+		outcome.detail = "Survived formal & sim; equivalence miter timed out or was inconclusive";
+	}
+
+	fs::remove_all(eq_dir, ec);
+}
+
+int verdict_priority(mutation_verdict v) noexcept
+{
+	switch (v) {
+	case mutation_verdict::uncovered:
+		return 0; // Top priority: confirmed non-equivalent, uncaught by formal AND sim
+	case mutation_verdict::uncovered_inconclusive:
+		return 1;
+	case mutation_verdict::sim_caught_diff:
+		return 2; // Formal gap + weak TB oracle
+	case mutation_verdict::sim_caught_assert:
+		return 3; // Formal gap, caught by TB assertion
+	default:
+		return 99;
+	}
+}
+
+} // namespace
+
+std::string mutation_candidate::dedup_key() const
+{
+	const std::string &target = !wire_name.empty() ? wire_name : cell_name;
+	return std::format("{}:{}:{}", source_file, source_line, target);
+}
+
+std::string mutation_candidate::human_summary() const
+{
+	std::string target;
+	if (!wire_name.empty()) {
+		target = std::format("`{}[{}]`", wire_name, wire_bit);
+	} else if (!port_name.empty()) {
+		target = std::format("port `{}`[{}]", port_name, port_bit);
+	} else {
+		target = std::format("`{}`", cell_name);
+	}
+
+	std::string mode_desc = mode;
+	if (mode == "inv") {
+		mode_desc = "invert";
+	} else if (mode == "const0") {
+		mode_desc = "stuck-at-0";
+	} else if (mode == "const1") {
+		mode_desc = "stuck-at-1";
+	} else if (mode == "cnot0") {
+		mode_desc = "conditional-invert (0)";
+	} else if (mode == "cnot1") {
+		mode_desc = "conditional-invert (1)";
+	}
+	return std::format("{} on {}", mode_desc, target);
+}
+
+double module_mutation_report::formal_coverage_pct() const noexcept
+{
+	if (!has_formal_props) {
+		return 0.0;
+	}
+	const int denom = non_equivalent_count();
+	if (denom <= 0) {
+		return 100.0;
+	}
+	return 100.0 * static_cast<double>(formal_caught_count()) / static_cast<double>(denom);
+}
+
+double module_mutation_report::combined_coverage_pct() const noexcept
+{
+	if (!has_formal_props) {
+		return 0.0;
+	}
+	const int denom = non_equivalent_count();
+	if (denom <= 0) {
+		return 100.0;
+	}
+	return 100.0 * static_cast<double>(formal_caught_count() + sim_caught_count()) / static_cast<double>(denom);
+}
+
+std::vector<mutation_outcome> module_mutation_report::top_deduplicated_gaps(size_t max_findings) const
+{
+	std::vector<mutation_outcome> candidates;
+	for (const auto &o : outcomes) {
+		if (verdict_priority(o.verdict) < 99) {
+			candidates.push_back(o);
+		}
+	}
+	std::stable_sort(candidates.begin(), candidates.end(), [](const mutation_outcome &a, const mutation_outcome &b) {
+		return verdict_priority(a.verdict) < verdict_priority(b.verdict);
+	});
+
+	std::vector<mutation_outcome> result;
+	std::set<std::string> seen_keys;
+	for (const auto &o : candidates) {
+		std::string key = o.candidate.dedup_key();
+		if (seen_keys.insert(key).second) {
+			result.push_back(o);
+			if (max_findings > 0 && result.size() >= max_findings) {
+				break;
+			}
+		}
+	}
+	return result;
+}
+
+std::optional<mutation_candidate> verilog_formal_mutator::parse_mutation_line(std::string_view line,
+                                                                              int id,
+                                                                              std::string_view project_root)
+{
+	std::string trimmed = trim_sv_str(line);
+	if (!trimmed.starts_with("mutate ")) {
+		return std::nullopt;
+	}
+
+	auto tokens = tokenize_mutate_line(trimmed);
+	if (tokens.size() < 3 || tokens[0] != "mutate") {
+		return std::nullopt;
+	}
+
+	mutation_candidate cand;
+	cand.id = id;
+	cand.raw_command = trimmed;
+
+	std::string last_src;
+	for (size_t i = 1; i + 1 < tokens.size(); ++i) {
+		const std::string &flag = tokens[i];
+		const std::string &val = tokens[i + 1];
+		if (flag == "-mode") {
+			cand.mode = val;
+			++i;
+		} else if (flag == "-module") {
+			cand.module_name = val;
+			++i;
+		} else if (flag == "-cell") {
+			cand.cell_name = val;
+			++i;
+		} else if (flag == "-port") {
+			cand.port_name = val;
+			++i;
+		} else if (flag == "-portbit") {
+			try {
+				cand.port_bit = std::stoi(val);
+			} catch (...) {
+			}
+			++i;
+		} else if (flag == "-wire") {
+			cand.wire_name = val;
+			++i;
+		} else if (flag == "-wirebit") {
+			try {
+				cand.wire_bit = std::stoi(val);
+			} catch (...) {
+			}
+			++i;
+		} else if (flag == "-src") {
+			// Always overwrite so we capture the LAST `-src` (expression site, not port declaration)
+			last_src = val;
+			++i;
+		}
+	}
+
+	if (cand.mode.empty() || cand.module_name.empty()) {
+		return std::nullopt;
+	}
+
+	if (!last_src.empty()) {
+		parse_src_tag(last_src, project_root, cand.source_file, cand.source_line);
+	}
+	return cand;
+}
+
+std::string verilog_formal_mutator::rewrite_mutsel_port_to_plusargs(std::string_view verilog_src,
+                                                                    std::string_view module_name,
+                                                                    std::string_view ctrl_name,
+                                                                    int ctrl_width)
+{
+	std::string out(verilog_src);
+	if (module_name.empty() || ctrl_name.empty()) {
+		return out;
+	}
+
+	// 1. Remove `ctrl_name` from `module <module_name>(..., <ctrl_name>);`
+	std::string mod_header = std::format("module {}(", module_name);
+	size_t hdr_pos = out.find(mod_header);
+	if (hdr_pos != std::string::npos) {
+		size_t close_paren = out.find(");", hdr_pos);
+		if (close_paren != std::string::npos) {
+			std::string ports = out.substr(hdr_pos + mod_header.size(), close_paren - (hdr_pos + mod_header.size()));
+			std::string comma_ctrl = std::format(", {}", ctrl_name);
+			std::string ctrl_comma = std::format("{}, ", ctrl_name);
+			if (size_t p = ports.find(comma_ctrl); p != std::string::npos) {
+				ports.erase(p, comma_ctrl.size());
+			} else if (size_t p2 = ports.find(ctrl_comma); p2 != std::string::npos) {
+				ports.erase(p2, ctrl_comma.size());
+			} else if (trim_sv_str(ports) == ctrl_name) {
+				ports.clear();
+			}
+			out.replace(hdr_pos + mod_header.size(), close_paren - (hdr_pos + mod_header.size()), ports);
+		}
+	}
+
+	// 2. Replace `input [W-1:0] <ctrl_name>;` (+ optional `wire [W-1:0] <ctrl_name>;`) with internal plusargs reg
+	std::string range_str = (ctrl_width > 1) ? std::format("[{}:0] ", ctrl_width - 1) : "";
+	std::string input_decl = std::format("  input {}{};", range_str, ctrl_name);
+	std::string wire_decl = std::format("  wire {}{};", range_str, ctrl_name);
+	std::string replacement = std::format(
+	    "  reg {}{};\n"
+	    "  initial begin\n"
+	    "    {} = 0;\n"
+	    "    void'($value$plusargs(\"MUTSEL=%d\", {}));\n"
+	    "  end",
+	    range_str, ctrl_name, ctrl_name, ctrl_name);
+
+	size_t in_pos = out.find(input_decl);
+	if (in_pos != std::string::npos) {
+		size_t replace_len = input_decl.size();
+		size_t after_in = in_pos + replace_len;
+		if (after_in < out.size() && out[after_in] == '\n') {
+			size_t next_line_start = after_in + 1;
+			if (out.compare(next_line_start, wire_decl.size(), wire_decl) == 0) {
+				replace_len = (next_line_start + wire_decl.size()) - in_pos;
+			}
+		}
+		out.replace(in_pos, replace_len, replacement);
+	}
+	return out;
+}
+
+std::string verilog_formal_mutator::normalize_sim_stdout(std::string_view raw_stdout)
+{
+	std::ostringstream oss;
+	size_t pos = 0;
+	while (pos < raw_stdout.size()) {
+		size_t nl = raw_stdout.find('\n', pos);
+		std::string_view line = (nl == std::string_view::npos)
+		                            ? raw_stdout.substr(pos)
+		                            : raw_stdout.substr(pos, nl - pos);
+		// Strip volatile simulator preamble / timestamp / VCD path lines
+		if (line.find("$finish") == std::string_view::npos &&
+		    line.find("VCD info:") == std::string_view::npos &&
+		    line.find("dumpfile") == std::string_view::npos &&
+		    line.find("CPU time") == std::string_view::npos) {
+			oss << line << "\n";
+		}
+		if (nl == std::string_view::npos) {
+			break;
+		}
+		pos = nl + 1;
+	}
+	return oss.str();
+}
+
+std::string_view verilog_formal_mutator::verdict_label(mutation_verdict v) noexcept
+{
+	switch (v) {
+	case mutation_verdict::formal_caught_assert:
+		return "FORMAL (assert)";
+	case mutation_verdict::formal_caught_cover:
+		return "FORMAL (cover)";
+	case mutation_verdict::sim_caught_assert:
+		return "SIM (assert) [formal gap]";
+	case mutation_verdict::sim_caught_diff:
+		return "SIM (output diff) [formal gap + weak oracle]";
+	case mutation_verdict::uncovered:
+		return "UNCOVERED (confirmed non-equiv)";
+	case mutation_verdict::uncovered_inconclusive:
+		return "UNCOVERED (eq inconclusive)";
+	case mutation_verdict::equivalent:
+		return "EQUIVALENT";
+	case mutation_verdict::error:
+	default:
+		return "ERROR";
+	}
+}
+
+module_mutation_report verilog_formal_mutator::run_module(const mutation_run_config &cfg,
+                                                          agentlib::background_task_handle &handle)
+{
+	auto start_tp = std::chrono::steady_clock::now();
+	module_mutation_report report;
+	report.module_name = cfg.module_name;
+
+	if (cfg.formal_files.empty()) {
+		report.has_formal_props = false;
+		report.elapsed_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_tp).count();
+		return report;
+	}
+
+	std::error_code ec;
+	fs::path tmp_base = fs::path(fs_utils::get_project_tmp_dir()) / "sby_mutate";
+	fs::create_directories(tmp_base, ec);
+	auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+	scoped_temp_dir work_guard{tmp_base / std::format("{}_{}_{}", cfg.module_name, ::getpid(), stamp)};
+	fs::create_directories(work_guard.path, ec);
+
+	std::string path_prefix = build_path_prefix(cfg);
+
+	// Stage 1: Generate mutations
+	handle.set_stage(std::format("Generating mutations for {}", cfg.module_name));
+	std::string gen_err;
+	auto candidates = generate_mutations(cfg, work_guard.path, path_prefix, gen_err);
+	if (!gen_err.empty()) {
+		report.error_message = gen_err;
+		report.elapsed_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_tp).count();
+		return report;
+	}
+
+	report.total_generated = static_cast<int>(candidates.size());
+	if (candidates.empty()) {
+		report.elapsed_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_tp).count();
+		return report;
+	}
+
+	const size_t workers = std::max<size_t>(1, static_cast<size_t>(handle.allocated_workers()));
+	const size_t batch_size = cfg.gaps_mode ? std::max<size_t>(workers * 2, 4) : candidates.size();
+
+	std::set<std::string> found_gap_keys;
+	size_t cursor = 0;
+
+	while (cursor < candidates.size() && !handle.is_cancelled()) {
+		const size_t batch_end = std::min(candidates.size(), cursor + batch_size);
+		const size_t batch_offset = report.outcomes.size();
+		for (size_t i = cursor; i < batch_end; ++i) {
+			mutation_outcome mo;
+			mo.candidate = candidates[i];
+			mo.verdict = mutation_verdict::error; // Pending
+			report.outcomes.push_back(std::move(mo));
+		}
+
+		// Stage 2: Parallel formal screening (sby bmc + cover) on this batch
+		std::atomic<size_t> next_i{0};
+		const size_t bcount = batch_end - cursor;
+		const size_t n_threads = std::min(workers, bcount);
+		std::atomic<size_t> done_in_batch{0};
+		std::vector<std::thread> pool;
+		pool.reserve(n_threads);
+
+		for (size_t w = 0; w < n_threads; ++w) {
+			pool.emplace_back([&]() {
+				while (!handle.is_cancelled()) {
+					size_t local_i = next_i.fetch_add(1);
+					if (local_i >= bcount) {
+						break;
+					}
+					size_t idx = batch_offset + local_i;
+					run_formal_on_mutant(cfg, report.outcomes[idx].candidate, work_guard.path, path_prefix, handle,
+					                     report.outcomes[idx]);
+					size_t done = done_in_batch.fetch_add(1) + 1;
+					handle.set_progress(static_cast<int64_t>(cursor + done),
+					                    static_cast<int64_t>(candidates.size()),
+					                    std::format("Formal screening {} ({}/{})",
+					                                cfg.module_name, cursor + done, candidates.size()));
+				}
+			});
+		}
+		for (auto &t : pool) {
+			if (t.joinable()) {
+				t.join();
+			}
+		}
+
+		// Collect Stage-2 formal survivors in this batch
+		std::vector<size_t> formal_survivors;
+		for (size_t idx = batch_offset; idx < report.outcomes.size(); ++idx) {
+			if (report.outcomes[idx].verdict == mutation_verdict::error) {
+				formal_survivors.push_back(idx);
+			}
+		}
+
+		// Stage 3: Compile-once Verilator simulation screening on formal survivors
+		if (!formal_survivors.empty() && !handle.is_cancelled()) {
+			handle.set_stage(std::format("Sim screening {} formal survivors for {}",
+			                             formal_survivors.size(), cfg.module_name));
+			run_sim_screening_on_survivors(cfg, formal_survivors, report.outcomes, work_guard.path, path_prefix,
+			                               handle, report.sim_skip_reason);
+		}
+
+		// Collect remaining survivors for Stage 4 (lazy equivalence miter)
+		std::vector<size_t> eq_survivors;
+		for (size_t idx : formal_survivors) {
+			if (report.outcomes[idx].verdict == mutation_verdict::error) {
+				eq_survivors.push_back(idx);
+			}
+		}
+
+		// Stage 4: Lazy equivalence check on remaining survivors ONLY
+		if (!eq_survivors.empty() && !handle.is_cancelled()) {
+			handle.set_stage(std::format("Equivalence filtering {} survivors for {}",
+			                             eq_survivors.size(), cfg.module_name));
+			std::atomic<size_t> next_eq{0};
+			const size_t eq_threads = std::min(workers, eq_survivors.size());
+			std::vector<std::thread> eq_pool;
+			eq_pool.reserve(eq_threads);
+			for (size_t w = 0; w < eq_threads; ++w) {
+				eq_pool.emplace_back([&]() {
+					while (!handle.is_cancelled()) {
+						size_t k = next_eq.fetch_add(1);
+						if (k >= eq_survivors.size()) {
+							break;
+						}
+						run_equivalence_check_on_survivor(cfg, work_guard.path, path_prefix, handle,
+						                                  report.outcomes[eq_survivors[k]]);
+					}
+				});
+			}
+			for (auto &t : eq_pool) {
+				if (t.joinable()) {
+					t.join();
+				}
+			}
+		}
+
+		// Tally counts & check early-stop condition for gaps_mode
+		for (size_t idx = batch_offset; idx < report.outcomes.size(); ++idx) {
+			const auto &o = report.outcomes[idx];
+			++report.total_evaluated;
+			switch (o.verdict) {
+			case mutation_verdict::formal_caught_assert:
+				++report.formal_caught_assert;
+				break;
+			case mutation_verdict::formal_caught_cover:
+				++report.formal_caught_cover;
+				break;
+			case mutation_verdict::sim_caught_assert:
+				++report.sim_caught_assert;
+				found_gap_keys.insert(o.candidate.dedup_key());
+				break;
+			case mutation_verdict::sim_caught_diff:
+				++report.sim_caught_diff;
+				found_gap_keys.insert(o.candidate.dedup_key());
+				break;
+			case mutation_verdict::uncovered:
+				++report.uncovered;
+				found_gap_keys.insert(o.candidate.dedup_key());
+				break;
+			case mutation_verdict::uncovered_inconclusive:
+				++report.uncovered_inconclusive;
+				found_gap_keys.insert(o.candidate.dedup_key());
+				break;
+			case mutation_verdict::equivalent:
+				++report.equivalent;
+				break;
+			case mutation_verdict::error:
+				++report.errors;
+				break;
+			}
+		}
+
+		cursor = batch_end;
+		if (cfg.gaps_mode && cfg.max_findings > 0 &&
+		    static_cast<int>(found_gap_keys.size()) >= cfg.max_findings) {
+			report.early_stopped = (cursor < candidates.size());
+			break;
+		}
+	}
+
+	report.elapsed_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_tp).count();
+	return report;
+}
+
+std::string verilog_formal_mutator::format_overview_markdown(std::span<const module_mutation_report> reports)
+{
+	std::ostringstream oss;
+	oss << "## Formal Mutation Coverage Overview\n\n";
+	oss << "| Module | Evaluated | Formal Caught | Sim Caught (Gap) | Uncovered | Equiv | Formal % | Combined % | Time |\n";
+	oss << "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |\n";
+
+	for (const auto &r : reports) {
+		if (!r.has_formal_props) {
+			oss << std::format("| `{}` | 0 | 0 | 0 | - | - | **0.0%** *(no `*_props.sv`)* | 0.0% | {:.1f}s |\n",
+			                   r.module_name, r.elapsed_sec);
+			continue;
+		}
+		if (!r.error_message.empty()) {
+			oss << std::format("| `{}` | 0 | - | - | - | - | ERROR | ERROR | {:.1f}s |\n",
+			                   r.module_name, r.elapsed_sec);
+			continue;
+		}
+		oss << std::format("| `{}` | {} | {} | {} | {} | {} | **{:.1f}%** | {:.1f}% | {:.1f}s |\n",
+		                   r.module_name,
+		                   r.total_evaluated,
+		                   r.formal_caught_count(),
+		                   r.sim_caught_count(),
+		                   r.uncovered_count(),
+		                   r.equivalent,
+		                   r.formal_coverage_pct(),
+		                   r.combined_coverage_pct(),
+		                   r.elapsed_sec);
+	}
+	oss << "\n*Full per-mutant details persisted to `system://verilog/formal_mutation.md`. "
+	       "Run `verilog_formal(module=\"<mod>\", mode=\"gaps\")` for actionable blind spots with RTL snippets.*\n";
+	return oss.str();
+}
+
+std::string verilog_formal_mutator::format_gaps_markdown(const module_mutation_report &report,
+                                                         const std::string &project_root,
+                                                         size_t max_findings)
+{
+	std::ostringstream oss;
+	oss << std::format("## Formal Mutation Gaps: `{}`\n\n", report.module_name);
+
+	if (!report.has_formal_props) {
+		oss << std::format("- **Formal Coverage**: `0.0%` — no bound `formal/{}_props.sv` found.\n", report.module_name);
+		oss << "- **Next Step**: Create `formal/" << report.module_name
+		    << "_props.sv` (see `system://verilog/formal_template_props.sv`) and re-run `verilog_formal`.\n";
+		return oss.str();
+	}
+	if (!report.error_message.empty()) {
+		oss << std::format("- **Error**: {}\n", report.error_message);
+		return oss.str();
+	}
+
+	oss << std::format("- **Evaluated**: {} of {} generated mutations{} ({:.1f}s)\n",
+	                   report.total_evaluated,
+	                   report.total_generated,
+	                   report.early_stopped ? " *(early-stopped after reaching target findings)*" : "",
+	                   report.elapsed_sec);
+	oss << std::format("- **Formal Caught**: {} ({} assert, {} cover) | **Sim Caught (Formal Gap)**: {} | "
+	                   "**Uncovered**: {} | **Equivalent (Filtered)**: {}\n",
+	                   report.formal_caught_count(),
+	                   report.formal_caught_assert,
+	                   report.formal_caught_cover,
+	                   report.sim_caught_count(),
+	                   report.uncovered_count(),
+	                   report.equivalent);
+	oss << std::format("- **Score**: Formal **{:.1f}%** | Combined **{:.1f}%**\n",
+	                   report.formal_coverage_pct(),
+	                   report.combined_coverage_pct());
+	if (!report.sim_skip_reason.empty()) {
+		oss << std::format("- **Note**: {}\n", report.sim_skip_reason);
+	}
+
+	auto gaps = report.top_deduplicated_gaps(max_findings);
+	if (gaps.empty()) {
+		oss << "\n**No uncovered non-equivalent mutations found!** All evaluated non-equivalent mutations were caught by formal properties.\n";
+		return oss.str();
+	}
+
+	oss << std::format("\n### Top {} Actionable Verification Gaps\n\n", gaps.size());
+	for (size_t i = 0; i < gaps.size(); ++i) {
+		const auto &g = gaps[i];
+		oss << std::format("{}. **`{}:{}`** — {} — `[{}]`\n",
+		                   i + 1,
+		                   g.candidate.source_file,
+		                   g.candidate.source_line,
+		                   g.candidate.human_summary(),
+		                   verdict_label(g.verdict));
+		if (!g.detail.empty()) {
+			oss << std::format("   - {}\n", g.detail);
+		}
+		std::string snip = read_rtl_snippet(g.candidate.source_file, g.candidate.source_line, project_root);
+		if (!snip.empty()) {
+			oss << "   ```systemverilog\n";
+			size_t pos = 0;
+			while (pos < snip.size()) {
+				size_t nl = snip.find('\n', pos);
+				std::string_view l = (nl == std::string::npos) ? std::string_view(snip).substr(pos)
+				                                               : std::string_view(snip).substr(pos, nl - pos);
+				oss << "   " << l << "\n";
+				if (nl == std::string::npos) {
+					break;
+				}
+				pos = nl + 1;
+			}
+			oss << "   ```\n";
+		}
+	}
+	return oss.str();
+}
+
+std::string verilog_formal_mutator::format_full_vfs_report(std::span<const module_mutation_report> reports,
+                                                           const std::string &project_root)
+{
+	std::ostringstream oss;
+	oss << format_overview_markdown(reports) << "\n";
+	for (const auto &r : reports) {
+		oss << format_gaps_markdown(r, project_root, /*max_findings=*/50) << "\n";
+	}
+	return oss.str();
+}
+
+} // namespace verilog
