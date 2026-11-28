@@ -74,6 +74,10 @@ class tool_context
 	// Callback to trigger a UI redraw during long-running tool executions
 	std::function<void()> trigger_ui_update;
 
+	// Optional live progress callback for synchronous CLI invocations (wait_sec < 0).
+	// Signature: (current, total, stage) where total == 0 indicates indeterminate stage.
+	std::function<void(int64_t, int64_t, std::string_view)> progress_callback;
+
 	// Callback to check if a tool family is active
 	std::function<bool(const std::string &)> is_family_active;
 

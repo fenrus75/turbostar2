@@ -216,6 +216,36 @@ static void test_cancel_via_manage_task()
 	mgr.clear_for_test();
 }
 
+static void test_cli_inline_progress_callback()
+{
+	auto &mgr = agentlib::background_task_manager::get_instance();
+	agentlib::tool_context ctx;
+	ctx.is_cli_mode = true;
+	assert(ctx.default_wait_sec() == -1);
+	assert(!ctx.supports_reactive_notify());
+
+	std::vector<std::string> updates;
+	ctx.progress_callback = [&](int64_t cur, int64_t tot, std::string_view stage) {
+		updates.push_back(agentlib::background_task_manager::format_progress(cur, tot, stage));
+	};
+
+	auto res = mgr.run_with_wait(
+	    "formal", "verilog_formal", "all", -1, true, ctx,
+	    [](agentlib::background_task_handle &h, std::string &out, std::string &sum) {
+		    h.set_stage("Discovering");
+		    h.set_progress(1, 3, "mod_a");
+		    h.set_progress(3, 3, "mod_c");
+		    out = "done";
+		    sum = "ok";
+		    return true;
+	    });
+	assert(res.completed && res.succeeded && res.output == "done");
+	assert(updates.size() == 3);
+	assert(updates[0] == "Discovering");
+	assert(updates[1].find("1/3") != std::string::npos && updates[1].find("mod_a") != std::string::npos);
+	assert(updates[2].find("3/3") != std::string::npos && updates[2].find("mod_c") != std::string::npos);
+}
+
 int main()
 {
 	test_watchdog::setup_watchdog(30);
@@ -225,6 +255,7 @@ int main()
 	test_async_progress_vfs_and_manage_task();
 	test_gradual_pacing_single_fifo_early_start();
 	test_cancel_via_manage_task();
+	test_cli_inline_progress_callback();
 
 	std::cout << "PASS: test_background_task_manager\n";
 	return 0;

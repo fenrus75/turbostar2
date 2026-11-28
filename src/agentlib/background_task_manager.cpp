@@ -52,9 +52,17 @@ background_task_handle::background_task_handle(std::shared_ptr<background_task_e
 {
 }
 
+background_task_handle::background_task_handle(progress_callback_fn progress_cb)
+	: progress_cb_(std::move(progress_cb))
+{
+}
+
 void background_task_handle::set_progress(int64_t current, int64_t total, std::string_view stage)
 {
 	if (!entry_) {
+		if (progress_cb_) {
+			progress_cb_(current, total, stage);
+		}
 		return;
 	}
 	std::lock_guard<std::mutex> lock(entry_->entry_mutex);
@@ -68,6 +76,9 @@ void background_task_handle::set_progress(int64_t current, int64_t total, std::s
 void background_task_handle::set_stage(std::string_view stage)
 {
 	if (!entry_) {
+		if (progress_cb_) {
+			progress_cb_(0, 0, stage);
+		}
 		return;
 	}
 	std::lock_guard<std::mutex> lock(entry_->entry_mutex);
@@ -267,9 +278,9 @@ task_run_result background_task_manager::run_with_wait(std::string_view prefix,
 	// Synchronous inline fast-path (e.g. standalone CLI mode)
 	if (wait_sec < 0) {
 		task_run_result res;
-		background_task_handle noop_handle;
+		background_task_handle cli_handle(ctx.progress_callback);
 		std::string summary;
-		res.succeeded = work(noop_handle, res.output, summary);
+		res.succeeded = work(cli_handle, res.output, summary);
 		res.completed = true;
 		return res;
 	}

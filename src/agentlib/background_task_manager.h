@@ -60,8 +60,11 @@ struct background_task_entry;
 class background_task_handle
 {
       public:
+	using progress_callback_fn = std::function<void(int64_t, int64_t, std::string_view)>;
+
 	background_task_handle() = default;
 	explicit background_task_handle(std::shared_ptr<background_task_entry> entry);
+	explicit background_task_handle(progress_callback_fn progress_cb);
 
 	void set_progress(int64_t current, int64_t total, std::string_view stage = "");
 	void set_stage(std::string_view stage);
@@ -71,6 +74,7 @@ class background_task_handle
 
       private:
 	std::shared_ptr<background_task_entry> entry_;
+	progress_callback_fn progress_cb_;
 };
 
 // Process-wide manager for bounded-wait auto-backgrounded tool tasks.

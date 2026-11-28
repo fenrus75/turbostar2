@@ -16,19 +16,24 @@
 #include "plugins/verilog/vcd_signal_to_code_validator.h"
 #include "plugins/verilog/vcd_signal_labels_validator.h"
 #include "plugins/verilog/vcd_signal_qualifier_validator.h"
+#include "agentlib/background_task_manager.h"
 #include "agentlib/interactions/action.h"
 #include "agentlib/tool_context.h"
 #include "fs_utils.h"
 #include "markdown_utils.h"
 
 #include <CLI11.hpp>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <format>
 #include <iostream>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
+#include <sys/ioctl.h>
+#include <unistd.h>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -414,6 +419,40 @@ static int run_validator_tool(const nlohmann::json &args, const std::string &cwd
 	ctx.fs_security.add_allowed_root(cwd_str, agentlib::access_type::write);
 	ctx.fs_security.add_allowed_root("/tmp", agentlib::access_type::write);
 
+	// Emit a single-line ANSI progress indicator on stderr when attached to a TTY.
+	const bool show_tty_progress = (::isatty(STDERR_FILENO) == 1);
+	std::mutex progress_mutex;
+	bool printed_progress = false;
+	const auto start_tp = std::chrono::steady_clock::now();
+	if (show_tty_progress) {
+		ctx.progress_callback = [&](int64_t current, int64_t total, std::string_view stage) {
+			std::string prog = agentlib::background_task_manager::format_progress(current, total, stage);
+			if (prog == "-") {
+				return;
+			}
+			const double elapsed_sec =
+			    std::chrono::duration<double>(std::chrono::steady_clock::now() - start_tp).count();
+			std::string line = std::format("[{:.1f}s] {}", elapsed_sec, prog);
+
+			// Truncate to terminal width (minus 1 col) so the single status line never wraps.
+			size_t max_cols = 100;
+			struct winsize ws{};
+			if (::ioctl(STDERR_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 10) {
+				max_cols = static_cast<size_t>(ws.ws_col - 1);
+			}
+			if (line.size() > max_cols) {
+				line.resize(max_cols > 3 ? max_cols - 3 : max_cols);
+				if (max_cols > 3) {
+					line += "...";
+				}
+			}
+
+			std::lock_guard<std::mutex> lock(progress_mutex);
+			std::cerr << "\r\033[2K" << line << std::flush;
+			printed_progress = true;
+		};
+	}
+
 	ValidatorT validator;
 	std::string err;
 	if (!validator.validate_args(args, ctx, err)) {
@@ -426,6 +465,12 @@ static int run_validator_tool(const nlohmann::json &args, const std::string &cwd
 		return 1;
 	}
 	std::string out = tool->execute(ctx);
+	if (show_tty_progress) {
+		std::lock_guard<std::mutex> lock(progress_mutex);
+		if (printed_progress) {
+			std::cerr << "\r\033[2K" << std::flush;
+		}
+	}
 	std::cout << format_for_terminal(out, framed_tables);
 	if (!out.empty() && out.back() != '\n') {
 		std::cout << "\n";
