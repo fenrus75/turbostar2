@@ -219,7 +219,11 @@ bool sby_log_has_fail(std::string_view out, std::string_view task_name)
 
 bool sim_output_failed(std::string_view out)
 {
-	return (out.find("Process exited with code") != std::string_view::npos) ||
+	const bool nonzero_exit =
+	    (out.find("Process exited with code") != std::string_view::npos) &&
+	    (out.find("Process exited with code 0\n") == std::string_view::npos) &&
+	    !out.ends_with("Process exited with code 0");
+	return nonzero_exit ||
 	       (out.find("Command timed out") != std::string_view::npos) ||
 	       (out.find("FAIL") != std::string_view::npos) ||
 	       (out.find("%Error") != std::string_view::npos) ||
@@ -1074,11 +1078,14 @@ std::string verilog_formal_mutator::normalize_sim_stdout(std::string_view raw_st
 		std::string_view line = (nl == std::string_view::npos)
 		                            ? raw_stdout.substr(pos)
 		                            : raw_stdout.substr(pos, nl - pos);
-		// Strip volatile simulator preamble / timestamp / VCD path lines
+		// Strip volatile simulator preamble / timestamp / VCD path / exit-code lines
 		if (line.find("$finish") == std::string_view::npos &&
 		    line.find("VCD info:") == std::string_view::npos &&
 		    line.find("dumpfile") == std::string_view::npos &&
-		    line.find("CPU time") == std::string_view::npos) {
+		    line.find("CPU time") == std::string_view::npos &&
+		    line.find("walltime") == std::string_view::npos &&
+		    line.find("Verilator:") == std::string_view::npos &&
+		    line.find("Process exited with code") == std::string_view::npos) {
 			oss << line << "\n";
 		}
 		if (nl == std::string_view::npos) {

@@ -70,14 +70,20 @@ static void test_normalize_sim_stdout()
 	    "PRIME[0] = 2\n"
 	    "PRIME[1] = 3\n"
 	    "- tb/tb_cpu.sv:42: Verilog $finish\n"
-	    "CPU time: 0.01s\n";
+	    "- Verilator: $finish at 66ns; walltime 0.001 s; speed 861.799 us/s\n"
+	    "- Verilator: cpu 0.000 s on 1 threads; allocated 7 MB\n"
+	    "CPU time: 0.01s\n"
+	    "Process exited with code 0\n";
 
 	std::string norm = verilog::verilog_formal_mutator::normalize_sim_stdout(raw);
 	assert(norm.find("PRIME[0] = 2") != std::string::npos);
 	assert(norm.find("PRIME[1] = 3") != std::string::npos);
 	assert(norm.find("VCD info:") == std::string::npos);
 	assert(norm.find("$finish") == std::string::npos);
+	assert(norm.find("walltime") == std::string::npos);
+	assert(norm.find("Verilator:") == std::string::npos);
 	assert(norm.find("CPU time") == std::string::npos);
+	assert(norm.find("Process exited with code") == std::string::npos);
 }
 
 static void test_coverage_metrics_and_dedup_ranking()
