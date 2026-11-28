@@ -16,7 +16,7 @@ struct run_cpp_args {
 	std::vector<std::string> ldflags;
 	std::vector<std::string> sources;
 	std::vector<std::string> packages;
-	int timeout{10};
+	int timeout{600};
 };
 
 class run_cpp_tool : public agentlib::llm_tool

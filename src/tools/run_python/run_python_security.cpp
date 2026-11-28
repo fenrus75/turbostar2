@@ -27,7 +27,9 @@ void from_json(const nlohmann::json &j, run_python_raw_args &p)
 		p.dependencies = j.at("dependencies").get<std::vector<std::string>>();
 	if (j.contains("venv"))
 		p.venv = j.at("venv").get<std::string>();
-	if (j.contains("timeout"))
+	if (j.contains("timeout_sec"))
+		p.timeout = j.at("timeout_sec").get<int>();
+	else if (j.contains("timeout"))
 		p.timeout = j.at("timeout").get<int>();
 }
 
@@ -64,7 +66,7 @@ class run_python_validator : public agentlib::tool_validator
 		nlohmann::json props;
 		props["code"] = {{"type", "string"}, {"description", "The raw Python code string to execute."}};
 		props["path"] = {{"type", "string"}, {"description", "Relative path under the project workspace or VFS URI (e.g., 'tmp://file.txt'). Optional relative path to a Python script to execute."}};
-		props["timeout"] = {{"type", "integer"}, {"description", "Optional timeout in seconds. Default is 300."}};
+		props["timeout_sec"] = {{"type", "integer"}, {"description", "Optional timeout in seconds (1..3600). Default is 600."}};
 		props["venv"] = {{"type", "string"}, {"description", "Optional path to a Python virtual environment directory (e.g. '.venv'). Its interpreter (<venv>/bin/python) is used to run the script, and any 'dependencies' are installed into it. The path is resolved relative to the project root."}};
 
 		if (has_uv()) {
@@ -87,7 +89,7 @@ class run_python_validator : public agentlib::tool_validator
 			},
 			{
 				"VFS Python Script Execution",
-				nlohmann::json{{"path", "tmp://probe.py"}, {"timeout", 30}},
+				nlohmann::json{{"path", "tmp://probe.py"}, {"timeout_sec", 30}},
 				"Executes Python script stored in temporary VFS location (tmp://probe.py) with 30s timeout."
 			},
 			{
@@ -136,9 +138,9 @@ class run_python_validator : public agentlib::tool_validator
 				args_.dependencies = raw_args.dependencies.value();
 			}
 			if (raw_args.timeout.has_value()) {
-				args_.timeout = raw_args.timeout.value();
+				args_.timeout = std::clamp(raw_args.timeout.value(), 1, 3600);
 			} else {
-				args_.timeout = 300;
+				args_.timeout = 600;
 			}
 			if (raw_args.venv.has_value() && !raw_args.venv->empty()) {
 				std::string resolved_venv;

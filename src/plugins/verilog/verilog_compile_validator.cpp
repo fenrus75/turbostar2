@@ -35,6 +35,10 @@ nlohmann::json verilog_compile_validator::get_parameters_schema() const
 				{"type", "string"},
 				{"description", "Path or VFS URI where the full raw compiler, synthesis, and place-and-route output log is saved (default: 'tmp://synthesis.log')."}
 			}},
+			{"timeout_sec", {
+				{"type", "integer"},
+				{"description", "Optional timeout in seconds for Verilator/Yosys/nextpnr stages (default: 600, range 1..3600)."}
+			}},
 			{"wait_sec", {
 				{"type", "integer"},
 				{"description", "Optional seconds to wait synchronously before auto-backgrounding and returning a task_id (0 = immediate async; default: 30s native / 90s MCP; range 0..120). Check progress with manage_task."}
@@ -114,6 +118,10 @@ bool verilog_compile_validator::validate_args_impl(const nlohmann::json &untrust
 	}
 	args_.requested_output_file = untrusted_out;
 	args_.safe_output_file = safe_out;
+
+	if (untrusted_args.contains("timeout_sec") && untrusted_args["timeout_sec"].is_number_integer()) {
+		args_.timeout_sec = std::clamp(untrusted_args["timeout_sec"].get<int>(), 1, 3600);
+	}
 
 	if (untrusted_args.contains("wait_sec") && untrusted_args["wait_sec"].is_number_integer()) {
 		args_.wait_sec = std::clamp(untrusted_args["wait_sec"].get<int>(), 0, 120);

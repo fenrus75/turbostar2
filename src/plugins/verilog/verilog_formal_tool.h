@@ -18,7 +18,7 @@ struct verilog_formal_args {
 	std::string mode{"all"};                    // "bmc", "prove", "cover", "prove+cover", "bmc+cover", or "all" (prove + cover)
 	int depth{20};                              // BMC / prove / cover depth in steps
 	std::string solver{"auto"};                 // "auto", "bitwuzla", "yices", or "z3"
-	int timeout_sec{60};                        // Per-module SBY timeout in seconds
+	int timeout_sec{600};                       // Per-module SBY timeout in seconds (1..3600)
 	std::optional<int> wait_sec;                // Optional bounded wait before auto-backgrounding (0 = immediate async)
 	bool mode_explicit{false};                  // True when caller explicitly supplied 'mode' (overrides // formal: pragma)
 	bool depth_explicit{false};                 // True when caller explicitly supplied 'depth' (overrides // formal: pragma)

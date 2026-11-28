@@ -922,7 +922,9 @@ std::vector<timing_endpoint_summary> nextpnr_timing_analyzer::get_top_endpoint_t
 	return result;
 }
 
-bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg, std::span<const std::string> sources, std::string &out_error)
+bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg, std::span<const std::string> sources,
+                                                   std::string &out_error, int timeout_sec,
+                                                   std::function<bool()> is_cancelled)
 {
 	std::string tmp_dir = fs_utils::get_project_tmp_dir();
 	fs::path synth_json = fs::path(tmp_dir) / "pnr_synth.json";
@@ -971,7 +973,7 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 		yosys_cmd += " " + fs_utils::escape_shell_arg(src);
 	}
 
-	std::string y_out = fs_utils::execute_command_sync(yosys_cmd);
+	std::string y_out = fs_utils::execute_command_sync(yosys_cmd, timeout_sec, is_cancelled);
 	bool yosys_has_error = y_out.starts_with("ERROR:") || y_out.find("\nERROR:") != std::string::npos;
 	if (!fs::exists(synth_json) || yosys_has_error) {
 		fs::remove(synth_json, ec_rm);
@@ -1072,7 +1074,7 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 	auto t_start = std::chrono::steady_clock::now();
 	std::string full_pnr_cmd = std::format("{} {} --seed 1 --report {}",
 	                                       pnr_tool, pnr_args, fs_utils::escape_shell_arg(seed1_timing.string()));
-	std::string p_out = fs_utils::execute_command_sync(full_pnr_cmd);
+	std::string p_out = fs_utils::execute_command_sync(full_pnr_cmd, timeout_sec, is_cancelled);
 	auto t_end = std::chrono::steady_clock::now();
 	double last_seed_sec = std::chrono::duration<double>(t_end - t_start).count();
 	double total_pnr_sec = last_seed_sec;
@@ -1089,7 +1091,7 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 
 	// Run additional seeds (up to 5 total) as long as we are well within a 10-second budget
 	for (int seed = 2; seed <= 5; ++seed) {
-		if (total_pnr_sec >= 10.0 || (total_pnr_sec + last_seed_sec) >= 10.0) {
+		if ((is_cancelled && is_cancelled()) || total_pnr_sec >= 10.0 || (total_pnr_sec + last_seed_sec) >= 10.0) {
 			break;
 		}
 		fs::path seed_timing = fs::path(tmp_dir) / std::format("pnr_timing_seed{}.json", seed);
@@ -1098,7 +1100,7 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 		auto s_start = std::chrono::steady_clock::now();
 		std::string seed_cmd = std::format("{} {} --seed {} --report {}",
 		                                   pnr_tool, pnr_args, seed, fs_utils::escape_shell_arg(seed_timing.string()));
-		fs_utils::execute_command_sync(seed_cmd);
+		fs_utils::execute_command_sync(seed_cmd, timeout_sec, is_cancelled);
 		auto s_end = std::chrono::steady_clock::now();
 		last_seed_sec = std::chrono::duration<double>(s_end - s_start).count();
 		total_pnr_sec += last_seed_sec;

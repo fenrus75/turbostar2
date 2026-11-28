@@ -17,7 +17,7 @@ struct verilog_simulate_args {
 	std::string level{"comprehensive"};
 	bool level_explicit{false};
 	std::string top_module;
-	int timeout_sec{10};
+	int timeout_sec{600};
 	std::optional<int> wait_sec;
 	bool summary_only{false};
 	bool verbose{false};

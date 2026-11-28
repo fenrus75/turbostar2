@@ -139,7 +139,8 @@ public:
 	bool load_from_json_strings(std::string_view timing_json_content, std::string_view netlist_json_content, std::string &out_error);
 
 	// Synthesize RTL with Yosys and run nextpnr on demand
-	bool synthesize_and_route(const fpga_target_config &cfg, std::span<const std::string> sources, std::string &out_error);
+	bool synthesize_and_route(const fpga_target_config &cfg, std::span<const std::string> sources, std::string &out_error,
+	                          int timeout_sec = 600, std::function<bool()> is_cancelled = nullptr);
 
 	// Access parsed metrics
 	// Clean and normalize synthetic net names (e.g. cpu8008.A_reg.load_SB_LUT4... -> cpu8008.A_reg.load)

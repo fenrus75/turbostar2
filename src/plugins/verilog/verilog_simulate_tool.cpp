@@ -361,7 +361,8 @@ tb_run_outcome run_compiled_testbench(
 	const tb_run_plan &plan,
 	const tb_compile_result &compiled,
 	int timeout_sec,
-	bool enable_coverage)
+	bool enable_coverage,
+	std::function<bool()> is_cancelled)
 {
 	tb_run_outcome out;
 	out.display_tb = plan.display_tb;
@@ -466,7 +467,7 @@ tb_run_outcome run_compiled_testbench(
 		fs_utils::escape_shell_arg(sim_bin.string()),
 		cov_arg
 	);
-	std::string sim_out = fs_utils::execute_command_sync(run_cmd, timeout_sec);
+	std::string sim_out = fs_utils::execute_command_sync(run_cmd, timeout_sec, std::move(is_cancelled));
 	if (enable_coverage && fs::is_regular_file(cov_dat_file, ec)) {
 		out.cov_dat_path = cov_dat_file;
 	}
@@ -1331,7 +1332,8 @@ std::string verilog_simulate_tool::execute_with_handle(agentlib::tool_context &c
 		handle.set_progress(static_cast<int64_t>(i), static_cast<int64_t>(plans.size()),
 		                    std::format("Simulating {}", plans[i].display_tb));
 		auto outcome = run_compiled_testbench(
-			ctx, root_path, project_root, rtl_files, plans[i], compiled_plans[i], args_.timeout_sec, args_.coverage);
+			ctx, root_path, project_root, rtl_files, plans[i], compiled_plans[i], args_.timeout_sec, args_.coverage,
+			[&handle]() { return handle.is_cancelled(); });
 		if (outcome.suite_failed || outcome.compile_failed || outcome.timed_out || outcome.has_fatal) {
 			++fail_count;
 		} else if (outcome.suite_passed) {

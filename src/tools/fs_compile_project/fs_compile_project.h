@@ -16,10 +16,10 @@ namespace tools
 struct fs_compile_project_args {
 	bool clean{false};
 	int wait_sec{-1};
-	int timeout{600};
+	int timeout_sec{600};
 	std::string build_dir{};
 };
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(fs_compile_project_args, clean, wait_sec, timeout, build_dir);
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(fs_compile_project_args, clean, wait_sec, timeout_sec, build_dir);
 
 class fs_compile_project_tool : public agentlib::llm_tool
 {
@@ -61,7 +61,7 @@ class fs_compile_project_validator : public agentlib::tool_validator
 			    {"description",
 			     "Optional. Seconds to wait for completion before returning a background task ID (0 = immediate background, "
 			     "max 120). Defaults to 30s in TUI or 90s over MCP."}}},
-			  {"timeout", {{"type", "integer"}, {"description", "Optional timeout in seconds. Default is 600."}}},
+			  {"timeout_sec", {{"type", "integer"}, {"description", "Optional timeout in seconds (1..3600). Default is 600."}}},
 			  {"build_dir",
 			   {{"type", "string"},
 			    {"description", "Optional build directory path relative to project root (e.g. 'build' or 'build-asan'). "
@@ -79,7 +79,7 @@ class fs_compile_project_validator : public agentlib::tool_validator
 	{
 		try {
 			args_ = untrusted_args.get<fs_compile_project_args>();
-			args_.timeout = std::clamp<int>(args_.timeout, 1, 3600);
+			args_.timeout_sec = std::clamp<int>(args_.timeout_sec, 1, 3600);
 			if (untrusted_args.contains("wait_sec")) {
 				args_.wait_sec = std::clamp<int>(args_.wait_sec, 0, 120);
 			}

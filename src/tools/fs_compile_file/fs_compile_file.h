@@ -10,9 +10,9 @@ namespace tools {
 struct fs_compile_file_args {
     std::string path;
     int wait_sec{-1};
-    int timeout{600};
+    int timeout_sec{600};
 };
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(fs_compile_file_args, path, wait_sec, timeout);
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(fs_compile_file_args, path, wait_sec, timeout_sec);
 
 class fs_compile_file_tool : public agentlib::llm_tool {
 public:
@@ -45,9 +45,9 @@ public:
                     {"type", "integer"},
                     {"description", "Optional. Seconds to wait for completion before returning a background task ID (0 = immediate background, max 120). Defaults to 30s in TUI or 90s over MCP."}
                 }},
-                {"timeout", {
+                {"timeout_sec", {
                     {"type", "integer"},
-                    {"description", "Optional timeout in seconds. Default is 600."}
+                    {"description", "Optional timeout in seconds (1..3600). Default is 600."}
                 }}
             }},
             {"required", nlohmann::json::array({"path"})}

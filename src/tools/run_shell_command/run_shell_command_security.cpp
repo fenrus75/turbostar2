@@ -22,12 +22,12 @@ bool run_shell_command_validator::validate_args_impl(const nlohmann::json& args,
 {
     parsed_args_.command = args["command"].get<std::string>();
     
-    if (args.contains("timeout") && args["timeout"].is_number_integer()) {
-        parsed_args_.timeout = args["timeout"].get<int>();
+    if (args.contains("timeout_sec") && args["timeout_sec"].is_number_integer()) {
+        parsed_args_.timeout_sec = args["timeout_sec"].get<int>();
     } else {
-        parsed_args_.timeout = 300;
+        parsed_args_.timeout_sec = 600;
     }
-    if (parsed_args_.timeout <= 0 || parsed_args_.timeout > 3600) {
+    if (parsed_args_.timeout_sec <= 0 || parsed_args_.timeout_sec > 3600) {
         out_error = "Timeout must be between 1 and 3600 seconds.";
         return false;
     }
@@ -85,7 +85,7 @@ std::vector<agentlib::tool_example> run_shell_command_validator::get_examples() 
 			nlohmann::json{
 				{"command", "ninja -C build"},
 				{"wait_sec", 0},
-				{"timeout", 300}
+				{"timeout_sec", 600}
 			},
 			"Launches long-running build command in background task. Note: Always prefer built-in tools (fs_grep_files over grep, git_* over git CLI, system://project/testlist.md over ctest) for speed, efficiency, and user approval bypass."
 		},

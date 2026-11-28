@@ -14,6 +14,7 @@ struct verilog_update_timing_args {
 	std::string requested_netlist;
 	std::string safe_netlist;
 	std::string target_mode{"Generic LUT4"};
+	int timeout_sec{600};
 	std::optional<int> wait_sec;
 };
 

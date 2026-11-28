@@ -560,7 +560,7 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 		for (const auto &src : active_sources) {
 			v_cmd += " " + fs_utils::escape_shell_arg(src);
 		}
-		std::string v_out = fs_utils::execute_command_sync(v_cmd);
+		std::string v_out = fs_utils::execute_command_sync(v_cmd, args_.timeout_sec, [&handle]() { return handle.is_cancelled(); });
 		combined_raw_log += "================================================================================\n";
 		combined_raw_log += "=== Stage 1: Verilator Lint (" + target_mod + ")\n";
 		combined_raw_log += "=== Command: " + v_cmd + "\n";
@@ -649,7 +649,7 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 		yosys_cmd += " " + fs_utils::escape_shell_arg(src);
 	}
 
-	std::string y_out = fs_utils::execute_command_sync(yosys_cmd);
+	std::string y_out = fs_utils::execute_command_sync(yosys_cmd, args_.timeout_sec, [&handle]() { return handle.is_cancelled(); });
 	combined_raw_log += "================================================================================\n";
 	combined_raw_log += "=== Stage 2: Yosys Synthesis (" + target_mod + ")\n";
 	combined_raw_log += "=== Command: " + yosys_cmd + "\n";
@@ -753,7 +753,7 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 				std::string full_pnr_cmd = std::format("{} {} --seed 1 --report {}",
 				                                       fs_utils::escape_shell_arg(pnr_bin), pnr_args,
 				                                       fs_utils::escape_shell_arg(timing_json.string()));
-				std::string p_out = fs_utils::execute_command_sync(full_pnr_cmd);
+				std::string p_out = fs_utils::execute_command_sync(full_pnr_cmd, args_.timeout_sec, [&handle]() { return handle.is_cancelled(); });
 
 				combined_raw_log += "================================================================================\n";
 				combined_raw_log += "=== Stage 3: nextpnr Place-and-Route (" + target_mod + ")\n";

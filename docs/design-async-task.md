@@ -21,7 +21,7 @@ Instead of a separate `async: bool` flag, long-running tools accept a single sta
   - Output VFS URI (`system://tasks/<task_id>.md`)
   - Next-step hint (`manage_task(task_id="...")` or `manage_task()`)
   - In native TUI sessions (`ctx.active_agent != nullptr`): an explicit note that the agent will be notified automatically upon completion (avoiding unnecessary polling).
-- **`timeout` / `timeout_sec` vs. `wait_sec`**: `wait_sec` bounds how long *a single tool call* blocks before returning a `task_id`; `timeout` / `timeout_sec` bounds total wall-clock runtime of the underlying job before it is killed.
+- **`timeout_sec` vs. `wait_sec`**: `wait_sec` bounds how long *a single tool call* blocks before returning a `task_id`; `timeout_sec` (default `600s`, max `3600s`, with global aliases `timeout` and `timeout_seconds`) bounds total wall-clock runtime of the underlying job (or per-module / per-testbench unit) before it is killed. `fs_utils::execute_command_sync(..., is_cancelled)` also honors `handle.is_cancelled()` so cancelling a task kills active `sby`, `nextpnr`, `yosys`, or `verilator` subprocesses immediately.
 
 ---
 

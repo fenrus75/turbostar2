@@ -9,14 +9,14 @@ bool fs_compile_file_validator::validate_args_impl(const nlohmann::json &args, c
 	try {
 		if (args.is_object()) {
 			for (auto it = args.begin(); it != args.end(); ++it) {
-				if (it.key() != "path" && it.key() != "wait_sec" && it.key() != "timeout") {
+				if (it.key() != "path" && it.key() != "wait_sec" && it.key() != "timeout_sec") {
 					out_error = "Unexpected argument: " + it.key();
 					return false;
 				}
 			}
 		}
 		args_ = args.get<fs_compile_file_args>();
-		args_.timeout = std::clamp<int>(args_.timeout, 1, 3600);
+		args_.timeout_sec = std::clamp<int>(args_.timeout_sec, 1, 3600);
 		if (args.contains("wait_sec")) {
 			args_.wait_sec = std::clamp<int>(args_.wait_sec, 0, 120);
 		}

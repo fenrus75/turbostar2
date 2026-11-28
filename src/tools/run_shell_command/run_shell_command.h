@@ -8,7 +8,7 @@ namespace tools {
 
 struct run_shell_command_args {
     std::string command;
-    int timeout = 300;
+    int timeout_sec = 600;
     int wait_sec = -1;
     bool force = false;
 };
@@ -39,9 +39,9 @@ public:
                     {"type", "string"},
                     {"description", "The exact shell command to execute."}
                 }},
-                {"timeout", {
+                {"timeout_sec", {
                     {"type", "integer"},
-                    {"description", "Optional timeout in seconds. Default is 300."}
+                    {"description", "Optional timeout in seconds (1..3600). Default is 600."}
                 }},
                 {"wait_sec", {
                     {"type", "integer"},

@@ -14,13 +14,13 @@ namespace tools
 bool fs_run_tests_validator::validate_args_impl(const nlohmann::json &args, const agentlib::tool_context &ctx,
 						std::string &out_error) const
 {
-	int timeout = 300;
-	if (args.contains("timeout")) {
-		if (!args["timeout"].is_number_integer()) {
-			out_error = "Invalid 'timeout' parameter: must be an integer.";
+	int timeout = 600;
+	if (args.contains("timeout_sec")) {
+		if (!args["timeout_sec"].is_number_integer()) {
+			out_error = "Invalid 'timeout_sec' parameter: must be an integer.";
 			return false;
 		}
-		timeout = std::clamp<int>(args["timeout"].get<int>(), 1, 3600);
+		timeout = std::clamp<int>(args["timeout_sec"].get<int>(), 1, 3600);
 	}
 
 	std::vector<std::string> test_names;
@@ -139,7 +139,7 @@ std::vector<agentlib::tool_example> fs_run_tests_validator::get_examples() const
 		{"Run Single Test with Full Verbose Output",
 		 nlohmann::json{{"test_names", nlohmann::json::array({"unit_event_logger"})}, {"verbose", true}},
 		 "Runs a single test and displays full stdout and stderr output regardless of pass or fail."},
-		{"Run All Project Tests with Timeout", nlohmann::json{{"timeout", 60}},
+		{"Run All Project Tests with Timeout", nlohmann::json{{"timeout_sec", 60}},
 		 "Runs full project test suite with a 60-second timeout."}};
 }
 

@@ -45,7 +45,7 @@ nlohmann::json verilog_formal_validator::get_parameters_schema() const
 			}},
 			{"timeout_sec", {
 				{"type", "integer"},
-				{"description", "Timeout in seconds per module (default: 60, range 5..600)."}
+				{"description", "Timeout in seconds per module (default: 600, range 5..3600)."}
 			}},
 			{"wait_sec", {
 				{"type", "integer"},
@@ -126,7 +126,7 @@ bool verilog_formal_validator::validate_args_impl(const nlohmann::json &untruste
 
 	if (untrusted_args.contains("timeout_sec") && untrusted_args["timeout_sec"].is_number_integer()) {
 		int untrusted_to = untrusted_args["timeout_sec"].get<int>();
-		args_.timeout_sec = std::clamp(untrusted_to, 5, 600);
+		args_.timeout_sec = std::clamp(untrusted_to, 5, 3600);
 		args_.timeout_explicit = true;
 	}
 

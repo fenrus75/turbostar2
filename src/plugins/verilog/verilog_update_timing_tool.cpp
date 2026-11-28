@@ -134,7 +134,8 @@ std::string verilog_update_timing_tool::execute_with_handle(agentlib::tool_conte
 		if (!args_.safe_netlist.empty()) {
 			loaded = analyzer.load_from_file(args_.safe_netlist, err, decl.module_name);
 		} else {
-			loaded = analyzer.synthesize_and_load(decl.module_name, sv_files, target_mode, err);
+			loaded = analyzer.synthesize_and_load(decl.module_name, sv_files, target_mode, err,
+			                                      args_.timeout_sec, [&handle]() { return handle.is_cancelled(); });
 		}
 
 		update_stat st;

@@ -61,6 +61,8 @@ void tool_validator::normalize_object_args(nlohmann::json &args, const nlohmann:
 	register_aliases("end", {"end_line", "to_line", "stop_line", "line_end", "last_line"});
 	register_aliases("url", {"uri", "link", "web_url"});
 	register_aliases("wait_sec", {"wait_for_time", "wait_seconds", "wait_before_async"});
+	register_aliases("timeout_sec", {"timeout", "timeout_seconds"});
+	register_aliases("timeout", {"timeout_sec", "timeout_seconds"});
 	register_aliases("case_insensitive", {"ignore_case"});
 	register_aliases("size", {"length", "bytes", "num_bytes", "byte_count"});
 	register_aliases("length",

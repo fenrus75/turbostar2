@@ -15,6 +15,7 @@ struct verilog_compile_args {
 	bool synth_only{false};
 	std::string requested_output_file{"tmp://synthesis.log"};
 	std::string safe_output_file{"tmp://synthesis.log"};
+	int timeout_sec{600};
 	std::optional<int> wait_sec;
 };
 

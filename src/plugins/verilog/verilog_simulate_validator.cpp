@@ -46,7 +46,7 @@ nlohmann::json verilog_simulate_validator::get_parameters_schema() const
 			}},
 			{"timeout_sec", {
 				{"type", "integer"},
-				{"description", "Maximum simulation runtime in seconds per testbench before timing out (default: 10)."}
+				{"description", "Maximum simulation runtime in seconds per testbench before timing out (default: 600, range 1..3600)."}
 			}},
 			{"timeout_ms", {
 				{"type", "integer"},
@@ -171,8 +171,8 @@ bool verilog_simulate_validator::validate_args_impl(const nlohmann::json &untrus
 
 	if (untrusted_args.contains("timeout_sec") && untrusted_args["timeout_sec"].is_number_integer()) {
 		int untrusted_timeout = untrusted_args["timeout_sec"].get<int>();
-		if (untrusted_timeout < 1 || untrusted_timeout > 300) {
-			out_error = "Parameter 'timeout_sec' must be between 1 and 300 seconds";
+		if (untrusted_timeout < 1 || untrusted_timeout > 3600) {
+			out_error = "Parameter 'timeout_sec' must be between 1 and 3600 seconds";
 			return false;
 		}
 		args_.timeout_sec = untrusted_timeout;
@@ -182,7 +182,7 @@ bool verilog_simulate_validator::validate_args_impl(const nlohmann::json &untrus
 			out_error = "Parameter 'timeout_ms' must be >= 1";
 			return false;
 		}
-		args_.timeout_sec = std::clamp((untrusted_ms + 999) / 1000, 1, 300);
+		args_.timeout_sec = std::clamp((untrusted_ms + 999) / 1000, 1, 3600);
 	}
 
 	if (untrusted_args.contains("summary_only") && untrusted_args["summary_only"].is_boolean()) {

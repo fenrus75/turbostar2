@@ -1113,7 +1113,7 @@ formal_pragma_config verilog_formal_tool::parse_formal_pragmas(std::span<const s
 				} else if (key == "timeout" || key == "timeout_sec" || key == "timeout_seconds") {
 					int v = 0;
 					if (parse_int(val, v)) {
-						cfg.timeout_sec = std::clamp(v, 5, 600);
+						cfg.timeout_sec = std::clamp(v, 5, 3600);
 					}
 				} else if (key == "solver") {
 					if (val == "auto" || val == "bitwuzla" || val == "yices" || val == "z3") {
@@ -1506,7 +1506,7 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 			fs_utils::escape_shell_arg(sby_file.filename().string())
 		);
 		auto t_start = std::chrono::steady_clock::now();
-		std::string sby_out = fs_utils::execute_command_sync(cmd, mod_timeout);
+		std::string sby_out = fs_utils::execute_command_sync(cmd, mod_timeout, [&handle]() { return handle.is_cancelled(); });
 		auto t_end = std::chrono::steady_clock::now();
 		mout.elapsed_sec = std::chrono::duration<double>(t_end - t_start).count();
 		mout.timed_out = (sby_out.find("Command timed out") != std::string::npos) ||

@@ -13,7 +13,7 @@ namespace tools
 class fs_run_tests_tool : public agentlib::llm_tool
 {
       public:
-	fs_run_tests_tool(std::vector<std::string> test_names = {}, int timeout = 300, std::string verbose = "auto",
+	fs_run_tests_tool(std::vector<std::string> test_names = {}, int timeout = 600, std::string verbose = "auto",
 			  std::string build_dir = "", int wait_sec = -1);
 
 	std::shared_ptr<agentlib::agent_interaction> get_interaction() const override;
@@ -73,7 +73,7 @@ class fs_run_tests_validator : public agentlib::tool_validator
 					    "test names in a single array to batch-run them in one invocation. If omitted, runs all tests. Full "
 					    "test names can be discovered in system://project/testlist.md; a substring name (e.g. "
 					    "\"run_shell_command\") is expanded to all matching tests."}}},
-			  {"timeout", {{"type", "integer"}, {"description", "Optional timeout in seconds. Default is 300."}}},
+			  {"timeout_sec", {{"type", "integer"}, {"description", "Optional timeout in seconds (1..3600). Default is 600."}}},
 			  {"verbose",
 			   {{"description",
 			     "Optional verbosity mode: 'auto'/'false' (default: compact summary on pass, error logs always printed on failure), "
@@ -102,7 +102,7 @@ class fs_run_tests_validator : public agentlib::tool_validator
 
       private:
 	mutable std::vector<std::string> parsed_test_names_;
-	mutable int parsed_timeout_{300};
+	mutable int parsed_timeout_{600};
 	mutable std::string parsed_verbose_{"auto"};
 	mutable std::string parsed_build_dir_{""};
 	mutable int parsed_wait_sec_{-1};

@@ -697,8 +697,17 @@ class sync_compile_runner : public command_runner
 	std::string line_buffer;
 	gcc_log_parser parser;
 	int output_line_num;
+	std::function<bool()> is_cancelled;
 
       protected:
+	bool should_continue() const override
+	{
+		if (is_cancelled && is_cancelled()) {
+			return false;
+		}
+		return command_runner::should_continue();
+	}
+
 	void on_output_chunk(const std::string &chunk) override
 	{
 		line_buffer += chunk;
@@ -734,16 +743,19 @@ class sync_compile_runner : public command_runner
 	}
 };
 
-std::string execute_command_sync(std::string_view cmd, int timeout_seconds)
+std::string execute_command_sync(std::string_view cmd, int timeout_seconds, std::function<bool()> is_cancelled)
 {
 	build_error_manager::get_instance().clear();
 	sync_compile_runner runner;
 	runner.apply_build_profile();
 	runner.set_bypass_crashdump_check(true);
 	runner.set_timeout(timeout_seconds);
+	runner.is_cancelled = std::move(is_cancelled);
 	int exit_code = runner.execute(std::string(cmd) + " 2>&1");
 	runner.flush();
-	if (runner.has_timed_out()) {
+	if (runner.is_cancelled && runner.is_cancelled()) {
+		runner.full_output += "\nCommand cancelled\n";
+	} else if (runner.has_timed_out()) {
 		runner.full_output += "\nCommand timed out after " + std::to_string(timeout_seconds) + "s\n";
 	}
 	runner.full_output += "\nProcess exited with code " + std::to_string(exit_code) + "\n";

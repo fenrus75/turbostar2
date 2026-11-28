@@ -57,7 +57,7 @@ std::string fs_compile_file_tool::execute(agentlib::tool_context &ctx)
 	std::string notes = agentlib::get_all_file_health_attribution_notes(ctx);
 	auto interaction = interaction_;
 	auto trigger_ui_update = ctx.trigger_ui_update;
-	int timeout = args_.timeout;
+	int timeout = args_.timeout_sec;
 	bool in_testsuite = (std::getenv("TURBOSTAR_IN_TESTSUITE") != nullptr);
 
 	auto task_res = agentlib::background_task_manager::get_instance().run_with_wait(

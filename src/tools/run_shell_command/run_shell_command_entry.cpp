@@ -195,7 +195,7 @@ std::string run_shell_command_tool::execute(agentlib::tool_context &ctx)
 	runner->set_allow_display(config_manager::get_instance().is_shell_display_access());
 	runner->set_enable_crash_catcher(true);
 	runner->set_project_dir(ctx.fs_security.get_working_directory().string());
-	runner->set_timeout(args_.timeout);
+	runner->set_timeout(args_.timeout_sec);
 
 	bool wait_is_default = (args_.wait_sec < 0);
 	int wait_sec = wait_is_default ? ctx.default_wait_sec() : std::clamp(args_.wait_sec, 0, 120);

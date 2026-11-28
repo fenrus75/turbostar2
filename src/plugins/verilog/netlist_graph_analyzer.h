@@ -102,7 +102,8 @@ class netlist_graph_analyzer
 
 	// Synthesize with Yosys on-the-fly and load resulting netlist
 	bool synthesize_and_load(std::string_view module_name, std::span<const std::string> source_files,
-	                         std::string_view target_mode, std::string &out_error);
+	                         std::string_view target_mode, std::string &out_error,
+	                         int timeout_sec = 600, std::function<bool()> is_cancelled = nullptr);
 
 	// Queries
 	const std::string &get_module_name() const noexcept { return module_name_; }

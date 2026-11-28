@@ -31,7 +31,7 @@ nlohmann::json run_cpp_validator::get_parameters_schema() const
 			{"ldflags", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Optional array of linker library flags (e.g. ['-lncursesw', '-lsqlite3', '-L/usr/lib']) appended after source files on the compiler command line."}}},
 			{"packages", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Optional array of pkg-config package names (e.g. ['libpng', 'zlib', 'sqlite3']). Automatically queries 'pkg-config --cflags --libs' and appends the necessary include directories, preprocessor definitions, and linker flags."}}},
 			{"sources", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Optional array of extra translation unit source files (e.g. ['src/fs_utils.cpp', 'tmp://helper.cpp']) to compile and link into the probe binary."}}},
-			{"timeout", {{"type", "integer"}, {"default", 10}, {"description", "Maximum execution runtime in seconds (1 to 60). Defaults to 10."}}}
+			{"timeout_sec", {{"type", "integer"}, {"default", 600}, {"description", "Maximum execution runtime in seconds (1 to 3600). Defaults to 600."}}}
 		}}
 	};
 }
@@ -230,10 +230,10 @@ bool run_cpp_validator::validate_args_impl(const nlohmann::json &args, const age
 		}
 	}
 
-	if (args.contains("timeout") && args["timeout"].is_number_integer()) {
-		parsed_args_.timeout = args["timeout"].get<int>();
-		if (parsed_args_.timeout < 1 || parsed_args_.timeout > 60) {
-			out_error = "Timeout must be between 1 and 60 seconds.";
+	if (args.contains("timeout_sec") && args["timeout_sec"].is_number_integer()) {
+		parsed_args_.timeout = args["timeout_sec"].get<int>();
+		if (parsed_args_.timeout < 1 || parsed_args_.timeout > 3600) {
+			out_error = "Timeout must be between 1 and 3600 seconds.";
 			return false;
 		}
 	}

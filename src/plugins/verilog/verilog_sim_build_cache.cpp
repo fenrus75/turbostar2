@@ -473,7 +473,7 @@ sim_compile_result verilog_sim_build_cache::compile_or_join(const sim_compile_re
 	std::string compile_out;
 	{
 		scoped_eda_permit permit(*this);
-		compile_out = fs_utils::execute_command_sync(compile_cmd, 120);
+		compile_out = fs_utils::execute_command_sync(compile_cmd, 600);
 	}
 	if (!fs::exists(req.sim_bin, ec)) {
 		res.compile_failed = true;

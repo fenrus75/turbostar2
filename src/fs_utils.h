@@ -3,6 +3,7 @@
 #include "fs_basics.h"
 #include <filesystem>
 #include <format>
+#include <functional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -77,7 +78,8 @@ std::string get_compile_command_for_file(std::string_view filepath, std::string_
  * @brief Executes a shell command synchronously, capturing stdout and stderr.
  * It also parses the output lines using gcc_log_parser and populates build_error_manager.
  */
-std::string execute_command_sync(std::string_view cmd, int timeout_seconds = 60);
+std::string execute_command_sync(std::string_view cmd, int timeout_seconds = 600,
+                                 std::function<bool()> is_cancelled = nullptr);
 
 /**
  * @brief Returns the global Turbostar cache directory (~/.cache/turbostar).
@@ -131,8 +133,10 @@ std::string get_project_perf_dir();
 std::string get_turbocatch_lib_path();
 std::string find_executable(std::string_view name);
 
-// Formatted overload of execute_command_sync
-template <typename... Args> std::string execute_command_sync(std::string_view fmt, const Args &...args)
+// Formatted overload of execute_command_sync (excludes cancel-predicate overloads where an argument is invocable)
+template <typename... Args>
+	requires(sizeof...(Args) > 0 && !(std::invocable<Args> || ...))
+std::string execute_command_sync(std::string_view fmt, const Args &...args)
 {
 	return execute_command_sync(format_command(fmt, args...));
 }

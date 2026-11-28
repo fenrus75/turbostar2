@@ -2314,7 +2314,8 @@ bool netlist_graph_analyzer::is_synthesis_source_file(const std::filesystem::pat
 }
 
 bool netlist_graph_analyzer::synthesize_and_load(std::string_view module_name, std::span<const std::string> source_files,
-                                                 std::string_view target_mode, std::string &out_error)
+                                                 std::string_view target_mode, std::string &out_error,
+                                                 int timeout_sec, std::function<bool()> is_cancelled)
 {
 	std::string yosys_bin = fs_utils::find_executable("yosys");
 	if (yosys_bin.empty()) {
@@ -2430,7 +2431,7 @@ bool netlist_graph_analyzer::synthesize_and_load(std::string_view module_name, s
 	std::string yosys_out;
 	{
 		verilog_sim_build_cache::scoped_eda_permit permit(verilog_sim_build_cache::get_instance());
-		yosys_out = fs_utils::execute_command_sync(cmd, 60);
+		yosys_out = fs_utils::execute_command_sync(cmd, timeout_sec, is_cancelled);
 	}
 
 	const bool yosys_ok = (yosys_out.find("Process exited with code 0") != std::string::npos);
