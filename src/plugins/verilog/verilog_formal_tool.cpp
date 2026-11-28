@@ -922,8 +922,15 @@ std::vector<unpaired_assume_finding> verilog_formal_tool::audit_assume_guarantee
 			}
 
 			// 1. Direct match: any single assert in producer covers all expected_ports
+			//    When the consumer assume is a mutual-exclusion check ($countones <= 1 or !(a && b)),
+			//    require the matching producer assert to also be a mutual-exclusion check so an unrelated
+			//    assert (e.g. `assert (!is_halt || !(a || b || c))`) cannot falsely satisfy a mutex assume.
+			const bool need_mutex = is_mutex_expr(st.expr);
 			bool matched = false;
 			for (const auto &as : pinfo.asserts) {
+				if (need_mutex && !is_mutex_expr(as.expr)) {
+					continue;
+				}
 				bool covers_all = true;
 				for (const auto &ep : expected_ports) {
 					if (!as.idents.contains(ep)) {
@@ -939,7 +946,7 @@ std::vector<unpaired_assume_finding> verilog_formal_tool::audit_assume_guarantee
 
 			// 2. Implicit mutual exclusion: for mutex assumes, check if producer asserts
 			//    `port_i == (same_state_var == distinct_const_i)` for every port in expected_ports
-			if (!matched && is_mutex_expr(st.expr) && expected_ports.size() >= 2) {
+			if (!matched && need_mutex && expected_ports.size() >= 2) {
 				std::string common_var;
 				std::set<std::string> seen_consts;
 				bool all_state_eq = true;

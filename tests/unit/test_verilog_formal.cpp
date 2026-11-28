@@ -382,9 +382,11 @@ static void test_assume_guarantee_audit()
 	fs::path prod_props = tmp_proj / "formal" / "prod_mod_props.sv";
 	{
 		std::ofstream ofs(prod_props);
-		ofs << "module prod_mod_props (input logic clk, input logic rst, input logic op_a, input logic op_b, input logic st_x, input logic st_y, input logic [1:0] st);\n"
+		ofs << "module prod_mod_props (input logic clk, input logic rst, input logic op_a, input logic op_b, input logic st_x, input logic st_y, input logic [1:0] st, input logic is_halt);\n"
 		    << "    always_ff @(posedge clk) if (!rst) begin\n"
-		    << "        // st_x and st_y are mutually exclusive by distinct state constants, but op_a/op_b have NO assert!\n"
+		    << "        // Non-mutex assert mentioning op_a and op_b must NOT satisfy a mutex assume!(a_in && b_in)!\n"
+		    << "        assert (!is_halt || !(op_a || op_b));\n"
+		    << "        // st_x and st_y are mutually exclusive by distinct state constants\n"
 		    << "        assert (st_x == (st == 2'd1));\n"
 		    << "        assert (st_y == (st == 2'd2));\n"
 		    << "    end\n"
