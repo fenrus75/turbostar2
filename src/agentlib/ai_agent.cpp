@@ -1368,6 +1368,14 @@ void ai_agent::start_processing()
 		ctx.doc_provider = self->doc_provider_;
 		ctx.queue = self->global_queue_;
 		ctx.active_agent = self.get();
+		{
+			std::weak_ptr<ai_agent> weak_self = self;
+			ctx.reactive_notify_callback = [weak_self](const std::string &source_label, const std::string &msg, bool wakeup) {
+				if (auto agent = weak_self.lock()) {
+					agent->inject_untrusted_context(source_label, msg, wakeup);
+				}
+			};
+		}
 		ctx.run_registry = self->run_registry_;
 		ctx.properties = self->get_properties();
 		ctx.mutation_possible = self->is_mutation_possible();

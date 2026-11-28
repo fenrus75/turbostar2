@@ -130,6 +130,7 @@ agentlib_sources = files(
   'agentlib/file_security_manager.cpp',
   'agentlib/virtual_file_system.cpp',
   'vfs/system_vfs_provider.cpp',
+  'vfs/system_vfs_agent_extensions.cpp',
   'agentlib/interactions/action.cpp',
   'agentlib/interactions/image_tool.cpp',
   'agentlib/interactions/base.cpp',
@@ -392,6 +393,9 @@ libagentlib = static_library('agentlib',
   dependencies : [core_dep, httplib_dep, nlohmann_json_dep, thread_dep, ctre_dep, pcre2_dep, lsp_dep, curl_dep, openssl_dep, yaml_cpp_dep]
 )
 agent_dep = declare_dependency(link_whole : libagentlib, dependencies : [core_dep, curl_dep, openssl_dep, yaml_cpp_dep])
+# Non-link_whole variant for standalone static binaries (e.g. turbostar-verilog) that do not dlopen plugins,
+# allowing the linker to discard unused LLM/A2A/Copilot/HTTP translation units from libagentlib.
+agent_static_dep = declare_dependency(link_with : libagentlib, dependencies : [core_dep, curl_dep, openssl_dep, yaml_cpp_dep])
 
 tools_deps = [nlohmann_json_dep, ctre_dep, pcre2_dep, lsp_dep, zydis_dep, zlib_dep, magic_dep]
 if graphicsmagick_dep.found()

@@ -254,7 +254,7 @@ libverilog_core = static_library('verilog_core',
 
 verilog_core_dep = declare_dependency(
   link_with: libverilog_core,
-  dependencies: [agent_dep, core_dep, nlohmann_json_dep, ctre_dep, sqlite3_dep, lsp_dep]
+  dependencies: [agent_static_dep, core_dep, nlohmann_json_dep, ctre_dep, lsp_dep]
 )
 
 verilog_plugin = shared_module('verilog',

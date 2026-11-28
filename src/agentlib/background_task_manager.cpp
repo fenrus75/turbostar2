@@ -7,7 +7,6 @@
 #include <sstream>
 #include <unistd.h>
 
-#include "agentlib/ai_agent.h"
 #include "agentlib/tool_context.h"
 #include "fs_utils.h"
 
@@ -331,15 +330,15 @@ task_run_result background_task_manager::run_with_wait(std::string_view prefix,
 		prune_completed_locked();
 	}
 
-	std::weak_ptr<ai_agent> weak_agent;
+	std::function<void(const std::string &, const std::string &, bool)> notify_cb;
 	if (ctx.supports_reactive_notify()) {
-		weak_agent = ctx.active_agent->shared_from_this();
+		notify_cb = ctx.reactive_notify_callback;
 	}
 
 	// Launch tracked worker thread
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
-		worker_threads_.emplace_back([this, entry, start_delay_ms, weak_agent, concurrency, work = std::move(work)]() mutable {
+		worker_threads_.emplace_back([this, entry, start_delay_ms, notify_cb = std::move(notify_cb), concurrency, work = std::move(work)]() mutable {
 			fs_utils::set_current_thread_name(std::format("bg_{}", entry->task_id));
 
 			// 1. Optional gradual pacing delay (cancelled early if another task frees a slot)
@@ -437,10 +436,8 @@ task_run_result background_task_manager::run_with_wait(std::string_view prefix,
 			}
 
 			// 4. Reactive wakeup for native ai_agent sessions (never called while holding mutex_)
-			if (should_notify_agent) {
-				if (auto agent = weak_agent.lock()) {
-					agent->inject_untrusted_context("system", notify_msg, true);
-				}
+			if (should_notify_agent && notify_cb) {
+				notify_cb("system", notify_msg, true);
 			}
 		});
 	}

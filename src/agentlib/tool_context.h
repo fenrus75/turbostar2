@@ -78,6 +78,11 @@ class tool_context
 	// Signature: (current, total, stage) where total == 0 indicates indeterminate stage.
 	std::function<void(int64_t, int64_t, std::string_view)> progress_callback;
 
+	// Optional reactive completion notification callback for native TUI ai_agent sessions.
+	// Signature: (source_label, message, trigger_wakeup). Registered by ai_agent using a
+	// weak_ptr to itself so background_task_manager does not link against ai_agent.cpp.
+	std::function<void(const std::string &, const std::string &, bool)> reactive_notify_callback;
+
 	// Callback to check if a tool family is active
 	std::function<bool(const std::string &)> is_family_active;
 

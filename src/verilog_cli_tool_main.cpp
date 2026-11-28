@@ -18,7 +18,6 @@
 #include "plugins/verilog/vcd_signal_qualifier_validator.h"
 #include "agentlib/background_task_manager.h"
 #include "agentlib/interactions/action.h"
-#include "agentlib/skill_manager.h"
 #include "agentlib/tool_context.h"
 #include "event_logger.h"
 #include "fs_utils.h"
@@ -820,7 +819,6 @@ int main(int argc, char **argv)
 		}
 
 		project_manager::get_instance().initialize();
-		agentlib::skill_manager::get_instance().initialize();
 		verilog::register_all_verilog_tools();
 
 		agentlib::mcp_stdio_server server;
