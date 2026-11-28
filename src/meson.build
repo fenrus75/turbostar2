@@ -117,6 +117,7 @@ agentlib_sources = files(
   'agentlib/agent_subsystems.cpp',
   'agentlib/agent_animation.cpp',
   'agentlib/agent_run_registry.cpp',
+  'agentlib/background_task_manager.cpp',
   'agentlib/llm_client.cpp',
   'agentlib/llm_types.cpp',
   'agentlib/tool_registry.cpp',

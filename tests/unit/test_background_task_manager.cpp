@@ -1,0 +1,231 @@
+// Tested source file: src/agentlib/background_task_manager.cpp, src/tools/manage_task/manage_task_entry.cpp
+#include "agentlib/background_task_manager.h"
+#include "agentlib/tool_context.h"
+#include "test_watchdog.h"
+#include "tools/manage_task/manage_task.h"
+#include "vfs/system_vfs_provider.h"
+
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <condition_variable>
+#include <iostream>
+#include <mutex>
+#include <thread>
+
+using namespace std::chrono_literals;
+
+static void test_fast_path_sync_and_cli()
+{
+	auto &mgr = agentlib::background_task_manager::get_instance();
+	mgr.clear_for_test();
+
+	agentlib::tool_context ctx;
+	// Default wait_sec: MCP (active_agent == nullptr) -> 90, CLI -> -1
+	assert(ctx.default_wait_sec() == 90);
+	ctx.is_cli_mode = true;
+	assert(ctx.default_wait_sec() == -1);
+
+	// 1. CLI inline synchronous path (wait_sec < 0)
+	auto cli_res = mgr.run_with_wait("sim", "verilog_simulate", "tb_fast.sv", -1, true, ctx,
+		[](agentlib::background_task_handle &h, std::string &out, std::string &summary) {
+			assert(h.task_id().empty());
+			out = "CLI PASS";
+			summary = "ok";
+			return true;
+		});
+	assert(cli_res.completed && cli_res.succeeded && cli_res.output == "CLI PASS");
+
+	// 2. Fast-path sync return (finishes within wait_sec)
+	ctx.is_cli_mode = false;
+	auto fast_res = mgr.run_with_wait("sim", "verilog_simulate", "tb_quick.sv", 5, false, ctx,
+		[](agentlib::background_task_handle &h, std::string &out, std::string &summary) {
+			h.set_progress(1, 1, "Done");
+			out = "FAST PASS";
+			summary = "1 passed";
+			return true;
+		});
+	assert(fast_res.completed && fast_res.succeeded);
+	assert(fast_res.task_id == "sim-1");
+	assert(fast_res.output == "FAST PASS");
+}
+
+static void test_async_progress_vfs_and_manage_task()
+{
+	auto &mgr = agentlib::background_task_manager::get_instance();
+	mgr.clear_for_test();
+
+	agentlib::tool_context ctx;
+	std::mutex gate_mu;
+	std::condition_variable gate_cv;
+	bool release = false;
+
+	// Launch with wait_sec = 0 (immediate async)
+	auto async_res = mgr.run_with_wait("build", "fs_compile_project", "ninja -C build", 0, false, ctx,
+		[&](agentlib::background_task_handle &h, std::string &out, std::string &summary) {
+			h.set_progress(800, 1200, "Compiling foo.cpp");
+			{
+				std::unique_lock<std::mutex> ul(gate_mu);
+				gate_cv.wait_for(ul, 5s, [&]() { return release || h.is_cancelled(); });
+			}
+			h.set_progress(1200, 1200, "Linked");
+			out = "BUILD SUCCEEDED (1200 targets)\n";
+			summary = "1200 targets built";
+			return true;
+		});
+	assert(!async_res.completed);
+	assert(async_res.task_id == "build-1");
+	assert(async_res.status_text.find("system://tasks/build-1.md") != std::string::npos);
+
+	// Give worker a moment to set progress
+	std::this_thread::sleep_for(30ms);
+
+	// manage_task() with no args -> instant list showing build-1 and 800/1200 (66%)
+	tools::manage_task_validator mt_val;
+	std::string err;
+	assert(mt_val.validate_args(nlohmann::json::object(), ctx, err));
+	std::string list_out = mt_val.create_tool(nlohmann::json::object())->execute(ctx);
+	assert(list_out.find("build-1") != std::string::npos);
+	assert(list_out.find("800/1200 (66%)") != std::string::npos);
+	assert(list_out.find("Compiling foo.cpp") != std::string::npos);
+
+	// VFS system://tasks/index.md and system://tasks/build-1.md work while running
+	turbostar::system_vfs_provider vfs;
+	assert(vfs.exists("system://tasks/index.md"));
+	assert(vfs.exists("system://tasks/build-1.md"));
+	auto running_doc = vfs.read_file("system://tasks/build-1.md");
+	assert(running_doc && *running_doc);
+	assert((*running_doc)->view().find("800/1200 (66%)") != std::string_view::npos);
+
+	// Release worker and wait via manage_task(task_id="build-1", wait_sec=5)
+	{
+		std::lock_guard<std::mutex> lk(gate_mu);
+		release = true;
+	}
+	gate_cv.notify_all();
+
+	nlohmann::json wait_args = {{"task_id", "build-1"}, {"wait_sec", 5}};
+	assert(mt_val.validate_args(wait_args, ctx, err));
+	std::string wait_out = mt_val.create_tool(wait_args)->execute(ctx);
+	assert(wait_out.find("**completed**") != std::string::npos);
+	assert(wait_out.find("BUILD SUCCEEDED (1200 targets)") != std::string::npos);
+
+	// VFS now serves final output
+	auto done_doc = vfs.read_file("system://tasks/build-1.md");
+	assert(done_doc && *done_doc);
+	assert((*done_doc)->view().find("BUILD SUCCEEDED (1200 targets)") != std::string_view::npos);
+}
+
+static void test_gradual_pacing_single_fifo_early_start()
+{
+	auto &mgr = agentlib::background_task_manager::get_instance();
+	mgr.clear_for_test();
+	mgr.set_soft_concurrency_limit_for_test(1);
+	mgr.set_pacing_step_ms_for_test(3000); // 3s delay if not woken early
+
+	agentlib::tool_context ctx;
+	std::mutex gate_mu;
+	std::condition_variable gate_cv;
+	bool release_first = false;
+	std::atomic<bool> second_started{false};
+	std::atomic<bool> third_started{false};
+
+	// Task 1 occupies the single soft_limit slot
+	auto t1 = mgr.run_with_wait("t", "test_tool", "t1", 0, false, ctx,
+		[&](agentlib::background_task_handle &h, std::string &out, std::string &) {
+			std::unique_lock<std::mutex> ul(gate_mu);
+			gate_cv.wait_for(ul, 5s, [&]() { return release_first || h.is_cancelled(); });
+			out = "t1 done";
+			return true;
+		});
+	assert(!t1.completed);
+
+	// Tasks 2 and 3 both overflow soft_limit=1 -> queued
+	auto t2 = mgr.run_with_wait("t", "test_tool", "t2", 0, false, ctx,
+		[&](agentlib::background_task_handle &, std::string &out, std::string &) {
+			second_started.store(true, std::memory_order_release);
+			out = "t2 done";
+			return true;
+		});
+	auto t3 = mgr.run_with_wait("t", "test_tool", "t3", 0, false, ctx,
+		[&](agentlib::background_task_handle &h, std::string &out, std::string &) {
+			third_started.store(true, std::memory_order_release);
+			while (!h.is_cancelled()) {
+				std::this_thread::sleep_for(10ms);
+			}
+			out = "t3 done";
+			return true;
+		});
+	assert(mgr.get_task_info(t2.task_id)->status == agentlib::background_task_status::queued);
+	assert(mgr.get_task_info(t3.task_id)->status == agentlib::background_task_status::queued);
+
+	// Release task 1 -> should wake ONLY t2 immediately (not t3!)
+	auto t_rel = std::chrono::steady_clock::now();
+	{
+		std::lock_guard<std::mutex> lk(gate_mu);
+		release_first = true;
+	}
+	gate_cv.notify_all();
+
+	auto t2_done = mgr.wait_for_task(t2.task_id, 2);
+	auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t_rel).count();
+	assert(t2_done.has_value() && t2_done->status == agentlib::background_task_status::completed);
+	assert(second_started.load(std::memory_order_acquire));
+	// Woken early well before the 3000ms pacing delay!
+	assert(elapsed_ms < 1500);
+
+	// Cancel t3 cleanly
+	bool had_cb = false;
+	assert(mgr.cancel_task(t3.task_id, had_cb));
+	assert(mgr.get_task_info(t3.task_id)->status == agentlib::background_task_status::cancelled);
+}
+
+static void test_cancel_via_manage_task()
+{
+	auto &mgr = agentlib::background_task_manager::get_instance();
+	mgr.clear_for_test();
+
+	agentlib::tool_context ctx;
+	std::atomic<bool> cancel_cb_called{false};
+
+	auto t = mgr.run_with_wait("formal", "verilog_formal", "div_mod", 0, false, ctx,
+		[&](agentlib::background_task_handle &h, std::string &out, std::string &) {
+			h.set_cancel_callback([&]() { cancel_cb_called.store(true, std::memory_order_release); });
+			for (int i = 0; i < 200 && !h.is_cancelled(); ++i) {
+				std::this_thread::sleep_for(10ms);
+			}
+			out = "done";
+			return true;
+		});
+	assert(!t.completed);
+	std::this_thread::sleep_for(30ms);
+
+	tools::manage_task_validator mt_val;
+	std::string err;
+	// Verify 'kill' aliases 'cancel' and 'wait_for_time' global alias works
+	nlohmann::json cancel_args = {{"action", "kill"}, {"task_id", t.task_id}};
+	assert(mt_val.validate_args(cancel_args, ctx, err));
+	std::string cancel_out = mt_val.create_tool(cancel_args)->execute(ctx);
+	assert(cancel_out.find("cancelled") != std::string::npos);
+	assert(cancel_cb_called.load(std::memory_order_acquire));
+
+	// Global alias wait_for_time -> wait_sec
+	nlohmann::json alias_args = {{"task_id", t.task_id}, {"wait_for_time", 0}};
+	assert(mt_val.validate_args(alias_args, ctx, err));
+
+	mgr.clear_for_test();
+}
+
+int main()
+{
+	test_watchdog::setup_watchdog(30);
+
+	assert(agentlib::background_task_manager::detect_soft_concurrency_limit() >= 2);
+	test_fast_path_sync_and_cli();
+	test_async_progress_vfs_and_manage_task();
+	test_gradual_pacing_single_fifo_early_start();
+	test_cancel_via_manage_task();
+
+	std::cout << "PASS: test_background_task_manager\n";
+	return 0;
+}

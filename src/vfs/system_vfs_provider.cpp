@@ -1,5 +1,6 @@
 #include "vfs/system_vfs_provider.h"
 #include "agentlib/ai_agent.h"
+#include "agentlib/background_task_manager.h"
 #include "agentlib/skill_manager.h"
 #include "agentlib/subagent_manager.h"
 #include "agentlib/tool_registry.h"
@@ -1082,6 +1083,12 @@ bind <module> <module>_props #(
 	register_description("project", "Directory containing project-level build status, diagnostics, and workspace information.");
 	register_description("toolcalls.md", "Read to inspect live tool call timing summary and mapped_file cache statistics.");
 	register_description("toolcalls", "Directory containing live per-tool timing and mapped_file cache telemetry (e.g. system://toolcalls/<tool>/last_timing).");
+	register_description("tasks", "Directory containing live background task status (system://tasks/index.md) and task outputs (system://tasks/<task_id>.md).");
+	register_description("tasks/index.md", "Live table of all queued, running, and recently completed background tasks.");
+
+	register_generator("tasks/index.md", [](const std::string & /*query*/) {
+		return agentlib::background_task_manager::get_instance().format_index_markdown();
+	});
 
 	register_generator("toolcalls.md", [](const std::string &query) {
 		return generate_toolcalls_summary(query);
@@ -1234,6 +1241,19 @@ std::string system_vfs_provider::resolve_path(const std::string &uri, std::strin
 		}
 		return "toolcalls/" + sub;
 	}
+	if (path == "tasks" || path == "tasks.md" || path == "tasks/index" || path == "tasks/index.md") {
+		return "tasks/index.md";
+	}
+	if (path.starts_with("tasks/")) {
+		std::string sub = path.substr(6);
+		if (sub.empty()) {
+			return "tasks/";
+		}
+		if (!sub.ends_with(".md")) {
+			sub += ".md";
+		}
+		return "tasks/" + sub;
+	}
 
 	return path;
 }
@@ -1260,12 +1280,19 @@ bool system_vfs_provider::exists(const std::string &uri) const
 	}
 
 	if (path.empty() || path == "tool-families" || path == "subagents" || path == "subagents.md" ||
-	    path == "toolcalls" || path == "toolcalls.md") {
+	    path == "toolcalls" || path == "toolcalls.md" || path == "tasks" || path == "tasks/index.md") {
 		return true;
 	}
 
 	if (path.starts_with("subagents/") || path.starts_with("toolcalls/")) {
 		return true;
+	}
+	if (path.starts_with("tasks/")) {
+		std::string tid = path.substr(6);
+		if (tid.ends_with(".md")) {
+			tid = tid.substr(0, tid.size() - 3);
+		}
+		return agentlib::background_task_manager::get_instance().task_exists(tid);
 	}
 
 	if (path.starts_with("tool-families/")) {
@@ -1356,6 +1383,21 @@ std::optional<agentlib::vfs_file_handle> system_vfs_provider::read_file(const st
 			tool_name = tool_name.substr(0, tool_name.length() - 3);
 		}
 		std::string content = generate_toolcall_last_timing(tool_name);
+		return std::make_shared<agentlib::string_content_buffer>(std::move(content));
+	}
+	if (path == "tasks/index.md") {
+		std::string content = agentlib::background_task_manager::get_instance().format_index_markdown();
+		return std::make_shared<agentlib::string_content_buffer>(std::move(content));
+	}
+	if (path.starts_with("tasks/")) {
+		std::string tid = path.substr(6);
+		if (tid.ends_with(".md")) {
+			tid = tid.substr(0, tid.size() - 3);
+		}
+		if (!agentlib::background_task_manager::get_instance().task_exists(tid)) {
+			return std::nullopt;
+		}
+		std::string content = agentlib::background_task_manager::get_instance().read_task_output(tid);
 		return std::make_shared<agentlib::string_content_buffer>(std::move(content));
 	}
 
@@ -1751,6 +1793,30 @@ std::vector<agentlib::vfs_file_info> system_vfs_provider::list_directory(const s
 		info.size_in_lines = std::count(content.begin(), content.end(), '\n') + 1;
 		info.details = "Last call timing & cache stats for " + sub;
 		results.push_back(info);
+		return results;
+	}
+
+	if (norm_prefix == "tasks/") {
+		std::vector<agentlib::vfs_file_info> results;
+		std::string idx_content = agentlib::background_task_manager::get_instance().format_index_markdown();
+		agentlib::vfs_file_info idx_info;
+		idx_info.uri = "system://tasks/index.md";
+		idx_info.type = 'F';
+		idx_info.size = idx_content.size();
+		idx_info.size_in_lines = std::count(idx_content.begin(), idx_content.end(), '\n') + 1;
+		idx_info.details = "Live summary index of all queued, running, and recent background tasks";
+		results.push_back(idx_info);
+
+		for (const auto &t : agentlib::background_task_manager::get_instance().list_tasks()) {
+			agentlib::vfs_file_info info;
+			info.uri = t.result_vfs_uri;
+			info.type = 'F';
+			info.details = std::format("{} ({}) — {}",
+			                           t.tool_name,
+			                           agentlib::background_task_manager::status_to_string(t.status),
+			                           agentlib::background_task_manager::format_progress(t.progress_current, t.progress_total, t.progress_label));
+			results.push_back(info);
+		}
 		return results;
 	}
 

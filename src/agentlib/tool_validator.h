@@ -62,6 +62,7 @@ namespace agentlib
 | verilog_simulate_validator   | src/plugins/verilog/verilog_simulate_validator.h             |
 | verilog_configure_testbench_validator | src/plugins/verilog/verilog_configure_testbench_validator.h |
 | verilog_compile_validator    | src/plugins/verilog/verilog_compile_validator.h              |
+| manage_task_validator        | src/tools/manage_task/manage_task.h                         |
 */
 
 struct tool_example {

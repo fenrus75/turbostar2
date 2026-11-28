@@ -1,0 +1,717 @@
+#include "agentlib/background_task_manager.h"
+
+#include <algorithm>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <sstream>
+#include <unistd.h>
+
+#include "agentlib/ai_agent.h"
+#include "agentlib/tool_context.h"
+#include "fs_utils.h"
+
+namespace fs = std::filesystem;
+
+namespace agentlib
+{
+
+struct background_task_entry {
+	std::string task_id;
+	std::string tool_name;
+	std::string target_summary;
+	background_task_status status{background_task_status::queued};
+	int64_t progress_current{0};
+	int64_t progress_total{0};
+	std::string progress_label;
+	std::string result_summary;
+	std::string result_output;
+	std::string result_vfs_uri;
+	std::string result_disk_path;
+	std::chrono::steady_clock::time_point created_at{};
+	std::chrono::steady_clock::time_point started_at{};
+	std::chrono::steady_clock::time_point finished_at{};
+	int start_delay_sec{0};
+	bool early_start{false};
+	bool was_backgrounded{false};
+	std::atomic<bool> cancel_requested{false};
+	/*
+	 * entry_mutex protects progress fields and cancel_cb when updated from worker threads
+	 * independently of background_task_manager::mutex_.
+	 * Locking Rules:
+	 * - Short-lived lock; never held while invoking cancel_cb or acquiring manager mutex_.
+	 * - Lock ordering: if both are ever needed, acquire background_task_manager::mutex_ first,
+	 *   then entry_mutex.
+	 */
+	mutable std::mutex entry_mutex;
+	std::function<void()> cancel_cb;
+};
+
+background_task_handle::background_task_handle(std::shared_ptr<background_task_entry> entry)
+	: entry_(std::move(entry))
+{
+}
+
+void background_task_handle::set_progress(int64_t current, int64_t total, std::string_view stage)
+{
+	if (!entry_) {
+		return;
+	}
+	std::lock_guard<std::mutex> lock(entry_->entry_mutex);
+	entry_->progress_current = current;
+	entry_->progress_total = total;
+	if (!stage.empty()) {
+		entry_->progress_label = std::string(stage);
+	}
+}
+
+void background_task_handle::set_stage(std::string_view stage)
+{
+	if (!entry_) {
+		return;
+	}
+	std::lock_guard<std::mutex> lock(entry_->entry_mutex);
+	entry_->progress_label = std::string(stage);
+}
+
+void background_task_handle::set_cancel_callback(std::function<void()> cb)
+{
+	if (!entry_) {
+		return;
+	}
+	bool already_cancelled = false;
+	{
+		std::lock_guard<std::mutex> lock(entry_->entry_mutex);
+		entry_->cancel_cb = std::move(cb);
+		already_cancelled = entry_->cancel_requested.load(std::memory_order_acquire);
+	}
+	if (already_cancelled) {
+		std::function<void()> to_call;
+		{
+			std::lock_guard<std::mutex> lock(entry_->entry_mutex);
+			to_call = entry_->cancel_cb;
+		}
+		if (to_call) {
+			to_call();
+		}
+	}
+}
+
+bool background_task_handle::is_cancelled() const noexcept
+{
+	return entry_ && entry_->cancel_requested.load(std::memory_order_acquire);
+}
+
+std::string_view background_task_handle::task_id() const noexcept
+{
+	return entry_ ? std::string_view(entry_->task_id) : std::string_view{};
+}
+
+background_task_manager &background_task_manager::get_instance()
+{
+	static background_task_manager instance;
+	return instance;
+}
+
+background_task_manager::~background_task_manager()
+{
+	shutdown();
+}
+
+size_t background_task_manager::detect_soft_concurrency_limit()
+{
+	unsigned int hw_cores = std::thread::hardware_concurrency();
+	if (hw_cores == 0) {
+		hw_cores = 4;
+	}
+	size_t cpu_slots = std::max<size_t>(2, static_cast<size_t>(hw_cores) / 4);
+
+	size_t mem_slots = cpu_slots;
+	long pages = ::sysconf(_SC_PHYS_PAGES);
+	long page_size = ::sysconf(_SC_PAGESIZE);
+	if (pages > 0 && page_size > 0) {
+		uint64_t total_bytes = static_cast<uint64_t>(pages) * static_cast<uint64_t>(page_size);
+		uint64_t total_gb = total_bytes / (1024ULL * 1024ULL * 1024ULL);
+		mem_slots = std::max<size_t>(2, static_cast<size_t>(total_gb / 4ULL));
+	}
+
+	return std::min(cpu_slots, mem_slots);
+}
+
+std::string_view background_task_manager::status_to_string(background_task_status st) noexcept
+{
+	switch (st) {
+	case background_task_status::queued:
+		return "queued";
+	case background_task_status::running:
+		return "running";
+	case background_task_status::completed:
+		return "completed";
+	case background_task_status::failed:
+		return "failed";
+	case background_task_status::cancelled:
+		return "cancelled";
+	}
+	return "unknown";
+}
+
+std::string background_task_manager::format_progress(int64_t current, int64_t total, std::string_view label)
+{
+	std::string prog;
+	if (total > 0) {
+		int64_t clamped = std::clamp<int64_t>(current, 0, total);
+		int pct = static_cast<int>((clamped * 100) / total);
+		prog = std::format("{}/{} ({}%)", clamped, total, pct);
+	}
+	if (!label.empty()) {
+		if (!prog.empty()) {
+			return std::format("{} — {}", prog, label);
+		}
+		return std::string(label);
+	}
+	return prog.empty() ? "-" : prog;
+}
+
+background_task_info background_task_manager::snapshot_locked(const background_task_entry &entry,
+                                                              std::chrono::steady_clock::time_point now)
+{
+	background_task_info info;
+	info.task_id = entry.task_id;
+	info.tool_name = entry.tool_name;
+	info.target_summary = entry.target_summary;
+	info.status = entry.status;
+	info.result_summary = entry.result_summary;
+	info.result_vfs_uri = entry.result_vfs_uri;
+	info.result_disk_path = entry.result_disk_path;
+	info.start_delay_sec = entry.start_delay_sec;
+
+	{
+		std::lock_guard<std::mutex> elock(entry.entry_mutex);
+		info.progress_current = entry.progress_current;
+		info.progress_total = entry.progress_total;
+		info.progress_label = entry.progress_label;
+	}
+
+	auto end_tp = (entry.status == background_task_status::queued || entry.status == background_task_status::running)
+		? now
+		: entry.finished_at;
+	auto start_tp = (entry.started_at.time_since_epoch().count() > 0) ? entry.started_at : entry.created_at;
+	info.elapsed_sec = std::max(0.0, std::chrono::duration<double>(end_tp - start_tp).count());
+	return info;
+}
+
+void background_task_manager::wake_earliest_queued_locked()
+{
+	// Wake ONLY the single earliest-queued task per freed slot to avoid a thundering herd.
+	while (!queued_task_ids_.empty()) {
+		std::string next_id = queued_task_ids_.front();
+		queued_task_ids_.pop_front();
+		auto it = tasks_.find(next_id);
+		if (it != tasks_.end() && it->second &&
+		    it->second->status == background_task_status::queued &&
+		    !it->second->cancel_requested.load(std::memory_order_acquire)) {
+			it->second->early_start = true;
+			return;
+		}
+	}
+}
+
+void background_task_manager::prune_completed_locked()
+{
+	constexpr size_t kMaxCompletedHistory = 50;
+	size_t completed_cnt = 0;
+	for (const auto &tid : task_order_) {
+		auto it = tasks_.find(tid);
+		if (it != tasks_.end() && it->second &&
+		    it->second->status != background_task_status::queued &&
+		    it->second->status != background_task_status::running) {
+			++completed_cnt;
+		}
+	}
+	if (completed_cnt <= kMaxCompletedHistory) {
+		return;
+	}
+	size_t to_remove = completed_cnt - kMaxCompletedHistory;
+	for (auto it = task_order_.begin(); it != task_order_.end() && to_remove > 0;) {
+		auto tit = tasks_.find(*it);
+		if (tit == tasks_.end() || !tit->second) {
+			it = task_order_.erase(it);
+			continue;
+		}
+		if (tit->second->status != background_task_status::queued &&
+		    tit->second->status != background_task_status::running) {
+			tasks_.erase(tit);
+			it = task_order_.erase(it);
+			--to_remove;
+		} else {
+			++it;
+		}
+	}
+}
+
+void background_task_manager::reap_finished_threads_locked()
+{
+	// Keep worker_threads_ bounded; completed threads are joined in shutdown() or clear_for_test().
+	// Note: std::thread does not expose a non-blocking is_finished check, so active/completed threads
+	// are joined during shutdown() / clear_for_test() to satisfy thread-lifecycle.md without detaching.
+}
+
+task_run_result background_task_manager::run_with_wait(std::string_view prefix,
+                                                       std::string_view tool_name,
+                                                       std::string_view target_summary,
+                                                       int wait_sec,
+                                                       bool wait_is_default,
+                                                       tool_context &ctx,
+                                                       work_fn work)
+{
+	// Synchronous inline fast-path (e.g. standalone CLI mode)
+	if (wait_sec < 0) {
+		task_run_result res;
+		background_task_handle noop_handle;
+		std::string summary;
+		res.succeeded = work(noop_handle, res.output, summary);
+		res.completed = true;
+		return res;
+	}
+
+	auto entry = std::make_shared<background_task_entry>();
+	entry->tool_name = std::string(tool_name);
+	entry->target_summary = std::string(target_summary);
+	entry->created_at = std::chrono::steady_clock::now();
+
+	int start_delay_ms = 0;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		uint64_t id_num = next_id_++;
+		entry->task_id = std::format("{}-{}", prefix.empty() ? "task" : prefix, id_num);
+		entry->result_vfs_uri = std::format("system://tasks/{}.md", entry->task_id);
+
+		std::string tmp_dir = fs_utils::get_project_tmp_dir();
+		if (!tmp_dir.empty()) {
+			entry->result_disk_path = (fs::path(tmp_dir) / "tasks" / std::format("{}.md", entry->task_id)).string();
+		}
+
+		size_t soft_limit = (test_soft_limit_ > 0) ? test_soft_limit_ : detect_soft_concurrency_limit();
+		if (running_count_ >= soft_limit) {
+			size_t overflow = (running_count_ - soft_limit) + 1;
+			start_delay_ms = std::min<int>(30000, static_cast<int>(overflow) * pacing_step_ms_);
+			entry->start_delay_sec = (start_delay_ms + 999) / 1000;
+			entry->status = background_task_status::queued;
+			queued_task_ids_.push_back(entry->task_id);
+		} else {
+			entry->status = background_task_status::running;
+			entry->started_at = entry->created_at;
+			++running_count_;
+		}
+
+		tasks_[entry->task_id] = entry;
+		task_order_.push_back(entry->task_id);
+		prune_completed_locked();
+	}
+
+	std::weak_ptr<ai_agent> weak_agent;
+	if (ctx.active_agent) {
+		weak_agent = ctx.active_agent->shared_from_this();
+	}
+
+	// Launch tracked worker thread
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		worker_threads_.emplace_back([this, entry, start_delay_ms, weak_agent, work = std::move(work)]() mutable {
+			fs_utils::set_current_thread_name(std::format("bg_{}", entry->task_id));
+
+			// 1. Optional gradual pacing delay (cancelled early if another task frees a slot)
+			if (start_delay_ms > 0) {
+				std::unique_lock<std::mutex> ul(mutex_);
+				cv_.wait_for(ul, std::chrono::milliseconds(start_delay_ms), [&]() {
+					return entry->early_start ||
+					       entry->cancel_requested.load(std::memory_order_acquire) ||
+					       shutdown_requested_;
+				});
+
+				// Remove self from queued_task_ids_ if still present
+				auto qit = std::find(queued_task_ids_.begin(), queued_task_ids_.end(), entry->task_id);
+				if (qit != queued_task_ids_.end()) {
+					queued_task_ids_.erase(qit);
+				}
+
+				if (entry->cancel_requested.load(std::memory_order_acquire) || shutdown_requested_) {
+					entry->status = background_task_status::cancelled;
+					entry->finished_at = std::chrono::steady_clock::now();
+					cv_.notify_all();
+					return;
+				}
+
+				entry->status = background_task_status::running;
+				entry->started_at = std::chrono::steady_clock::now();
+				++running_count_;
+			}
+
+			// 2. Execute work outside mutex_
+			background_task_handle handle(entry);
+			std::string out_result;
+			std::string out_summary;
+			bool ok = false;
+			try {
+				ok = work(handle, out_result, out_summary);
+			} catch (const std::exception &e) {
+				ok = false;
+				out_result = std::format("Execution Error: {}", e.what());
+				out_summary = "Execution exception";
+			} catch (...) {
+				ok = false;
+				out_result = "Execution Error: Unknown exception";
+				out_summary = "Execution exception";
+			}
+
+			// Clear cancel callback now that work has finished
+			{
+				std::lock_guard<std::mutex> elock(entry->entry_mutex);
+				entry->cancel_cb = nullptr;
+			}
+
+			bool cancelled = entry->cancel_requested.load(std::memory_order_acquire);
+
+			// 3. Persist output to <project_tmp>/tasks/<task_id>.md (best-effort)
+			if (!cancelled && !entry->result_disk_path.empty()) {
+				std::error_code ec;
+				fs::create_directories(fs::path(entry->result_disk_path).parent_path(), ec);
+				std::ofstream ofs(entry->result_disk_path, std::ios::binary | std::ios::trunc);
+				if (ofs.is_open()) {
+					ofs << out_result;
+				}
+			}
+
+			bool should_notify_agent = false;
+			std::string notify_msg;
+			{
+				std::lock_guard<std::mutex> lock(mutex_);
+				if (running_count_ > 0) {
+					--running_count_;
+				}
+				entry->finished_at = std::chrono::steady_clock::now();
+				if (cancelled) {
+					entry->status = background_task_status::cancelled;
+				} else {
+					entry->status = ok ? background_task_status::completed : background_task_status::failed;
+					entry->result_output = std::move(out_result);
+					entry->result_summary = std::move(out_summary);
+					if (entry->was_backgrounded) {
+						should_notify_agent = true;
+						notify_msg = std::format(
+							"Background task `{}` ({}{}) {} — read full output at `{}` or inspect via `manage_task(task_id=\"{}\")`.",
+							entry->task_id,
+							entry->tool_name,
+							entry->target_summary.empty() ? "" : std::format(" {}", entry->target_summary),
+							ok ? "completed" : "failed",
+							entry->result_vfs_uri,
+							entry->task_id
+						);
+					}
+				}
+				// Wake ONLY the single earliest-queued task (no thundering herd)
+				wake_earliest_queued_locked();
+				cv_.notify_all();
+			}
+
+			// 4. Reactive wakeup for native ai_agent sessions (never called while holding mutex_)
+			if (should_notify_agent) {
+				if (auto agent = weak_agent.lock()) {
+					agent->inject_untrusted_context("system", notify_msg, true);
+				}
+			}
+		});
+	}
+
+	// Grow effective wait window by start_delay_ms when using the default wait_sec (capped at 120s)
+	int effective_wait_ms = wait_sec * 1000;
+	if (wait_is_default && wait_sec > 0 && start_delay_ms > 0) {
+		effective_wait_ms = std::min(120000, effective_wait_ms + start_delay_ms);
+	}
+
+	task_run_result res;
+	res.task_id = entry->task_id;
+
+	std::unique_lock<std::mutex> ul(mutex_);
+	if (effective_wait_ms > 0) {
+		cv_.wait_for(ul, std::chrono::milliseconds(effective_wait_ms), [&]() {
+			return entry->status != background_task_status::queued &&
+			       entry->status != background_task_status::running;
+		});
+	}
+
+	if (entry->status != background_task_status::queued &&
+	    entry->status != background_task_status::running) {
+		res.completed = true;
+		res.succeeded = (entry->status == background_task_status::completed);
+		res.output = entry->result_output;
+		return res;
+	}
+
+	entry->was_backgrounded = true;
+	auto info = snapshot_locked(*entry, std::chrono::steady_clock::now());
+	ul.unlock();
+
+	std::string prog_str = format_progress(info.progress_current, info.progress_total, info.progress_label);
+	std::ostringstream ss;
+	ss << std::format("Task `{}` (`{}`{}) is {} in the background.\n",
+	                  info.task_id,
+	                  info.tool_name,
+	                  info.target_summary.empty() ? "" : std::format(" — {}", info.target_summary),
+	                  status_to_string(info.status));
+	if (prog_str != "-") {
+		ss << std::format("- **Progress**: {}\n", prog_str);
+	}
+	ss << std::format("- **Output URI**: `{}`\n", info.result_vfs_uri);
+	ss << std::format("- **Check / Wait**: `manage_task(task_id=\"{}\")` or `manage_task()` to list all active tasks.\n",
+	                  info.task_id);
+	res.completed = false;
+	res.succeeded = true;
+	res.status_text = ss.str();
+	return res;
+}
+
+std::optional<background_task_info> background_task_manager::wait_for_task(std::string_view task_id,
+                                                                           int wait_sec,
+                                                                           std::string *out_result)
+{
+	std::unique_lock<std::mutex> ul(mutex_);
+	auto it = tasks_.find(std::string(task_id));
+	if (it == tasks_.end() || !it->second) {
+		return std::nullopt;
+	}
+	auto entry = it->second;
+	if (wait_sec > 0 &&
+	    (entry->status == background_task_status::queued || entry->status == background_task_status::running)) {
+		cv_.wait_for(ul, std::chrono::seconds(std::clamp(wait_sec, 0, 120)), [&]() {
+			return entry->status != background_task_status::queued &&
+			       entry->status != background_task_status::running;
+		});
+	}
+	auto info = snapshot_locked(*entry, std::chrono::steady_clock::now());
+	if (out_result &&
+	    (entry->status == background_task_status::completed || entry->status == background_task_status::failed)) {
+		*out_result = entry->result_output;
+	}
+	return info;
+}
+
+bool background_task_manager::cancel_task(std::string_view task_id, bool &out_had_callback)
+{
+	out_had_callback = false;
+	std::shared_ptr<background_task_entry> entry;
+	std::function<void()> cb;
+
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		auto it = tasks_.find(std::string(task_id));
+		if (it == tasks_.end() || !it->second) {
+			return false;
+		}
+		entry = it->second;
+		if (entry->status != background_task_status::queued &&
+		    entry->status != background_task_status::running) {
+			return true; // Already finished
+		}
+
+		bool was_running = (entry->status == background_task_status::running);
+		entry->cancel_requested.store(true, std::memory_order_release);
+		entry->status = background_task_status::cancelled;
+		entry->finished_at = std::chrono::steady_clock::now();
+
+		auto qit = std::find(queued_task_ids_.begin(), queued_task_ids_.end(), entry->task_id);
+		if (qit != queued_task_ids_.end()) {
+			queued_task_ids_.erase(qit);
+		}
+		if (was_running) {
+			wake_earliest_queued_locked();
+		}
+
+		{
+			std::lock_guard<std::mutex> elock(entry->entry_mutex);
+			cb = entry->cancel_cb;
+		}
+		cv_.notify_all();
+	}
+
+	if (cb) {
+		out_had_callback = true;
+		cb();
+	}
+	return true;
+}
+
+std::optional<background_task_info> background_task_manager::get_task_info(std::string_view task_id) const
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	auto it = tasks_.find(std::string(task_id));
+	if (it == tasks_.end() || !it->second) {
+		return std::nullopt;
+	}
+	return snapshot_locked(*it->second, std::chrono::steady_clock::now());
+}
+
+std::vector<background_task_info> background_task_manager::list_tasks() const
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	auto now = std::chrono::steady_clock::now();
+	std::vector<background_task_info> out;
+	out.reserve(task_order_.size());
+	for (const auto &tid : task_order_) {
+		auto it = tasks_.find(tid);
+		if (it != tasks_.end() && it->second) {
+			out.push_back(snapshot_locked(*it->second, now));
+		}
+	}
+	return out;
+}
+
+bool background_task_manager::task_exists(std::string_view task_id) const
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	return tasks_.contains(std::string(task_id));
+}
+
+std::string background_task_manager::read_task_output(std::string_view task_id) const
+{
+	std::string disk_path;
+	std::string mem_output;
+	std::optional<background_task_info> info;
+
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		auto it = tasks_.find(std::string(task_id));
+		if (it == tasks_.end() || !it->second) {
+			return std::format("(Task `{}` not found.)\n", task_id);
+		}
+		const auto &entry = *it->second;
+		info = snapshot_locked(entry, std::chrono::steady_clock::now());
+		disk_path = entry.result_disk_path;
+		mem_output = entry.result_output;
+	}
+
+	if (info->status == background_task_status::queued || info->status == background_task_status::running) {
+		return std::format("# Task `{}` ({})\n\n- **Status**: {}\n- **Progress**: {}\n- **Elapsed**: {:.1f}s\n",
+		                   info->task_id,
+		                   info->tool_name,
+		                   status_to_string(info->status),
+		                   format_progress(info->progress_current, info->progress_total, info->progress_label),
+		                   info->elapsed_sec);
+	}
+	if (info->status == background_task_status::cancelled) {
+		return std::format("# Task `{}` ({})\n\n- **Status**: cancelled (after {:.1f}s)\n",
+		                   info->task_id, info->tool_name, info->elapsed_sec);
+	}
+	if (!mem_output.empty()) {
+		return mem_output;
+	}
+	if (!disk_path.empty()) {
+		std::ifstream ifs(disk_path, std::ios::binary);
+		if (ifs.is_open()) {
+			std::ostringstream ss;
+			ss << ifs.rdbuf();
+			return ss.str();
+		}
+	}
+	return std::format("(Task `{}` completed with no output.)\n", task_id);
+}
+
+std::string background_task_manager::format_tasks_table(bool include_completed) const
+{
+	auto items = list_tasks();
+	std::vector<background_task_info> filtered;
+	for (const auto &it : items) {
+		bool is_active = (it.status == background_task_status::queued || it.status == background_task_status::running);
+		if (include_completed || is_active) {
+			filtered.push_back(it);
+		}
+	}
+	if (filtered.empty()) {
+		return "";
+	}
+	std::ostringstream ss;
+	ss << "| Task ID | Tool | Target | Status | Progress | Elapsed | Output URI |\n";
+	ss << "|---------|------|--------|--------|----------|---------|------------|\n";
+	for (const auto &it : filtered) {
+		std::string prog = format_progress(it.progress_current, it.progress_total, it.progress_label);
+		if (it.status == background_task_status::queued && prog == "-") {
+			prog = std::format("queued (delay {}s)", it.start_delay_sec);
+		}
+		ss << std::format("| `{}` | `{}` | {} | **{}** | {} | {:.1f}s | `{}` |\n",
+		                  it.task_id,
+		                  it.tool_name,
+		                  it.target_summary.empty() ? "-" : it.target_summary,
+		                  status_to_string(it.status),
+		                  prog,
+		                  it.elapsed_sec,
+		                  it.result_vfs_uri);
+	}
+	return ss.str();
+}
+
+std::string background_task_manager::format_index_markdown() const
+{
+	std::string tbl = format_tasks_table(/*include_completed=*/true);
+	if (tbl.empty()) {
+		return "# Background Tasks\n\n*No background tasks recorded in this session.*\n";
+	}
+	return std::format("# Background Tasks\n\n{}\n", tbl);
+}
+
+void background_task_manager::shutdown()
+{
+	std::vector<std::function<void()>> cbs;
+	std::vector<std::thread> to_join;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		shutdown_requested_ = true;
+		for (auto &[id, entry] : tasks_) {
+			if (entry && (entry->status == background_task_status::queued ||
+			              entry->status == background_task_status::running)) {
+				entry->cancel_requested.store(true, std::memory_order_release);
+				std::lock_guard<std::mutex> elock(entry->entry_mutex);
+				if (entry->cancel_cb) {
+					cbs.push_back(entry->cancel_cb);
+				}
+			}
+		}
+		to_join.swap(worker_threads_);
+		cv_.notify_all();
+	}
+	for (auto &cb : cbs) {
+		cb();
+	}
+	for (auto &t : to_join) {
+		if (t.joinable()) {
+			t.join();
+		}
+	}
+}
+
+void background_task_manager::set_soft_concurrency_limit_for_test(size_t limit)
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	test_soft_limit_ = limit;
+}
+
+void background_task_manager::set_pacing_step_ms_for_test(int step_ms)
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	pacing_step_ms_ = std::max(1, step_ms);
+}
+
+void background_task_manager::clear_for_test()
+{
+	shutdown();
+	std::lock_guard<std::mutex> lock(mutex_);
+	tasks_.clear();
+	task_order_.clear();
+	queued_task_ids_.clear();
+	running_count_ = 0;
+	next_id_ = 1;
+	shutdown_requested_ = false;
+	test_soft_limit_ = 0;
+	pacing_step_ms_ = 2000;
+}
+
+} // namespace agentlib

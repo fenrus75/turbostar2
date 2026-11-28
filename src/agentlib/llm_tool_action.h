@@ -46,6 +46,7 @@ namespace agentlib {
 | verilog_simulate_tool        | src/plugins/verilog/verilog_simulate_tool.h           |
 | verilog_configure_testbench_tool | src/plugins/verilog/verilog_configure_testbench_tool.h |
 | verilog_compile_tool         | src/plugins/verilog/verilog_compile_tool.h            |
+| manage_task_tool             | src/tools/manage_task/manage_task.h                   |
 */
 class llm_tool_action : public llm_tool {
 public:

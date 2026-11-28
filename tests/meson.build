@@ -309,6 +309,12 @@ test_agent_run_registry = executable('test_agent_run_registry',
   include_directories: inc)
 test('unit_test_agent_run_registry', test_agent_run_registry, suite: 'agent')
 
+test_background_task_manager = executable('test_background_task_manager',
+  ['unit/test_background_task_manager.cpp'],
+  dependencies : [agent_dep, tools_dep],
+  include_directories: inc)
+test('unit_test_background_task_manager', test_background_task_manager, suite: 'agent')
+
 test_tools = executable('test_tools',
   ['unit/test_tools.cpp'],
   dependencies : [agent_dep, tools_dep],
