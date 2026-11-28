@@ -437,14 +437,32 @@ bool run_formal_on_mutant(const mutation_run_config &cfg,
 	return false;
 }
 
-// Helper to read a file completely into a string (for fast VCD byte comparison).
-std::string read_file_bytes(const fs::path &p)
+// Read a VCD file while stripping the volatile `$date ... $end` header block
+// so identical waveforms generated at different timestamps compare byte-for-byte equal.
+std::string read_normalized_vcd_bytes(const fs::path &p)
 {
 	std::ifstream ifs(p, std::ios::binary);
 	if (!ifs) {
 		return "";
 	}
-	return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+	std::ostringstream oss;
+	std::string line;
+	bool in_date = false;
+	while (std::getline(ifs, line)) {
+		std::string trimmed = trim_sv_str(line);
+		if (trimmed == "$date") {
+			in_date = true;
+			continue;
+		}
+		if (in_date) {
+			if (trimmed == "$end") {
+				in_date = false;
+			}
+			continue;
+		}
+		oss << line << "\n";
+	}
+	return oss.str();
 }
 
 fs::path find_first_vcd_in_dir(const fs::path &dir)
@@ -525,7 +543,13 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 	}
 
 	// 2. Rewrite `mutsel` from module port into internal `$value$plusargs("MUTSEL=%d", mutsel)` reg
-	std::string raw_v = read_file_bytes(mut_v);
+	std::string raw_v;
+	{
+		std::ifstream ifs(mut_v, std::ios::binary);
+		if (ifs) {
+			raw_v.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+		}
+	}
 	std::string patched_v = verilog_formal_mutator::rewrite_mutsel_port_to_plusargs(raw_v, cfg.module_name, "mutsel", 16);
 	{
 		std::ofstream ofs(mut_v, std::ios::binary | std::ios::trunc);
@@ -621,7 +645,7 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 		}
 		std::string gold_norm = verilog_formal_mutator::normalize_sim_stdout(gold_raw);
 		fs::path gold_vcd_path = find_first_vcd_in_dir(gold_run_dir);
-		std::string gold_vcd_bytes = gold_vcd_path.empty() ? "" : read_file_bytes(gold_vcd_path);
+		std::string gold_vcd_bytes = gold_vcd_path.empty() ? "" : read_normalized_vcd_bytes(gold_vcd_path);
 
 		// Run each un-caught survivor (+MUTSEL=k+1) in parallel
 		std::atomic<size_t> next_k{0};
@@ -665,7 +689,7 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 						std::string diff_kind;
 						if (!gold_vcd_bytes.empty()) {
 							fs::path mvcd = find_first_vcd_in_dir(rdir);
-							if (!mvcd.empty() && read_file_bytes(mvcd) != gold_vcd_bytes) {
+							if (!mvcd.empty() && read_normalized_vcd_bytes(mvcd) != gold_vcd_bytes) {
 								diff_found = true;
 								diff_kind = "VCD waveform diverged";
 							}
@@ -1066,7 +1090,10 @@ std::string verilog_formal_mutator::rewrite_mutsel_port_to_plusargs(std::string_
 		}
 		out.replace(in_pos, replace_len, replacement);
 	}
-	return out;
+	// Disable Verilator tracing inside the mutated netlist itself so neither `mutsel` nor
+	// Yosys's internal mutation-mux helper wires pollute VCD diffs (testbench signals
+	// connected to DUT ports remain fully traced).
+	return std::format("/* verilator tracing_off */\n{}\n/* verilator tracing_on */\n", out);
 }
 
 std::string verilog_formal_mutator::normalize_sim_stdout(std::string_view raw_stdout)
