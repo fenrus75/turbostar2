@@ -178,6 +178,38 @@
       </div>
     </section>
 
+    <!-- Feature 2c: Native Formal & Testbench Mutation Coverage -->
+    <section class="detail-split reverse" id="formal-mutation">
+      <div class="detail-info">
+        <h2 class="detail-subtitle">Native RTL Mutation Coverage (<code>mutate</code> &amp; <code>gaps</code>)</h2>
+        <p class="detail-text">
+          Passing assertions don&rsquo;t guarantee your properties actually pin down every bug. <code>verilog_formal</code> includes a native Yosys mutation-testing engine&mdash;zero <code>config.mcy</code> boilerplate and no external <code>mcy</code> dependency&mdash;that measures both <strong>Formal %</strong> and <strong>Combined %</strong> coverage and hands your agent concrete blind spots to fix.
+        </p>
+        <ul class="detail-list">
+          <li><strong>Statistical Overview (<code>mode=&quot;mutate&quot;</code>):</strong> Injects source-tagged faults via <code>yosys mutate -list</code>, screens them in parallel against <code>sby</code> (<code>assert</code> failures <em>or</em> unreachable <code>cover</code> points both count as formal kills), and auto-scales per-module sample sizes from a persisted timing cache (overridable via <code>// formal: mutations=N</code>).</li>
+          <li><strong>Compile-Once Verilator &amp; Lazy Equivalence Filtering:</strong> Formal survivors are screened by your testbenches compiled <em>once</em> via <code>yosys mutate -ctrl</code> + <code>+MUTSEL=k</code> (catching assertion failures, VCD waveform diffs, and stdout diffs), and only remaining survivors go through a bounded <code>miter -equiv</code> check so dead/equivalent mutants never waste agent turns.</li>
+          <li><strong>Actionable Hit-List (<code>mode=&quot;gaps&quot;</code>):</strong> Early-stops as soon as <code>max_findings</code> (default 5) distinct, confirmed non-equivalent blind spots are found, printing exact <code>file.sv:line</code> RTL snippets inline and persisting full details to <code>system://verilog/formal_mutation.md</code>.</li>
+        </ul>
+      </div>
+      <div class="detail-visual">
+        <pre><code><span class="comment"># Tool call: verilog_formal(module=&quot;alu_mod&quot;, mode=&quot;mutate&quot;)</span>
+<span class="comment"># CLI:       turbostar-verilog formal mutate -m alu_mod</span>
+<span class="keyword">## Formal Mutation Coverage Overview</span>
+
+| Module  | Eval | Formal | Sim (Gap) | Uncov | Equiv | Formal % | Combined % | Time  |
+| :---    | :--: | :----: | :-------: | :---: | :---: | :------: | :--------: | :---: |
+| alu_mod |  21  |   5    |     6     |  10   |   0   |  <span class="type">23.8%</span>   |   <span class="literal">52.4%</span>    | 56.2s |
+
+<span class="keyword">### Top Actionable Verification Gaps (`mode=&quot;gaps&quot;`)</span>
+1. `src/alu_mod.sv:156` — invert on `u_mul.is_signed[0]` — `[<span class="type">UNCOVERED (confirmed non-equiv)</span>]`
+        155:         .is_16bit  (is_16bit),
+   --&gt;  156:         .is_signed (is_aad_op ? 1'b0 : alu_op[0]),
+        157:         .op1       (is_aad_op ? {8'h00, input1[15:8]} : input1),
+2. `src/div_mod.sv:210` — stuck-at-1 on port `Y`[0] — `[<span class="type">UNCOVERED (confirmed non-equiv)</span>]`
+   --&gt;  210:         neg_dvd_reg &lt;= is_signed &amp;&amp; dividend_hi[15];</code></pre>
+      </div>
+    </section>
+
     <!-- Feature 3: Cycle-Accurate VCD Waveform Intelligence -->
     <section class="detail-split" id="vcd-intelligence">
       <div class="detail-info">
@@ -371,7 +403,7 @@ Max Internal Reg -&gt; Reg Depth: 25
           <p class="card-desc">Automated testbench discovery, coverage, SymbiYosys formal proofs, and regression waveform snapshots.</p>
           <ul class="detail-list" style="margin-bottom: 1rem;">
             <li><code>verilog_simulate</code>: Run testbenches with <code>hierarchical=true</code>, RTL/formal coverage (<code>system://verilog/coverage.md</code>), and auto-diffing against <code>.lastpass.vcd</code>.</li>
-            <li><code>verilog_formal</code>: Run SymbiYosys (<code>prove</code>, <code>bmc</code>, <code>cover</code>) on <code>formal/*_props.sv</code> <code>bind</code> modules with parameter overrides, vacuity warnings, and counterexample VCDs (<code>system://verilog/formal.md</code>).</li>
+            <li><code>verilog_formal</code>: Run SymbiYosys (<code>prove</code>, <code>bmc</code>, <code>cover</code>) on <code>formal/*_props.sv</code> <code>bind</code> modules with parameter overrides, vacuity warnings, counterexample VCDs (<code>system://verilog/formal.md</code>), and native Yosys mutation coverage (<code>mode=&quot;mutate&quot;</code> / <code>mode=&quot;gaps&quot;</code>, <code>system://verilog/formal_mutation.md</code>).</li>
             <li><code>verilog_configure_testbench</code>: Associate testbenches with modules in <code>turbostar.json</code>, assign levels (<code>quick</code>, <code>comprehensive</code>, <code>extreme</code>), and set defaults.</li>
           </ul>
         </article>
@@ -526,6 +558,8 @@ turbostar-verilog mcp --project-dir /path/to/rtl-project
 <span class="comment"># 3. Or run the standalone human CLI</span>
 turbostar-verilog config --target ice40 --device hx8k --top main
 turbostar-verilog formal
+turbostar-verilog formal mutate
+turbostar-verilog formal gaps -m alu_mod
 turbostar-verilog -m alu_mod
 turbostar-verilog --pnr --seeds 4
 turbostar-verilog -u</code></pre>
