@@ -36,6 +36,17 @@ static void test_parse_mutation_line()
 	assert(cand->dedup_key() == "src/mini_alu.sv:10:y");
 	assert(cand->human_summary().find("stuck-at-0") != std::string::npos);
 	assert(cand->human_summary().find("`y[2]`") != std::string::npos);
+	assert(cand->human_summary().find("`$eq`") != std::string::npos);
+
+	// Anonymous-wire mutation includes Yosys cell kind alongside port name
+	const std::string anon_line =
+	    "mutate -mode cnot1 -module branch_mod -cell $procmux$40 -port A -portbit 9 "
+	    "-src /proj/src/branch_mod.sv:65.10-65.25";
+	auto anon = verilog::verilog_formal_mutator::parse_mutation_line(anon_line, 8, "/proj");
+	assert(anon.has_value());
+	assert(anon->human_summary().find("`$procmux`") != std::string::npos);
+	assert(anon->human_summary().find("`A[9]`") != std::string::npos);
+	assert(anon->dedup_key() == "src/branch_mod.sv:65");
 
 	// Non-mutate lines return nullopt
 	assert(!verilog::verilog_formal_mutator::parse_mutation_line("# comment", 1, "/proj").has_value());

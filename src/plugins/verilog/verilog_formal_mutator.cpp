@@ -151,39 +151,6 @@ std::string read_rtl_snippet(const std::string &source_file, int line_num, const
 	return oss.str();
 }
 
-std::string build_yosys_read_commands(const mutation_run_config &cfg,
-                                      std::span<const std::string> source_files,
-                                      bool use_filenames_only,
-                                      bool include_formal_flag)
-{
-	std::string file_args;
-	for (const auto &src : source_files) {
-		std::string name = use_filenames_only ? fs::path(src).filename().string() : src;
-		file_args += " ";
-		file_args += use_filenames_only ? name : fs_utils::escape_shell_arg(name);
-	}
-
-	std::ostringstream oss;
-	if (cfg.use_slang) {
-		std::string param_args;
-		for (const auto &[pk, pv] : cfg.parameters) {
-			param_args += std::format(" -G {}={}", pk, pv);
-		}
-		oss << "plugin -i slang\n";
-		oss << std::format("read_slang{} --top {}{}{}\n",
-		                   param_args,
-		                   cfg.module_name,
-		                   include_formal_flag ? " -DFORMAL" : "",
-		                   file_args);
-	} else {
-		oss << std::format("read -sv{}{}\n", include_formal_flag ? " -formal" : "", file_args);
-		for (const auto &[pk, pv] : cfg.parameters) {
-			oss << std::format("chparam -set {} {} {}\n", pk, pv, cfg.module_name);
-		}
-	}
-	return oss.str();
-}
-
 std::string build_path_prefix(const mutation_run_config &cfg)
 {
 	std::string prefix;
@@ -230,17 +197,18 @@ bool sim_output_failed(std::string_view out)
 	       (out.find("Assertion failed") != std::string_view::npos);
 }
 
-// Stage RTL files by basename in `stage_dir` (matching SBY's `[files]` layout) so Yosys generates
-// identical `-cell $<basename>:<line>$...` identifiers across Stage 1, Stage 2, Stage 3, and Stage 4.
-std::map<std::string, std::string> stage_rtl_by_basename(const mutation_run_config &cfg,
-                                                         const fs::path &stage_dir,
-                                                         std::string &out_file_args)
+// Stage RTL + formal files by basename in `stage_dir` (matching SBY's `[files]` layout) and
+// return a map from staged basename -> project-relative path for clean source reporting.
+std::map<std::string, std::string> stage_files_by_basename(std::span<const std::string> files,
+                                                           std::string_view project_root,
+                                                           const fs::path &stage_dir,
+                                                           std::string &out_file_args)
 {
 	std::error_code ec;
 	fs::create_directories(stage_dir, ec);
 	std::map<std::string, std::string> base_to_rel;
 	out_file_args.clear();
-	for (const auto &src : cfg.rtl_files) {
+	for (const auto &src : files) {
 		fs::path canon = fs::weakly_canonical(src, ec);
 		if (ec) {
 			canon = fs::path(src);
@@ -259,8 +227,8 @@ std::map<std::string, std::string> stage_rtl_by_basename(const mutation_run_conf
 		out_file_args += " " + base;
 
 		std::string rel_str = canon.string();
-		if (!cfg.project_root.empty()) {
-			fs::path rel = fs::relative(canon, fs::path(cfg.project_root), ec);
+		if (!project_root.empty()) {
+			fs::path rel = fs::relative(canon, fs::path(project_root), ec);
 			if (!ec && !rel.empty() && !rel.generic_string().starts_with("..")) {
 				rel_str = rel.generic_string();
 			}
@@ -269,6 +237,29 @@ std::map<std::string, std::string> stage_rtl_by_basename(const mutation_run_conf
 		base_to_rel[base] = std::move(rel_str);
 	}
 	return base_to_rel;
+}
+
+// Extract a concise Yosys cell kind (e.g. `$eq`, `$procmux`, `$procdff`, `$add`) from a cell name
+// such as `$/proj/alu.sv:10$eq$5` or `$procmux$40`.
+std::string extract_cell_type(std::string_view cell_name)
+{
+	if (cell_name.empty()) {
+		return "";
+	}
+	// Yosys names cells either `$<kind>$<id>` (e.g. `$procmux$40`) or `$<file>:<line>$<kind>$<id>`
+	size_t last_dollar = cell_name.rfind('$');
+	if (last_dollar != std::string_view::npos && last_dollar > 0) {
+		size_t prev_dollar = cell_name.rfind('$', last_dollar - 1);
+		if (prev_dollar != std::string_view::npos) {
+			std::string_view kind = cell_name.substr(prev_dollar, last_dollar - prev_dollar);
+			// Strip trailing `_CMP0` etc. if any, and ensure it looks like `$ident`
+			if (kind.size() > 1 && kind.find('/') == std::string_view::npos &&
+			    kind.find(':') == std::string_view::npos) {
+				return std::string(kind);
+			}
+		}
+	}
+	return "";
 }
 
 std::string extract_first_matching_line(std::string_view text, std::string_view needle)
@@ -286,17 +277,29 @@ std::string extract_first_matching_line(std::string_view text, std::string_view 
 	return trim_sv_str(text.substr(line_start, line_end - line_start));
 }
 
-// Stage 1: Generate up to `max_mutations` candidates via `yosys mutate -list`.
+// Stage 1: Elaborate RTL + formal once into `work_dir/prepped.il` and generate up to `max_mutations`
+// RTL-only candidates via `yosys mutate -list`. Reusing `prepped.il` in Stages 2, 3, and 4 guarantees
+// 100% cell-ID identity and avoids re-running `read_slang` + `prep` on every mutant.
 std::vector<mutation_candidate> generate_mutations(const mutation_run_config &cfg,
                                                    const fs::path &work_dir,
                                                    const std::string &path_prefix,
+                                                   fs::path &out_prepped_il,
                                                    std::string &out_error)
 {
 	std::vector<mutation_candidate> result;
 	fs::path stage_dir = work_dir / "src_stage";
-	std::string file_args;
-	auto base_to_rel = stage_rtl_by_basename(cfg, stage_dir, file_args);
+	std::vector<std::string> all_sources = cfg.rtl_files;
+	all_sources.insert(all_sources.end(), cfg.formal_files.begin(), cfg.formal_files.end());
 
+	std::set<std::string> formal_basenames;
+	for (const auto &ff : cfg.formal_files) {
+		formal_basenames.insert(fs::path(ff).filename().string());
+	}
+
+	std::string file_args;
+	auto base_to_rel = stage_files_by_basename(all_sources, cfg.project_root, stage_dir, file_args);
+
+	out_prepped_il = work_dir / "prepped.il";
 	fs::path mut_list_file = work_dir / "mutations.txt";
 	fs::path gen_script = work_dir / "gen_mutations.ys";
 
@@ -306,24 +309,24 @@ std::vector<mutation_candidate> generate_mutations(const mutation_run_config &cf
 			out_error = "Failed to write Yosys mutation generation script.";
 			return result;
 		}
-		// Read ONLY RTL files by basename from src_stage/ (matching SBY's [files] layout)
-		// so `-cell` names generated here match Stage 2 (mut.sby), Stage 3, and Stage 4 (eq.sby) 100%.
 		if (cfg.use_slang) {
 			std::string param_args;
 			for (const auto &[pk, pv] : cfg.parameters) {
 				param_args += std::format(" -G {}={}", pk, pv);
 			}
 			sf << "plugin -i slang\n";
-			sf << std::format("read_slang{} --top {}{}\n", param_args, cfg.module_name, file_args);
+			sf << std::format("read_slang{} --top {} -DFORMAL{}\n", param_args, cfg.module_name, file_args);
 		} else {
-			sf << std::format("read_verilog -sv{}\n", file_args);
+			sf << std::format("read_verilog -sv -formal{}\n", file_args);
 			for (const auto &[pk, pv] : cfg.parameters) {
 				sf << std::format("chparam -set {} {} {}\n", pk, pv, cfg.module_name);
 			}
 		}
 		sf << std::format("prep -top {}\n", cfg.module_name);
-		// Request slightly more than max_mutations so filtering non-RTL lines still yields max_mutations.
-		const int req_count = std::max(cfg.max_mutations + 8, cfg.max_mutations);
+		sf << std::format("write_rtlil {}\n", out_prepped_il.string());
+		// Request 3x max_mutations so filtering out any candidates inside formal/*_props.sv
+		// still yields the full requested RTL mutation budget.
+		const int req_count = std::max(cfg.max_mutations * 3, cfg.max_mutations + 32);
 		sf << std::format("mutate -list {} -seed {} -o {}\n", req_count, cfg.seed, mut_list_file.string());
 	}
 
@@ -335,7 +338,7 @@ std::vector<mutation_candidate> generate_mutations(const mutation_run_config &cf
 	                              fs_utils::escape_shell_arg(gen_script.string()));
 	std::string out = fs_utils::execute_command_sync(cmd, 60);
 	std::error_code ec;
-	if (!fs::is_regular_file(mut_list_file, ec)) {
+	if (!fs::is_regular_file(mut_list_file, ec) || !fs::is_regular_file(out_prepped_il, ec)) {
 		out_error = std::format("Yosys mutate -list failed for module '{}': {}", cfg.module_name, trim_sv_str(out));
 		return result;
 	}
@@ -348,16 +351,18 @@ std::vector<mutation_candidate> generate_mutations(const mutation_run_config &cf
 		if (!cand) {
 			continue;
 		}
-		// Resolve staged basename (or symlink-resolved relative path) back to project-relative path
+		// Skip any mutation inside bound formal property modules
+		if (cand->module_name.ends_with("_props") || cand->cell_name.find("u_props") != std::string::npos) {
+			continue;
+		}
 		std::string src_base = fs::path(cand->source_file).filename().string();
+		if (formal_basenames.contains(src_base) || cand->source_file.find("_props.sv") != std::string::npos) {
+			continue;
+		}
 		if (auto it = base_to_rel.find(src_base); it != base_to_rel.end()) {
 			cand->source_file = it->second;
 		}
-		// Skip any mutation that lacks a source location or accidentally points into formal/
 		if (cand->source_file.empty() || cand->source_line <= 0) {
-			continue;
-		}
-		if (cand->source_file.find("_props.sv") != std::string::npos) {
 			continue;
 		}
 		result.push_back(std::move(*cand));
@@ -366,10 +371,11 @@ std::vector<mutation_candidate> generate_mutations(const mutation_run_config &cf
 	return result;
 }
 
-// Stage 2: Run SBY (bmc + cover) on a single mutant.
-// Returns true if formal caught the mutant (sets out_outcome.verdict & detail).
+// Stage 2: Run SBY (bmc + cover) on a single mutant using pre-elaborated `prepped.il`.
+// Returns true if formal caught the mutant or hit an explicit SBY error.
 bool run_formal_on_mutant(const mutation_run_config &cfg,
                           const mutation_candidate &cand,
+                          const fs::path &prepped_il,
                           const fs::path &work_dir,
                           const std::string &path_prefix,
                           agentlib::background_task_handle &handle,
@@ -380,9 +386,6 @@ bool run_formal_on_mutant(const mutation_run_config &cfg,
 	std::error_code ec;
 	fs::create_directories(mdir, ec);
 
-	std::vector<std::string> all_sources = cfg.rtl_files;
-	all_sources.insert(all_sources.end(), cfg.formal_files.begin(), cfg.formal_files.end());
-
 	fs::path sby_file = mdir / "mut.sby";
 	{
 		std::ofstream sf(sby_file, std::ios::binary | std::ios::trunc);
@@ -392,15 +395,11 @@ bool run_formal_on_mutant(const mutation_run_config &cfg,
 		sf << "\n[engines]\n";
 		sf << std::format("smtbmc {}\n", cfg.solver);
 		sf << "\n[script]\n";
-		sf << build_yosys_read_commands(cfg, all_sources, /*use_filenames_only=*/true, /*include_formal_flag=*/true);
-		sf << std::format("prep -top {}\n", cfg.module_name);
+		sf << "read_rtlil prepped.il\n";
 		sf << cand.raw_command << "\n";
+		sf << std::format("prep -top {}\n", cfg.module_name);
 		sf << "\n[files]\n";
-		for (const auto &src : all_sources) {
-			fs::path canon = fs::weakly_canonical(src, ec);
-			sf << (ec ? src : canon.string()) << "\n";
-			ec.clear();
-		}
+		sf << prepped_il.string() << "\n";
 	}
 
 	std::string cmd = std::format("cd {} && PATH={} {} -f mut.sby 2>&1",
@@ -428,6 +427,16 @@ bool run_formal_on_mutant(const mutation_run_config &cfg,
 		out_outcome.detail = extract_first_matching_line(out, "Unreached cover statement");
 		if (out_outcome.detail.empty()) {
 			out_outcome.detail = "Formal coverpoint became unreachable on mutant";
+		}
+		fs::remove_all(mdir, ec);
+		return true;
+	}
+	// Never silently misclassify an SBY execution error as a formal survivor!
+	if (out.find("DONE (ERROR") != std::string::npos || out.find("ERROR: Cell") != std::string::npos) {
+		out_outcome.verdict = mutation_verdict::error;
+		out_outcome.detail = extract_first_matching_line(out, "ERROR:");
+		if (out_outcome.detail.empty()) {
+			out_outcome.detail = "SBY encountered an error applying or verifying this mutant";
 		}
 		fs::remove_all(mdir, ec);
 		return true;
@@ -480,6 +489,7 @@ fs::path find_first_vcd_in_dir(const fs::path &dir)
 void run_sim_screening_on_survivors(const mutation_run_config &cfg,
                                     const std::vector<size_t> &survivor_indices,
                                     std::vector<mutation_outcome> &outcomes,
+                                    const fs::path &prepped_il,
                                     const fs::path &work_dir,
                                     const std::string &path_prefix,
                                     agentlib::background_task_handle &handle,
@@ -493,30 +503,14 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 	fs::path sim_dir = work_dir / std::format("sim_batch_{}", survivor_indices.front());
 	fs::create_directories(sim_dir, ec);
 
-	// 1. Build a single multiplexed mutated_<mod>.v using `mutate -ctrl mutsel 16 <k>`
-	// Run from work_dir/src_stage/ using basenames so `-cell` names match Stage 1 100%.
-	fs::path stage_dir = work_dir / "src_stage";
-	std::string file_args;
-	stage_rtl_by_basename(cfg, stage_dir, file_args);
-
+	// 1. Build a single multiplexed mutated_<mod>.v from prepped.il using `mutate -ctrl mutsel 16 <k>`.
+	//    chformal -remove + opt_clean strips bound formal checker logic before write_verilog.
 	fs::path mut_v = sim_dir / std::format("mutated_{}.v", cfg.module_name);
 	fs::path ys_file = sim_dir / "make_mut_sim.ys";
 	{
 		std::ofstream sf(ys_file, std::ios::binary | std::ios::trunc);
-		if (cfg.use_slang) {
-			std::string param_args;
-			for (const auto &[pk, pv] : cfg.parameters) {
-				param_args += std::format(" -G {}={}", pk, pv);
-			}
-			sf << "plugin -i slang\n";
-			sf << std::format("read_slang{} --top {}{}\n", param_args, cfg.module_name, file_args);
-		} else {
-			sf << std::format("read_verilog -sv{}\n", file_args);
-			for (const auto &[pk, pv] : cfg.parameters) {
-				sf << std::format("chparam -set {} {} {}\n", pk, pv, cfg.module_name);
-			}
-		}
-		sf << std::format("prep -top {}\n", cfg.module_name);
+		sf << std::format("read_rtlil {}\n", prepped_il.string());
+		sf << "chformal -remove\n";
 		for (size_t k = 0; k < survivor_indices.size(); ++k) {
 			const auto &cand = outcomes[survivor_indices[k]].candidate;
 			// Insert `-ctrl mutsel 16 <k+1>` right after `mutate `
@@ -526,12 +520,13 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 			}
 			sf << cmd_with_ctrl << "\n";
 		}
-		sf << std::format("write_verilog -noattr {}\n", mut_v.string());
+		sf << "opt_clean\n";
+		sf << std::format("select {}\n", cfg.module_name);
+		sf << std::format("write_verilog -noattr -selected {}\n", mut_v.string());
 	}
 
 	std::string yosys_exe = cfg.yosys_bin.empty() ? "yosys" : cfg.yosys_bin;
-	std::string ys_cmd = std::format("cd {} && PATH={} {} -q -s {} 2>&1",
-	                                 fs_utils::escape_shell_arg(stage_dir.string()),
+	std::string ys_cmd = std::format("PATH={} {} -q -s {} 2>&1",
 	                                 fs_utils::escape_shell_arg(path_prefix),
 	                                 fs_utils::escape_shell_arg(yosys_exe),
 	                                 fs_utils::escape_shell_arg(ys_file.string()));
@@ -575,7 +570,7 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 		// Check if any survivors remain un-caught
 		bool any_left = false;
 		for (size_t idx : survivor_indices) {
-			if (outcomes[idx].verdict == mutation_verdict::error) {
+			if (outcomes[idx].verdict == mutation_verdict::pending) {
 				any_left = true;
 				break;
 			}
@@ -663,7 +658,7 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 						break;
 					}
 					size_t out_idx = survivor_indices[k];
-					if (outcomes[out_idx].verdict != mutation_verdict::error) {
+					if (outcomes[out_idx].verdict != mutation_verdict::pending) {
 						continue; // Already caught by an earlier testbench
 					}
 					fs::path rdir = tb_dir / std::format("run_{}", k + 1);
@@ -721,8 +716,9 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 	fs::remove_all(sim_dir, ec);
 }
 
-// Stage 4: Lazy bounded formal equivalence miter on a single remaining survivor.
+// Stage 4: Lazy bounded formal equivalence miter on a single remaining survivor using prepped.il.
 void run_equivalence_check_on_survivor(const mutation_run_config &cfg,
+                                       const fs::path &prepped_il,
                                        const fs::path &work_dir,
                                        const std::string &path_prefix,
                                        agentlib::background_task_handle &handle,
@@ -742,8 +738,8 @@ void run_equivalence_check_on_survivor(const mutation_run_config &cfg,
 		sf << "\n[engines]\n";
 		sf << std::format("smtbmc {}\n", cfg.solver);
 		sf << "\n[script]\n";
-		sf << build_yosys_read_commands(cfg, cfg.rtl_files, /*use_filenames_only=*/true, /*include_formal_flag=*/false);
-		sf << std::format("prep -top {}\n", cfg.module_name);
+		sf << "read_rtlil prepped.il\n";
+		sf << "chformal -remove\n";
 		sf << std::format("copy {} {}_gold\n", cfg.module_name, cfg.module_name);
 		sf << outcome.candidate.raw_command << "\n";
 		sf << std::format("miter -equiv -flatten -make_assert -make_outputs {}_gold {} miter\n",
@@ -751,11 +747,7 @@ void run_equivalence_check_on_survivor(const mutation_run_config &cfg,
 		sf << "hierarchy -top miter\n";
 		sf << "prep -top miter\n";
 		sf << "\n[files]\n";
-		for (const auto &src : cfg.rtl_files) {
-			fs::path canon = fs::weakly_canonical(src, ec);
-			sf << (ec ? src : canon.string()) << "\n";
-			ec.clear();
-		}
+		sf << prepped_il.string() << "\n";
 	}
 
 	std::string cmd = std::format("cd {} && PATH={} {} -f eq.sby 2>&1",
@@ -896,13 +888,18 @@ std::string mutation_candidate::dedup_key() const
 
 std::string mutation_candidate::human_summary() const
 {
+	std::string cell_kind = extract_cell_type(cell_name);
 	std::string target;
 	if (!wire_name.empty()) {
-		target = std::format("`{}[{}]`", wire_name, wire_bit);
+		target = cell_kind.empty()
+		             ? std::format("`{}[{}]`", wire_name, wire_bit)
+		             : std::format("`{}[{}]` (`{}`)", wire_name, wire_bit, cell_kind);
 	} else if (!port_name.empty()) {
-		target = std::format("port `{}`[{}]", port_name, port_bit);
+		target = cell_kind.empty()
+		             ? std::format("port `{}[{}]`", port_name, port_bit)
+		             : std::format("`{}` port `{}[{}]`", cell_kind, port_name, port_bit);
 	} else {
-		target = std::format("`{}`", cell_name);
+		target = std::format("`{}`", cell_kind.empty() ? cell_name : cell_kind);
 	}
 
 	std::string mode_desc = mode;
@@ -1140,6 +1137,8 @@ std::string_view verilog_formal_mutator::verdict_label(mutation_verdict v) noexc
 		return "UNCOVERED (eq inconclusive)";
 	case mutation_verdict::equivalent:
 		return "EQUIVALENT";
+	case mutation_verdict::pending:
+		return "PENDING";
 	case mutation_verdict::error:
 	default:
 		return "ERROR";
@@ -1242,10 +1241,11 @@ module_mutation_report verilog_formal_mutator::run_module(const mutation_run_con
 		}
 	}
 
-	// Stage 1: Generate mutations
+	// Stage 1: Elaborate once into prepped.il and generate mutations
 	handle.set_stage(std::format("Generating mutations for {}", cfg.module_name));
+	fs::path prepped_il;
 	std::string gen_err;
-	auto candidates = generate_mutations(effective_cfg, work_guard.path, path_prefix, gen_err);
+	auto candidates = generate_mutations(effective_cfg, work_guard.path, path_prefix, prepped_il, gen_err);
 	if (!gen_err.empty()) {
 		report.error_message = gen_err;
 		report.elapsed_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_tp).count();
@@ -1274,7 +1274,7 @@ module_mutation_report verilog_formal_mutator::run_module(const mutation_run_con
 		for (size_t i = cursor; i < batch_end; ++i) {
 			mutation_outcome mo;
 			mo.candidate = candidates[i];
-			mo.verdict = mutation_verdict::error; // Pending
+			mo.verdict = mutation_verdict::pending;
 			report.outcomes.push_back(std::move(mo));
 		}
 
@@ -1294,7 +1294,7 @@ module_mutation_report verilog_formal_mutator::run_module(const mutation_run_con
 						break;
 					}
 					size_t idx = batch_offset + local_i;
-					run_formal_on_mutant(effective_cfg, report.outcomes[idx].candidate, work_guard.path,
+					run_formal_on_mutant(effective_cfg, report.outcomes[idx].candidate, prepped_il, work_guard.path,
 					                     path_prefix, handle, report.outcomes[idx]);
 					size_t done = done_in_batch.fetch_add(1) + 1;
 					handle.set_progress(static_cast<int64_t>(cursor + done),
@@ -1310,10 +1310,10 @@ module_mutation_report verilog_formal_mutator::run_module(const mutation_run_con
 			}
 		}
 
-		// Collect Stage-2 formal survivors in this batch
+		// Collect Stage-2 formal survivors in this batch (only genuinely pending, never errors)
 		std::vector<size_t> formal_survivors;
 		for (size_t idx = batch_offset; idx < report.outcomes.size(); ++idx) {
-			if (report.outcomes[idx].verdict == mutation_verdict::error) {
+			if (report.outcomes[idx].verdict == mutation_verdict::pending) {
 				formal_survivors.push_back(idx);
 			}
 		}
@@ -1322,14 +1322,14 @@ module_mutation_report verilog_formal_mutator::run_module(const mutation_run_con
 		if (!formal_survivors.empty() && !handle.is_cancelled()) {
 			handle.set_stage(std::format("Sim screening {} formal survivors for {}",
 			                             formal_survivors.size(), cfg.module_name));
-			run_sim_screening_on_survivors(effective_cfg, formal_survivors, report.outcomes, work_guard.path,
-			                               path_prefix, handle, report.sim_skip_reason);
+			run_sim_screening_on_survivors(effective_cfg, formal_survivors, report.outcomes, prepped_il,
+			                               work_guard.path, path_prefix, handle, report.sim_skip_reason);
 		}
 
 		// Collect remaining survivors for Stage 4 (lazy equivalence miter)
 		std::vector<size_t> eq_survivors;
 		for (size_t idx : formal_survivors) {
-			if (report.outcomes[idx].verdict == mutation_verdict::error) {
+			if (report.outcomes[idx].verdict == mutation_verdict::pending) {
 				eq_survivors.push_back(idx);
 			}
 		}
@@ -1349,7 +1349,8 @@ module_mutation_report verilog_formal_mutator::run_module(const mutation_run_con
 						if (k >= eq_survivors.size()) {
 							break;
 						}
-						run_equivalence_check_on_survivor(effective_cfg, work_guard.path, path_prefix, handle,
+						run_equivalence_check_on_survivor(effective_cfg, prepped_il, work_guard.path,
+						                                  path_prefix, handle,
 						                                  report.outcomes[eq_survivors[k]]);
 					}
 				});
@@ -1391,6 +1392,7 @@ module_mutation_report verilog_formal_mutator::run_module(const mutation_run_con
 			case mutation_verdict::equivalent:
 				++report.equivalent;
 				break;
+			case mutation_verdict::pending:
 			case mutation_verdict::error:
 				++report.errors;
 				break;

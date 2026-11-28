@@ -21,6 +21,7 @@ namespace verilog
  *   FILTERED: equivalent (dead/masked logic, excluded from score denominator and findings)
  */
 enum class mutation_verdict {
+	pending,
 	formal_caught_assert,
 	formal_caught_cover,
 	sim_caught_assert,
