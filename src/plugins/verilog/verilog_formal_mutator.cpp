@@ -39,6 +39,36 @@ struct scoped_temp_dir {
 	}
 };
 
+// RAII guard for a shared worker-slot semaphore across concurrent run_module() calls.
+// Polls try_acquire_for() so cooperative cancellation wakes promptly without ever blocking forever.
+struct scoped_worker_slot {
+	std::counting_semaphore<> *sem{nullptr};
+	bool acquired{false};
+
+	scoped_worker_slot(std::counting_semaphore<> *s, agentlib::background_task_handle &handle) : sem(s)
+	{
+		if (!sem) {
+			return;
+		}
+		while (!handle.is_cancelled()) {
+			if (sem->try_acquire_for(std::chrono::milliseconds(50))) {
+				acquired = true;
+				return;
+			}
+		}
+	}
+
+	~scoped_worker_slot()
+	{
+		if (sem && acquired) {
+			sem->release();
+		}
+	}
+
+	scoped_worker_slot(const scoped_worker_slot &) = delete;
+	scoped_worker_slot &operator=(const scoped_worker_slot &) = delete;
+};
+
 std::string trim_sv_str(std::string_view sv)
 {
 	while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
@@ -283,6 +313,7 @@ std::string extract_first_matching_line(std::string_view text, std::string_view 
 std::vector<mutation_candidate> generate_mutations(const mutation_run_config &cfg,
                                                    const fs::path &work_dir,
                                                    const std::string &path_prefix,
+                                                   agentlib::background_task_handle &handle,
                                                    fs::path &out_prepped_il,
                                                    std::string &out_error)
 {
@@ -336,7 +367,14 @@ std::vector<mutation_candidate> generate_mutations(const mutation_run_config &cf
 	                              fs_utils::escape_shell_arg(path_prefix),
 	                              fs_utils::escape_shell_arg(yosys_exe),
 	                              fs_utils::escape_shell_arg(gen_script.string()));
-	std::string out = fs_utils::execute_command_sync(cmd, 60);
+	std::string out;
+	{
+		scoped_worker_slot slot(cfg.shared_worker_slots, handle);
+		if (handle.is_cancelled()) {
+			return result;
+		}
+		out = fs_utils::execute_command_sync(cmd, 60, [&handle]() { return handle.is_cancelled(); });
+	}
 	std::error_code ec;
 	if (!fs::is_regular_file(mut_list_file, ec) || !fs::is_regular_file(out_prepped_il, ec)) {
 		out_error = std::format("Yosys mutate -list failed for module '{}': {}", cfg.module_name, trim_sv_str(out));
@@ -381,7 +419,6 @@ bool run_formal_on_mutant(const mutation_run_config &cfg,
                           agentlib::background_task_handle &handle,
                           mutation_outcome &out_outcome)
 {
-	auto t0 = std::chrono::steady_clock::now();
 	fs::path mdir = work_dir / std::format("f_{}", cand.id);
 	std::error_code ec;
 	fs::create_directories(mdir, ec);
@@ -406,10 +443,19 @@ bool run_formal_on_mutant(const mutation_run_config &cfg,
 	                              fs_utils::escape_shell_arg(mdir.string()),
 	                              fs_utils::escape_shell_arg(path_prefix),
 	                              fs_utils::escape_shell_arg(cfg.sby_bin));
-	std::string out = fs_utils::execute_command_sync(
-	    cmd, cfg.per_mutant_timeout_sec, [&handle]() { return handle.is_cancelled(); });
-	auto t1 = std::chrono::steady_clock::now();
-	out_outcome.elapsed_sec += std::chrono::duration<double>(t1 - t0).count();
+	std::string out;
+	{
+		scoped_worker_slot slot(cfg.shared_worker_slots, handle);
+		if (handle.is_cancelled()) {
+			fs::remove_all(mdir, ec);
+			return false;
+		}
+		auto t0 = std::chrono::steady_clock::now();
+		out = fs_utils::execute_command_sync(
+		    cmd, cfg.per_mutant_timeout_sec, [&handle]() { return handle.is_cancelled(); });
+		auto t1 = std::chrono::steady_clock::now();
+		out_outcome.elapsed_sec += std::chrono::duration<double>(t1 - t0).count();
+	}
 
 	// Check BMC failure first (assert triggered = caught!)
 	if (sby_log_has_fail(out, "bmc")) {
@@ -530,7 +576,15 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 	                                 fs_utils::escape_shell_arg(path_prefix),
 	                                 fs_utils::escape_shell_arg(yosys_exe),
 	                                 fs_utils::escape_shell_arg(ys_file.string()));
-	std::string ys_out = fs_utils::execute_command_sync(ys_cmd, 60, [&handle]() { return handle.is_cancelled(); });
+	std::string ys_out;
+	{
+		scoped_worker_slot slot(cfg.shared_worker_slots, handle);
+		if (handle.is_cancelled()) {
+			fs::remove_all(sim_dir, ec);
+			return;
+		}
+		ys_out = fs_utils::execute_command_sync(ys_cmd, 60, [&handle]() { return handle.is_cancelled(); });
+	}
 	if (!fs::is_regular_file(mut_v, ec)) {
 		out_skip_reason = "Yosys write_verilog for multiplexed simulation mutant failed";
 		fs::remove_all(sim_dir, ec);
@@ -604,7 +658,14 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 		    fs_utils::escape_shell_arg(cfg.verilator_bin),
 		    fs_utils::escape_shell_arg(obj_dir.string()),
 		    compile_files);
-		std::string vout = fs_utils::execute_command_sync(vcmd, 90, [&handle]() { return handle.is_cancelled(); });
+		std::string vout;
+		{
+			scoped_worker_slot slot(cfg.shared_worker_slots, handle);
+			if (handle.is_cancelled()) {
+				break;
+			}
+			vout = fs_utils::execute_command_sync(vcmd, 90, [&handle]() { return handle.is_cancelled(); });
+		}
 		fs::path sim_bin = obj_dir / "Vmut_tb";
 		if (!fs::is_regular_file(sim_bin, ec)) {
 			if (out_skip_reason.empty()) {
@@ -622,7 +683,14 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 		std::string gold_cmd = std::format("cd {} && {} +MUTSEL=0 2>&1",
 		                                   fs_utils::escape_shell_arg(gold_run_dir.string()),
 		                                   fs_utils::escape_shell_arg(sim_bin_abs.string()));
-		std::string gold_raw = fs_utils::execute_command_sync(gold_cmd, 30, [&handle]() { return handle.is_cancelled(); });
+		std::string gold_raw;
+		{
+			scoped_worker_slot slot(cfg.shared_worker_slots, handle);
+			if (handle.is_cancelled()) {
+				break;
+			}
+			gold_raw = fs_utils::execute_command_sync(gold_cmd, 30, [&handle]() { return handle.is_cancelled(); });
+		}
 		if (sim_output_failed(gold_raw)) {
 			if (out_skip_reason.empty()) {
 				std::string first_err = trim_sv_str(gold_raw);
@@ -644,8 +712,10 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 
 		// Run each un-caught survivor (+MUTSEL=k+1) in parallel
 		std::atomic<size_t> next_k{0};
-		const size_t n_workers = std::max<size_t>(1, std::min(static_cast<size_t>(handle.allocated_workers()),
-		                                                      survivor_indices.size()));
+		const size_t sim_budget = (cfg.max_inner_workers > 0)
+		                              ? static_cast<size_t>(cfg.max_inner_workers)
+		                              : static_cast<size_t>(handle.allocated_workers());
+		const size_t n_workers = std::max<size_t>(1, std::min(sim_budget, survivor_indices.size()));
 		std::vector<std::thread> workers;
 		workers.reserve(n_workers);
 		std::string tb_name = fs::path(cfg.testbench_files[tb_idx]).filename().string();
@@ -668,11 +738,19 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 					                               fs_utils::escape_shell_arg(rdir.string()),
 					                               fs_utils::escape_shell_arg(sim_bin_abs.string()),
 					                               k + 1);
-					auto t0 = std::chrono::steady_clock::now();
-					std::string rout = fs_utils::execute_command_sync(
-					    rcmd, 20, [&handle]() { return handle.is_cancelled(); });
-					auto t1 = std::chrono::steady_clock::now();
-					outcomes[out_idx].elapsed_sec += std::chrono::duration<double>(t1 - t0).count();
+					std::string rout;
+					{
+						scoped_worker_slot slot(cfg.shared_worker_slots, handle);
+						if (handle.is_cancelled()) {
+							fs::remove_all(rdir, lec);
+							break;
+						}
+						auto t0 = std::chrono::steady_clock::now();
+						rout = fs_utils::execute_command_sync(
+						    rcmd, 20, [&handle]() { return handle.is_cancelled(); });
+						auto t1 = std::chrono::steady_clock::now();
+						outcomes[out_idx].elapsed_sec += std::chrono::duration<double>(t1 - t0).count();
+					}
 
 					const bool sim_failed = sim_output_failed(rout);
 
@@ -724,7 +802,6 @@ void run_equivalence_check_on_survivor(const mutation_run_config &cfg,
                                        agentlib::background_task_handle &handle,
                                        mutation_outcome &outcome)
 {
-	auto t0 = std::chrono::steady_clock::now();
 	fs::path eq_dir = work_dir / std::format("eq_{}", outcome.candidate.id);
 	std::error_code ec;
 	fs::create_directories(eq_dir, ec);
@@ -754,10 +831,19 @@ void run_equivalence_check_on_survivor(const mutation_run_config &cfg,
 	                              fs_utils::escape_shell_arg(eq_dir.string()),
 	                              fs_utils::escape_shell_arg(path_prefix),
 	                              fs_utils::escape_shell_arg(cfg.sby_bin));
-	std::string out = fs_utils::execute_command_sync(
-	    cmd, cfg.eq_timeout_sec, [&handle]() { return handle.is_cancelled(); });
-	auto t1 = std::chrono::steady_clock::now();
-	outcome.elapsed_sec += std::chrono::duration<double>(t1 - t0).count();
+	std::string out;
+	{
+		scoped_worker_slot slot(cfg.shared_worker_slots, handle);
+		if (handle.is_cancelled()) {
+			fs::remove_all(eq_dir, ec);
+			return;
+		}
+		auto t0 = std::chrono::steady_clock::now();
+		out = fs_utils::execute_command_sync(
+		    cmd, cfg.eq_timeout_sec, [&handle]() { return handle.is_cancelled(); });
+		auto t1 = std::chrono::steady_clock::now();
+		outcome.elapsed_sec += std::chrono::duration<double>(t1 - t0).count();
+	}
 
 	if (out.find("DONE (PASS") != std::string::npos) {
 		outcome.verdict = mutation_verdict::equivalent;
@@ -1219,12 +1305,16 @@ module_mutation_report verilog_formal_mutator::run_module(const mutation_run_con
 	fs::path tmp_base = fs::absolute(fs::path(fs_utils::get_project_tmp_dir()) / "sby_mutate", ec);
 	ec.clear();
 	fs::create_directories(tmp_base, ec);
+	static std::atomic<uint64_t> work_seq{0};
 	auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-	scoped_temp_dir work_guard{tmp_base / std::format("{}_{}_{}", cfg.module_name, ::getpid(), stamp)};
+	uint64_t seq = work_seq.fetch_add(1);
+	scoped_temp_dir work_guard{tmp_base / std::format("{}_{}_{}_{}", cfg.module_name, ::getpid(), stamp, seq)};
 	fs::create_directories(work_guard.path, ec);
 
 	std::string path_prefix = build_path_prefix(cfg);
-	const size_t workers = std::max<size_t>(1, static_cast<size_t>(handle.allocated_workers()));
+	const size_t workers = (cfg.max_inner_workers > 0)
+	                           ? static_cast<size_t>(cfg.max_inner_workers)
+	                           : std::max<size_t>(1, static_cast<size_t>(handle.allocated_workers()));
 
 	// Resolve adaptive mutation budget from cached per-module timing (or cold-start pilot batch)
 	mutation_run_config effective_cfg = cfg;
@@ -1242,10 +1332,12 @@ module_mutation_report verilog_formal_mutator::run_module(const mutation_run_con
 	}
 
 	// Stage 1: Elaborate once into prepped.il and generate mutations
-	handle.set_stage(std::format("Generating mutations for {}", cfg.module_name));
+	if (!cfg.quiet_progress) {
+		handle.set_stage(std::format("Generating mutations for {}", cfg.module_name));
+	}
 	fs::path prepped_il;
 	std::string gen_err;
-	auto candidates = generate_mutations(effective_cfg, work_guard.path, path_prefix, prepped_il, gen_err);
+	auto candidates = generate_mutations(effective_cfg, work_guard.path, path_prefix, handle, prepped_il, gen_err);
 	if (!gen_err.empty()) {
 		report.error_message = gen_err;
 		report.elapsed_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_tp).count();
@@ -1297,10 +1389,12 @@ module_mutation_report verilog_formal_mutator::run_module(const mutation_run_con
 					run_formal_on_mutant(effective_cfg, report.outcomes[idx].candidate, prepped_il, work_guard.path,
 					                     path_prefix, handle, report.outcomes[idx]);
 					size_t done = done_in_batch.fetch_add(1) + 1;
-					handle.set_progress(static_cast<int64_t>(cursor + done),
-					                    static_cast<int64_t>(target_eval_count),
-					                    std::format("Formal screening {} ({}/{})",
-					                                cfg.module_name, cursor + done, target_eval_count));
+					if (!cfg.quiet_progress) {
+						handle.set_progress(static_cast<int64_t>(cursor + done),
+						                    static_cast<int64_t>(target_eval_count),
+						                    std::format("Formal screening {} ({}/{})",
+						                                cfg.module_name, cursor + done, target_eval_count));
+					}
 				}
 			});
 		}
@@ -1320,8 +1414,10 @@ module_mutation_report verilog_formal_mutator::run_module(const mutation_run_con
 
 		// Stage 3: Compile-once Verilator simulation screening on formal survivors
 		if (!formal_survivors.empty() && !handle.is_cancelled()) {
-			handle.set_stage(std::format("Sim screening {} formal survivors for {}",
-			                             formal_survivors.size(), cfg.module_name));
+			if (!cfg.quiet_progress) {
+				handle.set_stage(std::format("Sim screening {} formal survivors for {}",
+				                             formal_survivors.size(), cfg.module_name));
+			}
 			run_sim_screening_on_survivors(effective_cfg, formal_survivors, report.outcomes, prepped_il,
 			                               work_guard.path, path_prefix, handle, report.sim_skip_reason);
 		}
@@ -1336,8 +1432,10 @@ module_mutation_report verilog_formal_mutator::run_module(const mutation_run_con
 
 		// Stage 4: Lazy equivalence check on remaining survivors ONLY
 		if (!eq_survivors.empty() && !handle.is_cancelled()) {
-			handle.set_stage(std::format("Equivalence filtering {} survivors for {}",
-			                             eq_survivors.size(), cfg.module_name));
+			if (!cfg.quiet_progress) {
+				handle.set_stage(std::format("Equivalence filtering {} survivors for {}",
+				                             eq_survivors.size(), cfg.module_name));
+			}
 			std::atomic<size_t> next_eq{0};
 			const size_t eq_threads = std::min(workers, eq_survivors.size());
 			std::vector<std::thread> eq_pool;
@@ -1433,6 +1531,84 @@ module_mutation_report verilog_formal_mutator::run_module(const mutation_run_con
 		record_sec_per_mutant(cfg.project_root, cfg.module_name, report.avg_sec_per_mutant);
 	}
 	return report;
+}
+
+std::vector<module_mutation_report> verilog_formal_mutator::run_modules(
+    std::span<const mutation_run_config> configs,
+    agentlib::background_task_handle &handle)
+{
+	std::vector<module_mutation_report> reports;
+	if (configs.empty()) {
+		return reports;
+	}
+	if (configs.size() == 1) {
+		reports.push_back(run_module(configs.front(), handle));
+		return reports;
+	}
+
+	const size_t total_workers = std::max<size_t>(1, static_cast<size_t>(handle.allocated_workers()));
+	if (total_workers <= 1) {
+		reports.reserve(configs.size());
+		for (size_t i = 0; i < configs.size() && !handle.is_cancelled(); ++i) {
+			handle.set_progress(static_cast<int64_t>(i), static_cast<int64_t>(configs.size()),
+			                    std::format("Mutation testing {} ({}/{})",
+			                                configs[i].module_name, i + 1, configs.size()));
+			reports.push_back(run_module(configs[i], handle));
+		}
+		return reports;
+	}
+
+	// Run multiple module pipelines concurrently while capping total active heavy subprocesses
+	// (`yosys`, `sby`, `verilator`, sim runs) to `total_workers` via a shared counting_semaphore.
+	// This avoids nested oversubscription while letting other modules immediately use cores left
+	// idle during serial elaboration, Verilator compilation, or tail stragglers.
+	std::counting_semaphore<> shared_slots(static_cast<std::ptrdiff_t>(total_workers));
+	const size_t n_mod_threads = std::min(configs.size(), total_workers);
+	const size_t inner_cap = std::min<size_t>(
+	    total_workers,
+	    std::max<size_t>(2, (total_workers * 2 + n_mod_threads - 1) / n_mod_threads));
+
+	std::vector<std::optional<module_mutation_report>> slot_reports(configs.size());
+	std::atomic<size_t> next_mod{0};
+	std::atomic<size_t> done_mods{0};
+
+	handle.set_progress(0, static_cast<int64_t>(configs.size()),
+	                    std::format("Mutation testing {} modules ({} workers)", configs.size(), total_workers));
+
+	std::vector<std::thread> mod_pool;
+	mod_pool.reserve(n_mod_threads);
+	for (size_t t = 0; t < n_mod_threads; ++t) {
+		mod_pool.emplace_back([&]() {
+			while (!handle.is_cancelled()) {
+				size_t mi = next_mod.fetch_add(1);
+				if (mi >= configs.size()) {
+					break;
+				}
+				mutation_run_config mcfg = configs[mi];
+				mcfg.shared_worker_slots = &shared_slots;
+				mcfg.max_inner_workers = static_cast<int>(inner_cap);
+				mcfg.quiet_progress = true;
+				slot_reports[mi] = run_module(mcfg, handle);
+				size_t done = done_mods.fetch_add(1) + 1;
+				handle.set_progress(static_cast<int64_t>(done), static_cast<int64_t>(configs.size()),
+				                    std::format("Completed {} ({}/{})",
+				                                configs[mi].module_name, done, configs.size()));
+			}
+		});
+	}
+	for (auto &th : mod_pool) {
+		if (th.joinable()) {
+			th.join();
+		}
+	}
+
+	reports.reserve(configs.size());
+	for (auto &slot : slot_reports) {
+		if (slot.has_value()) {
+			reports.push_back(std::move(*slot));
+		}
+	}
+	return reports;
 }
 
 std::string verilog_formal_mutator::format_overview_markdown(std::span<const module_mutation_report> reports)

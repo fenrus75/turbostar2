@@ -2,6 +2,7 @@
 
 #include <map>
 #include <optional>
+#include <semaphore>
 #include <span>
 #include <string>
 #include <string_view>
@@ -127,6 +128,15 @@ struct mutation_run_config {
 	double target_wall_sec{20.0};     // Target wall-clock budget per module when adaptive_budget is true
 	int min_mutations{8};             // Lower bound for adaptive mutation budget
 	int max_adaptive_mutations{100};  // Upper bound for adaptive mutation budget
+	// Optional shared worker-slot semaphore across concurrent run_module() calls so multi-module
+	// runs never oversubscribe handle.allocated_workers() while letting other modules soak up idle
+	// cores during serial stages (elaboration, Verilator compile, tail stragglers).
+	std::counting_semaphore<> *shared_worker_slots{nullptr};
+	// Optional cap on inner thread count per module (0 => use handle.allocated_workers()).
+	int max_inner_workers{0};
+	// When true (parallel multi-module runs), suppress per-mutant handle.set_stage/set_progress calls
+	// so the outer multi-module coordinator owns progress reporting cleanly.
+	bool quiet_progress{false};
 };
 
 /**
@@ -162,6 +172,12 @@ class verilog_formal_mutator
 	// Execute the 4-stage mutation pipeline for a single RTL module.
 	[[nodiscard]] static module_mutation_report run_module(const mutation_run_config &cfg,
 	                                                       agentlib::background_task_handle &handle);
+
+	// Execute the 4-stage mutation pipeline across multiple RTL modules in parallel using a shared
+	// worker-slot semaphore sized to handle.allocated_workers(), preserving deterministic input order.
+	[[nodiscard]] static std::vector<module_mutation_report> run_modules(
+	    std::span<const mutation_run_config> configs,
+	    agentlib::background_task_handle &handle);
 
 	// Format a multi-module statistical coverage overview Markdown table (`mode="mutate"`).
 	[[nodiscard]] static std::string format_overview_markdown(std::span<const module_mutation_report> reports);

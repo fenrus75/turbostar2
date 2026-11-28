@@ -8,8 +8,10 @@
 #include <format>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <set>
 #include <sstream>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -1356,8 +1358,8 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 
 		const int default_muts = gaps_mode ? 60 : (mut_targets.size() > 1 ? 20 : 40);
 
-		std::vector<verilog::module_mutation_report> reports;
-		reports.reserve(mut_targets.size());
+		std::vector<verilog::mutation_run_config> mut_configs;
+		mut_configs.reserve(mut_targets.size());
 
 		for (size_t mi = 0; mi < mut_targets.size(); ++mi) {
 			if (handle.is_cancelled()) {
@@ -1441,8 +1443,11 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 				mcfg.target_wall_sec = (mut_targets.size() > 1) ? 20.0 : 45.0;
 			}
 
-			reports.push_back(verilog::verilog_formal_mutator::run_module(mcfg, handle));
+			mut_configs.push_back(std::move(mcfg));
 		}
+
+		std::vector<verilog::module_mutation_report> reports =
+		    verilog::verilog_formal_mutator::run_modules(mut_configs, handle);
 
 		// Persist full report to <project_tmp>/verilog_formal_mutation.md for system://verilog/formal_mutation.md
 		std::string full_vfs = verilog::verilog_formal_mutator::format_full_vfs_report(reports, root_path.string());
@@ -1545,23 +1550,24 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 		path_prefix += orig_path;
 	}
 
-	std::vector<sby_module_outcome> outcomes;
-	outcomes.reserve(target_modules.size());
+	// Pre-create wave/ once before launching parallel module workers
+	{
+		fs::path wave_dir = root_path / "wave";
+		fs::create_directories(wave_dir, ec);
+		ec.clear();
+	}
 
-	for (size_t mi = 0; mi < target_modules.size(); ++mi) {
-		if (handle.is_cancelled()) {
-			break;
-		}
+	auto verify_one_module = [&](size_t mi) -> sby_module_outcome {
+		std::error_code lec;
 		const auto &mod = target_modules[mi];
-		handle.set_progress(static_cast<int64_t>(mi), static_cast<int64_t>(target_modules.size()),
-		                    std::format("Verifying {}", mod));
+		const auto &mod_formal_files = bindings.at(mod);
 		sby_module_outcome mout;
 		mout.module_name = mod;
-		mout.unchecked_outputs = find_unchecked_output_ports(mod, rtl_files, bindings[mod]);
-		mout.assumes_without_covers = has_assumes_without_covers(bindings[mod]);
+		mout.unchecked_outputs = find_unchecked_output_ports(mod, rtl_files, mod_formal_files);
+		mout.assumes_without_covers = has_assumes_without_covers(mod_formal_files);
 		mout.unpaired_assumes = audit_assume_guarantee_pairs(mod, rtl_files, formal_files, root_path.string());
 
-		formal_pragma_config pragma = parse_formal_pragmas(bindings[mod]);
+		formal_pragma_config pragma = parse_formal_pragmas(mod_formal_files);
 		int mod_depth = args_.depth;
 		bool mod_depth_from_pragma = false;
 		int mod_timeout = args_.timeout_sec;
@@ -1596,19 +1602,19 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 		if (mod_sources.empty()) {
 			mod_sources = rtl_files;
 		}
-		for (const auto &ff : bindings[mod]) {
+		for (const auto &ff : mod_formal_files) {
 			if (seen_src.insert(ff).second) {
 				mod_sources.push_back(ff);
 			}
-			fs::path rel = fs::relative(ff, root_path, ec);
-			mout.formal_files_rel.push_back((!ec && !rel.empty()) ? rel.generic_string() : ff);
-			ec.clear();
+			fs::path rel = fs::relative(ff, root_path, lec);
+			mout.formal_files_rel.push_back((!lec && !rel.empty()) ? rel.generic_string() : ff);
+			lec.clear();
 		}
 
 		fs::path mod_work = formal_work_root / mod;
-		fs::remove_all(mod_work, ec);
-		ec.clear();
-		fs::create_directories(mod_work, ec);
+		fs::remove_all(mod_work, lec);
+		lec.clear();
+		fs::create_directories(mod_work, lec);
 
 		// Stage $readmemh/$readmemb data files referenced by transitive RTL
 		verilog::verilog_module_scanner::stage_readmem_files(mod_sources, mod_work);
@@ -1616,10 +1622,10 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 		// Check if a checked-in formal/<mod>.sby exists on disk so we can note provenance in the report
 		{
 			fs::path checked_in_cand = root_path / "formal" / std::format("{}.sby", mod);
-			if (fs::is_regular_file(checked_in_cand, ec)) {
+			if (fs::is_regular_file(checked_in_cand, lec)) {
 				mout.checked_in_sby_rel = std::format("formal/{}.sby", mod);
 			}
-			ec.clear();
+			lec.clear();
 		}
 
 		// 4. Generate .sby file
@@ -1660,17 +1666,17 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 
 			sf << "\n[files]\n";
 			for (const auto &src : mod_sources) {
-				sf << fs::weakly_canonical(src, ec).string() << "\n";
-				ec.clear();
+				sf << fs::weakly_canonical(src, lec).string() << "\n";
+				lec.clear();
 			}
 			// Include staged $readmem data files (relative to mod_work) so SBY copies them into <task>/src/
-			for (const auto &entry : fs::recursive_directory_iterator(mod_work, ec)) {
-				if (entry.is_regular_file(ec) && entry.path() != sby_file) {
-					fs::path rel_data = fs::relative(entry.path(), mod_work, ec);
-					if (!ec && !rel_data.empty()) {
+			for (const auto &entry : fs::recursive_directory_iterator(mod_work, lec)) {
+				if (entry.is_regular_file(lec) && entry.path() != sby_file) {
+					fs::path rel_data = fs::relative(entry.path(), mod_work, lec);
+					if (!lec && !rel_data.empty()) {
 						sf << std::format("{} {}\n", rel_data.generic_string(), entry.path().string());
 					}
-					ec.clear();
+					lec.clear();
 				}
 			}
 		}
@@ -1766,17 +1772,17 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 				// Copy counterexample VCD on bmc/prove failure into wave/ for vcd_wave inspection
 				if (matched_task != "cover" && to.counterexample_vcd_rel.empty()) {
 					fs::path src_vcd = mod_work / std::format("{}_{}", mod, matched_task) / vm.get<1>().to_string();
-					if (fs::is_regular_file(src_vcd, ec)) {
+					if (fs::is_regular_file(src_vcd, lec)) {
 						fs::path wave_dir = root_path / "wave";
-						fs::create_directories(wave_dir, ec);
+						fs::create_directories(wave_dir, lec);
 						fs::path dst_vcd = wave_dir / std::format("formal_{}_{}.vcd", mod, matched_task);
-						fs::copy_file(src_vcd, dst_vcd, fs::copy_options::overwrite_existing, ec);
-						if (!ec) {
+						fs::copy_file(src_vcd, dst_vcd, fs::copy_options::overwrite_existing, lec);
+						if (!lec) {
 							to.counterexample_vcd_rel = std::format("wave/formal_{}_{}.vcd", mod, matched_task);
 							std::string perr;
 							verilog::vcd_parser_cache::get_instance().get_or_parse(dst_vcd.string(), perr);
 						}
-						ec.clear();
+						lec.clear();
 					}
 				}
 			} else if (line.find("ERROR:") != std::string_view::npos && mout.raw_error.size() < 800) {
@@ -1805,9 +1811,62 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 				mout.raw_error += '\n';
 			}
 		}
-		outcomes.push_back(std::move(mout));
-		handle.set_progress(static_cast<int64_t>(mi + 1), static_cast<int64_t>(target_modules.size()),
-		                    std::format("Completed {}", mod));
+		return mout;
+	};
+
+	std::vector<sby_module_outcome> outcomes;
+	outcomes.reserve(target_modules.size());
+
+	const size_t formal_workers = std::min(
+	    target_modules.size(),
+	    std::max<size_t>(1, static_cast<size_t>(handle.allocated_workers())));
+
+	if (formal_workers <= 1) {
+		for (size_t mi = 0; mi < target_modules.size(); ++mi) {
+			if (handle.is_cancelled()) {
+				break;
+			}
+			handle.set_progress(static_cast<int64_t>(mi), static_cast<int64_t>(target_modules.size()),
+			                    std::format("Verifying {}", target_modules[mi]));
+			outcomes.push_back(verify_one_module(mi));
+			handle.set_progress(static_cast<int64_t>(mi + 1), static_cast<int64_t>(target_modules.size()),
+			                    std::format("Completed {}", target_modules[mi]));
+		}
+	} else {
+		std::vector<std::optional<sby_module_outcome>> slot_outcomes(target_modules.size());
+		std::atomic<size_t> next_mi{0};
+		std::atomic<size_t> done_mi{0};
+
+		handle.set_progress(0, static_cast<int64_t>(target_modules.size()),
+		                    std::format("Verifying {} modules ({} workers)", target_modules.size(), formal_workers));
+
+		std::vector<std::thread> pool;
+		pool.reserve(formal_workers);
+		for (size_t w = 0; w < formal_workers; ++w) {
+			pool.emplace_back([&]() {
+				while (!handle.is_cancelled()) {
+					size_t mi = next_mi.fetch_add(1);
+					if (mi >= target_modules.size()) {
+						break;
+					}
+					slot_outcomes[mi] = verify_one_module(mi);
+					size_t done = done_mi.fetch_add(1) + 1;
+					handle.set_progress(static_cast<int64_t>(done), static_cast<int64_t>(target_modules.size()),
+					                    std::format("Completed {} ({}/{})",
+					                                target_modules[mi], done, target_modules.size()));
+				}
+			});
+		}
+		for (auto &th : pool) {
+			if (th.joinable()) {
+				th.join();
+			}
+		}
+		for (auto &slot : slot_outcomes) {
+			if (slot.has_value()) {
+				outcomes.push_back(std::move(*slot));
+			}
+		}
 	}
 
 	// 7. Format Markdown reports (compact inline + full report persisted to system://verilog/formal.md)

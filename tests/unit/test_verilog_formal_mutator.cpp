@@ -194,6 +194,25 @@ static void test_adaptive_budget_and_timing_cache()
 	verilog::verilog_formal_mutator::clear_timing_cache_for_test();
 }
 
+static void test_parallel_run_modules_preserves_order()
+{
+	std::vector<verilog::mutation_run_config> configs;
+	for (int i = 0; i < 8; ++i) {
+		verilog::mutation_run_config cfg;
+		cfg.module_name = std::format("mod_{}", i);
+		cfg.formal_files.clear();
+		configs.push_back(std::move(cfg));
+	}
+
+	agentlib::background_task_handle handle;
+	auto reports = verilog::verilog_formal_mutator::run_modules(configs, handle);
+	assert(reports.size() == configs.size());
+	for (size_t i = 0; i < configs.size(); ++i) {
+		assert(reports[i].module_name == std::format("mod_{}", i));
+		assert(!reports[i].has_formal_props);
+	}
+}
+
 int main()
 {
 	test_watchdog::setup_watchdog();
@@ -204,6 +223,7 @@ int main()
 	test_coverage_metrics_and_dedup_ranking();
 	test_no_formal_props_run_module();
 	test_adaptive_budget_and_timing_cache();
+	test_parallel_run_modules_preserves_order();
 
 	std::cout << "test_verilog_formal_mutator passed!" << std::endl;
 	return 0;
