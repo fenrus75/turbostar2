@@ -104,6 +104,10 @@ end
 - **Handshake stability & liveness**: On `valid`/`ready` interfaces, verify (via `assert` for outputs, `assume` for inputs) that `valid` and payload signals stay unchanged (`sig == $past(sig)` — preferred over `$stable(sig)` for Verilator `--assert` portability) while `valid && !ready`, and bound internal busy/stall duration with a watchdog counter (`assert (busy_cnt < MAX_BUSY);`) to catch deadlocks in BMC.
 - **Inductive strengthening for `prove` mode**: When bounded model checking passes but k-induction (`prove`) fails from an unreachable internal state, add helper `assert` invariants constraining internal pointers, counters, and state relationships.
 - **2-state vs. symbolic initialization**: Verilator defaults to `0`-initialized registers while Yosys formal treats unreset registers as arbitrary symbolic values (`anyseq`). Never assert values on unreset datapath registers before valid data is latched, and use 2-state equality (`==`, `!=`) rather than `===`/`!==` in `*_props.sv`.
+- **Mutation-coverage loop (`mutate` → `gaps` → testbench → formal)**:
+  - Run `verilog_formal(mode="mutate", wait_sec=0)` project-wide to rank modules by **Formal %** and **Combined %**, then drill into weak modules with `verilog_formal(module="<mod>", mode="gaps", max_findings=5)` for fast, early-stopping blind spots with RTL snippets.
+  - **Testbench first, formal second**: When closing `[UNCOVERED]` gaps in both simulation and formal, strengthen the unit testbench first (to confirm it catches the mutant and lifts Combined %), then tighten `formal/<mod>_props.sv` — because once formal catches a mutant, Stage 3 simulation screening is skipped for it.
+  - **Interpret Formal % vs. Combined % by module type**: Aim for high Formal % on control, FSM, routing, and interface modules, and high Combined % (via unit testbenches) on wide arithmetic datapaths (`*`, `/`) where formal intentionally avoids SAT bit-blasting. Stop once real functional, reset, and corner-case gaps are closed rather than chasing the last 1–2%.
 ```systemverilog
 // formal/fifo_props.sv
 module fifo_props #(parameter WIDTH = 8, parameter DEPTH = 16) (
@@ -146,6 +150,7 @@ bind fifo fifo_props #(.WIDTH(WIDTH), .DEPTH(DEPTH)) u_fifo_props (.*);
 - Initial setup: Call `verilog_project_settings()` to set target FPGA, device, package, top module, target frequency, `sv_path="src"`, and optional `yosys_synth_args` / `nextpnr_args` (e.g., `--tmg-ripup`, `--opt-timing`).
 - Waveforms: Use `vcd_signal_qualifier()` to mask invalid bus cycles, `vcd_signal_labels()` to map opcodes/values to names, `vcd_wave(instance=...)` / `vcd_search()` / `vcd_compare()` to inspect traces, and `vcd_signal_to_code()` to trace nets to RTL drivers/sinks. Keep wildcard patterns in `vcd_labels.json` specific (e.g., `*reg_sel1`/`*reg_sel2` rather than `*reg_sel*`) so unrelated signals like `wr_sreg_sel` are not mislabeled.
 - Long-running benchmarks (>50k cycles): Full `$dumpvars(0, ...)` produces >100 MB VCDs per run (multiplied by `.lastpass.vcd`/`.previous.vcd` snapshots); keep `$dumpfile`/`$dumpvars` on short unit/instruction tests and make it opt-in (e.g., via `$test$plusargs`) or signal-scoped for long end-to-end benchmarks.
+- Parallel async verification (`wait_sec=0` + `wait_any`): When running multiple long EDA jobs (`verilog_compile`, `verilog_simulate`, `verilog_formal`), launch them together with `wait_sec=0` and drain completions with `manage_task(action="wait_any", wait_sec=90)` rather than issuing multiple blocking `manage_task(task_id=...)` calls in one turn.
 
 ## Timing optimization strategy
 - Combine structural and physical views:
