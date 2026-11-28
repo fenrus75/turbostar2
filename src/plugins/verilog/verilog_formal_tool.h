@@ -7,6 +7,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include "agentlib/background_task_manager.h"
 #include "agentlib/llm_tool_action.h"
 
 namespace tools
@@ -18,6 +19,7 @@ struct verilog_formal_args {
 	int depth{20};                              // BMC / prove / cover depth in steps
 	std::string solver{"auto"};                 // "auto", "bitwuzla", "yices", or "z3"
 	int timeout_sec{60};                        // Per-module SBY timeout in seconds
+	std::optional<int> wait_sec;                // Optional bounded wait before auto-backgrounding (0 = immediate async)
 	bool mode_explicit{false};                  // True when caller explicitly supplied 'mode' (overrides // formal: pragma)
 	bool depth_explicit{false};                 // True when caller explicitly supplied 'depth' (overrides // formal: pragma)
 	bool solver_explicit{false};                // True when caller explicitly supplied 'solver' (overrides // formal: pragma)
@@ -90,6 +92,10 @@ class verilog_formal_tool : public agentlib::llm_tool_action
 	);
 
       private:
+	std::string execute_with_handle(agentlib::tool_context &ctx,
+	                                agentlib::background_task_handle &handle,
+	                                bool &out_ok,
+	                                std::string &out_summary);
 	verilog_formal_args args_;
 };
 

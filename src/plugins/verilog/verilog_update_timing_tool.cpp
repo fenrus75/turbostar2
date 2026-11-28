@@ -25,6 +25,43 @@ bool verilog_update_timing_tool::validate_runtime(const agentlib::tool_context &
 
 std::string verilog_update_timing_tool::execute(agentlib::tool_context &ctx)
 {
+	const bool wait_is_default = !args_.wait_sec.has_value();
+	const int effective_wait = args_.wait_sec.has_value() ? *args_.wait_sec : ctx.default_wait_sec();
+
+	auto self_args = args_;
+	auto fs_sec = ctx.fs_security;
+	const bool is_cli = ctx.is_cli_mode;
+
+	auto run_res = agentlib::background_task_manager::get_instance().run_with_wait(
+		"timing", "verilog_update_timing", args_.requested_path, effective_wait, wait_is_default, ctx,
+		[self_args, fs_sec, is_cli](agentlib::background_task_handle &handle, std::string &out_result, std::string &out_summary) -> bool {
+			agentlib::tool_context worker_ctx;
+			worker_ctx.fs_security = fs_sec;
+			worker_ctx.is_cli_mode = is_cli;
+			verilog_update_timing_tool worker_tool(self_args);
+			bool ok = true;
+			out_result = worker_tool.execute_with_handle(worker_ctx, handle, ok, out_summary);
+			return ok;
+		});
+
+	if (!run_res.completed) {
+		set_success(ctx, std::format("Background task {}", run_res.task_id));
+		return run_res.status_text;
+	}
+	if (run_res.succeeded) {
+		set_success(ctx);
+	} else {
+		set_failure(ctx);
+	}
+	return run_res.output;
+}
+
+std::string verilog_update_timing_tool::execute_with_handle(agentlib::tool_context &ctx,
+                                                            agentlib::background_task_handle &handle,
+                                                            bool &out_ok,
+                                                            std::string &out_summary)
+{
+	out_ok = false;
 	std::string project_root = ctx.fs_security.get_working_directory().string();
 	if (project_root.empty()) {
 		project_root = ".";
@@ -83,7 +120,13 @@ std::string verilog_update_timing_tool::execute(agentlib::tool_context &ctx)
 
 	std::vector<update_stat> stats;
 
-	for (const auto &decl : declared_modules) {
+	for (size_t mi = 0; mi < declared_modules.size(); ++mi) {
+		if (handle.is_cancelled()) {
+			break;
+		}
+		const auto &decl = declared_modules[mi];
+		handle.set_progress(static_cast<int64_t>(mi), static_cast<int64_t>(declared_modules.size()),
+		                    std::format("Synthesizing {}", decl.module_name));
 		verilog::netlist_graph_analyzer analyzer;
 		std::string err;
 		bool loaded = false;
@@ -125,6 +168,8 @@ std::string verilog_update_timing_tool::execute(agentlib::tool_context &ctx)
 		}
 
 		stats.push_back(std::move(st));
+		handle.set_progress(static_cast<int64_t>(mi + 1), static_cast<int64_t>(declared_modules.size()),
+		                    std::format("Annotated {}", decl.module_name));
 	}
 
 	size_t success_count = 0;
@@ -153,9 +198,13 @@ std::string verilog_update_timing_tool::execute(agentlib::tool_context &ctx)
 	report += std::format("\n_Note: Port lines in each module are annotated in-place with `// [timing: ...]`. Area ({}/FFs) is for each module only; cross-module optimizations may reduce final area._\n", comb_col);
 
 	if (success_count > 0) {
+		out_ok = true;
+		out_summary = std::format("Updated {}/{} modules", success_count, stats.size());
 		set_success(ctx);
 	} else {
-		set_failure(ctx, "Failed to update any module timing annotations");
+		out_ok = false;
+		out_summary = "Failed to update any module timing annotations";
+		set_failure(ctx, out_summary);
 	}
 
 	return report;

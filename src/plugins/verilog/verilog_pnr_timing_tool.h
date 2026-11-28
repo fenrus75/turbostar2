@@ -1,6 +1,8 @@
 #pragma once
 
+#include "agentlib/background_task_manager.h"
 #include "agentlib/llm_tool_action.h"
+#include <optional>
 #include <string>
 
 namespace tools
@@ -16,6 +18,7 @@ struct verilog_pnr_timing_args {
 	std::string requested_module;
 	size_t top_k{3};
 	int seeds{1};
+	std::optional<int> wait_sec;
 	bool group_by_sink{true};
 	bool reg_to_reg_only{true};
 	bool collapse{true};
@@ -31,6 +34,10 @@ public:
 	std::string execute(agentlib::tool_context &ctx) override;
 
 private:
+	std::string execute_with_handle(agentlib::tool_context &ctx,
+	                                agentlib::background_task_handle &handle,
+	                                bool &out_ok,
+	                                std::string &out_summary);
 	verilog_pnr_timing_args args_;
 };
 

@@ -47,6 +47,10 @@ nlohmann::json verilog_formal_validator::get_parameters_schema() const
 				{"type", "integer"},
 				{"description", "Timeout in seconds per module (default: 60, range 5..600)."}
 			}},
+			{"wait_sec", {
+				{"type", "integer"},
+				{"description", "Optional seconds to wait synchronously before auto-backgrounding and returning a task_id (0 = immediate async; default: 30s native / 90s MCP; range 0..120). Check progress with manage_task."}
+			}},
 			{"parameters", {
 				{"type", "object"},
 				{"description", "Optional map of Verilog parameter overrides for the top module (e.g. {\"COUNTER_BITS\": \"4\"}), applied via read_slang -G / chparam."}
@@ -124,6 +128,10 @@ bool verilog_formal_validator::validate_args_impl(const nlohmann::json &untruste
 		int untrusted_to = untrusted_args["timeout_sec"].get<int>();
 		args_.timeout_sec = std::clamp(untrusted_to, 5, 600);
 		args_.timeout_explicit = true;
+	}
+
+	if (untrusted_args.contains("wait_sec") && untrusted_args["wait_sec"].is_number_integer()) {
+		args_.wait_sec = std::clamp(untrusted_args["wait_sec"].get<int>(), 0, 120);
 	}
 
 	if (untrusted_args.contains("parameters")) {

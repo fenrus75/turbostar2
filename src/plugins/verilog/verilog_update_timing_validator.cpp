@@ -26,6 +26,10 @@ nlohmann::json verilog_update_timing_validator::get_parameters_schema() const
 				{"type", "string"},
 				{"enum", {"Generic LUT4", "Generic LUT6", "Generic Gates", "iCE40"}},
 				{"description", "Optional. Synthesis/timing target mode. Defaults to 'Generic LUT4'."}
+			}},
+			{"wait_sec", {
+				{"type", "integer"},
+				{"description", "Optional seconds to wait synchronously before auto-backgrounding and returning a task_id (0 = immediate async; default: 30s native / 90s MCP; range 0..120). Check progress with manage_task."}
 			}}
 		}}
 	};
@@ -68,6 +72,10 @@ bool verilog_update_timing_validator::validate_args_impl(const nlohmann::json &r
 		args_.target_mode = raw_json["target"].get<std::string>();
 	} else if (raw_json.contains("Target") && raw_json["Target"].is_string()) {
 		args_.target_mode = raw_json["Target"].get<std::string>();
+	}
+
+	if (raw_json.contains("wait_sec") && raw_json["wait_sec"].is_number_integer()) {
+		args_.wait_sec = std::clamp(raw_json["wait_sec"].get<int>(), 0, 120);
 	}
 
 	return true;

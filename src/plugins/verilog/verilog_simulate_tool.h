@@ -1,6 +1,8 @@
 #pragma once
 
+#include <optional>
 #include <string>
+#include "agentlib/background_task_manager.h"
 #include "agentlib/llm_tool_action.h"
 
 namespace tools
@@ -16,6 +18,7 @@ struct verilog_simulate_args {
 	bool level_explicit{false};
 	std::string top_module;
 	int timeout_sec{10};
+	std::optional<int> wait_sec;
 	bool summary_only{false};
 	bool verbose{false};
 	bool coverage{false};
@@ -31,6 +34,10 @@ class verilog_simulate_tool : public agentlib::llm_tool_action
 	std::string execute(agentlib::tool_context &ctx) override;
 
       private:
+	std::string execute_with_handle(agentlib::tool_context &ctx,
+	                                agentlib::background_task_handle &handle,
+	                                bool &out_ok,
+	                                std::string &out_summary);
 	verilog_simulate_args args_;
 };
 

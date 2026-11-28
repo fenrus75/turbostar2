@@ -858,6 +858,46 @@ bool verilog_simulate_tool::validate_runtime(const agentlib::tool_context &/*ctx
 
 std::string verilog_simulate_tool::execute(agentlib::tool_context &ctx)
 {
+	std::string target_label = !args_.requested_testbench.empty()
+		? args_.requested_testbench
+		: (!args_.requested_module.empty() ? std::format("module={}", args_.requested_module) : "project testbenches");
+	const bool wait_is_default = !args_.wait_sec.has_value();
+	const int effective_wait = args_.wait_sec.has_value() ? *args_.wait_sec : ctx.default_wait_sec();
+
+	auto self_args = args_;
+	auto fs_sec = ctx.fs_security;
+	const bool is_cli = ctx.is_cli_mode;
+
+	auto run_res = agentlib::background_task_manager::get_instance().run_with_wait(
+		"sim", "verilog_simulate", target_label, effective_wait, wait_is_default, ctx,
+		[self_args, fs_sec, is_cli](agentlib::background_task_handle &handle, std::string &out_result, std::string &out_summary) -> bool {
+			agentlib::tool_context worker_ctx;
+			worker_ctx.fs_security = fs_sec;
+			worker_ctx.is_cli_mode = is_cli;
+			verilog_simulate_tool worker_tool(self_args);
+			bool ok = true;
+			out_result = worker_tool.execute_with_handle(worker_ctx, handle, ok, out_summary);
+			return ok;
+		});
+
+	if (!run_res.completed) {
+		set_success(ctx, std::format("Background task {}", run_res.task_id));
+		return run_res.status_text;
+	}
+	if (run_res.succeeded) {
+		set_success(ctx);
+	} else {
+		set_failure(ctx);
+	}
+	return run_res.output;
+}
+
+std::string verilog_simulate_tool::execute_with_handle(agentlib::tool_context &ctx,
+                                                       agentlib::background_task_handle &handle,
+                                                       bool &out_ok,
+                                                       std::string &out_summary)
+{
+	out_ok = false;
 	if (fs_utils::find_executable("verilator").empty()) {
 		set_failure(ctx, "verilator not found in PATH");
 		return "Error: `verilator` was not found in system PATH. Install Verilator to run `verilog_simulate`.";
@@ -1243,11 +1283,18 @@ std::string verilog_simulate_tool::execute(agentlib::tool_context &ctx)
 
 	std::vector<tb_compile_result> compiled_plans(plans.size());
 	const std::string single_override_top = (plans.size() == 1) ? override_top_mod : std::string{};
+	std::atomic<size_t> compiled_done{0};
+	handle.set_progress(0, static_cast<int64_t>(plans.size()), "Compiling testbenches");
 
 	if (num_workers <= 1) {
 		for (size_t i = 0; i < plans.size(); ++i) {
+			if (handle.is_cancelled()) break;
+			handle.set_progress(static_cast<int64_t>(i), static_cast<int64_t>(plans.size()),
+			                    std::format("Compiling {}", plans[i].display_tb));
 			compiled_plans[i] = compile_single_testbench(
 				root_path, project_root, rtl_files, formal_files, plans[i], single_override_top, i, build_jobs, args_.coverage);
+			handle.set_progress(static_cast<int64_t>(i + 1), static_cast<int64_t>(plans.size()),
+			                    std::format("Compiled {}", plans[i].display_tb));
 		}
 	} else {
 		std::atomic<size_t> next_idx{0};
@@ -1255,13 +1302,16 @@ std::string verilog_simulate_tool::execute(agentlib::tool_context &ctx)
 		workers.reserve(num_workers);
 		for (size_t w = 0; w < num_workers; ++w) {
 			workers.emplace_back([&]() {
-				while (true) {
+				while (!handle.is_cancelled()) {
 					size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
 					if (idx >= plans.size()) {
 						break;
 					}
 					compiled_plans[idx] = compile_single_testbench(
 						root_path, project_root, rtl_files, formal_files, plans[idx], single_override_top, idx, build_jobs, args_.coverage);
+					size_t done = compiled_done.fetch_add(1, std::memory_order_relaxed) + 1;
+					handle.set_progress(static_cast<int64_t>(done), static_cast<int64_t>(plans.size()),
+					                    std::format("Compiled {}", plans[idx].display_tb));
 				}
 			});
 		}
@@ -1275,6 +1325,11 @@ std::string verilog_simulate_tool::execute(agentlib::tool_context &ctx)
 	size_t fail_count = 0;
 
 	for (size_t i = 0; i < plans.size(); ++i) {
+		if (handle.is_cancelled()) {
+			break;
+		}
+		handle.set_progress(static_cast<int64_t>(i), static_cast<int64_t>(plans.size()),
+		                    std::format("Simulating {}", plans[i].display_tb));
 		auto outcome = run_compiled_testbench(
 			ctx, root_path, project_root, rtl_files, plans[i], compiled_plans[i], args_.timeout_sec, args_.coverage);
 		if (outcome.suite_failed || outcome.compile_failed || outcome.timed_out || outcome.has_fatal) {
@@ -1285,6 +1340,8 @@ std::string verilog_simulate_tool::execute(agentlib::tool_context &ctx)
 			++completed_count;
 		}
 		outcomes.push_back(std::move(outcome));
+		handle.set_progress(static_cast<int64_t>(i + 1), static_cast<int64_t>(plans.size()),
+		                    std::format("Finished {}", plans[i].display_tb));
 	}
 
 	std::string coverage_summary_md;
@@ -1313,8 +1370,12 @@ std::string verilog_simulate_tool::execute(agentlib::tool_context &ctx)
 	if (outcomes.size() == 1 && args_.requested_module.empty() && !args_.summary_only) {
 		const auto &single = outcomes.front();
 		if (single.compile_failed || single.timed_out) {
-			set_failure(ctx, single.compile_failed ? "Verilator compilation failed" : "Simulation timed out");
+			out_ok = false;
+			out_summary = single.compile_failed ? "Verilator compilation failed" : "Simulation timed out";
+			set_failure(ctx, out_summary);
 		} else {
+			out_ok = true;
+			out_summary = "Simulation completed";
 			set_success(ctx);
 		}
 		return single.section_markdown + coverage_summary_md;
@@ -1415,9 +1476,13 @@ std::string verilog_simulate_tool::execute(agentlib::tool_context &ctx)
 	}
 
 	if (fail_count > 0) {
-		set_failure(ctx, std::format("{} of {} testbench(es) failed", fail_count, outcomes.size()));
+		out_ok = false;
+		out_summary = std::format("{} of {} testbench(es) failed", fail_count, outcomes.size());
+		set_failure(ctx, out_summary);
 	} else {
-		set_success(ctx, std::format("{} passed, {} completed", pass_count, completed_count));
+		out_ok = true;
+		out_summary = std::format("{} passed, {} completed", pass_count, completed_count);
+		set_success(ctx, out_summary);
 	}
 	return report.str();
 }

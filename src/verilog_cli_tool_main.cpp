@@ -406,6 +406,7 @@ template <typename ValidatorT>
 static int run_validator_tool(const nlohmann::json &args, const std::string &cwd_str, bool framed_tables)
 {
 	agentlib::tool_context ctx;
+	ctx.is_cli_mode = true;
 	std::error_code ec;
 	if (fs::is_directory(cwd_str, ec)) {
 		ctx.fs_security.set_working_directory(cwd_str);

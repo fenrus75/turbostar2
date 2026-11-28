@@ -52,6 +52,10 @@ nlohmann::json verilog_simulate_validator::get_parameters_schema() const
 				{"type", "integer"},
 				{"description", "Optional maximum simulation runtime in milliseconds per testbench (rounded up to seconds)."}
 			}},
+			{"wait_sec", {
+				{"type", "integer"},
+				{"description", "Optional seconds to wait synchronously before auto-backgrounding and returning a task_id (0 = immediate async; default: 30s native / 90s MCP; range 0..120). Check progress with manage_task."}
+			}},
 			{"summary_only", {
 				{"type", "boolean"},
 				{"description", "When true (or by default for >2 passing testbenches), omit per-testbench stdout/VCD detail sections for passing runs and show only the summary table and any failures (default: false). Alias: 'quiet'."}
@@ -195,6 +199,10 @@ bool verilog_simulate_validator::validate_args_impl(const nlohmann::json &untrus
 
 	if (untrusted_args.contains("include_formal") && untrusted_args["include_formal"].is_boolean()) {
 		args_.include_formal = untrusted_args["include_formal"].get<bool>();
+	}
+
+	if (untrusted_args.contains("wait_sec") && untrusted_args["wait_sec"].is_number_integer()) {
+		args_.wait_sec = std::clamp(untrusted_args["wait_sec"].get<int>(), 0, 120);
 	}
 
 	return true;

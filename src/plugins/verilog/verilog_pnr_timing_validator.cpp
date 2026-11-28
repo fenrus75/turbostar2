@@ -67,6 +67,10 @@ nlohmann::json verilog_pnr_timing_validator::get_parameters_schema() const
 			{"show_code", {
 				{"type", "integer"},
 				{"description", "Number of RTL source code lines to display per hop/endpoint: 1 (default) shows a concise 1-line statement snippet inline, >1 prints a multi-line code block of up to N lines, and 0 (or false) disables code snippets."}
+			}},
+			{"wait_sec", {
+				{"type", "integer"},
+				{"description", "Optional seconds to wait synchronously before auto-backgrounding and returning a task_id (0 = immediate async; default: 30s native / 90s MCP; range 0..120). Check progress with manage_task."}
 			}}
 		}},
 		{"required", nlohmann::json::array()}
@@ -198,6 +202,10 @@ bool verilog_pnr_timing_validator::validate_args_impl(const nlohmann::json &untr
 			out_error = "Parameter 'path_filter' must be 'reg_to_reg' or 'all'";
 			return false;
 		}
+	}
+
+	if (untrusted_args.contains("wait_sec") && untrusted_args["wait_sec"].is_number_integer()) {
+		args_.wait_sec = std::clamp(untrusted_args["wait_sec"].get<int>(), 0, 120);
 	}
 
 	return true;

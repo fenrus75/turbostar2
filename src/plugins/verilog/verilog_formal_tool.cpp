@@ -1208,6 +1208,44 @@ bool verilog_formal_tool::validate_runtime(const agentlib::tool_context &/*ctx*/
 
 std::string verilog_formal_tool::execute(agentlib::tool_context &ctx)
 {
+	std::string target_label = args_.requested_module.empty() ? "all modules" : args_.requested_module;
+	const bool wait_is_default = !args_.wait_sec.has_value();
+	const int effective_wait = args_.wait_sec.has_value() ? *args_.wait_sec : ctx.default_wait_sec();
+
+	auto self_args = args_;
+	auto fs_sec = ctx.fs_security;
+	const bool is_cli = ctx.is_cli_mode;
+
+	auto run_res = agentlib::background_task_manager::get_instance().run_with_wait(
+		"formal", "verilog_formal", target_label, effective_wait, wait_is_default, ctx,
+		[self_args, fs_sec, is_cli](agentlib::background_task_handle &handle, std::string &out_result, std::string &out_summary) -> bool {
+			agentlib::tool_context worker_ctx;
+			worker_ctx.fs_security = fs_sec;
+			worker_ctx.is_cli_mode = is_cli;
+			verilog_formal_tool worker_tool(self_args);
+			bool ok = true;
+			out_result = worker_tool.execute_with_handle(worker_ctx, handle, ok, out_summary);
+			return ok;
+		});
+
+	if (!run_res.completed) {
+		set_success(ctx, std::format("Background task {}", run_res.task_id));
+		return run_res.status_text;
+	}
+	if (run_res.succeeded) {
+		set_success(ctx);
+	} else {
+		set_failure(ctx);
+	}
+	return run_res.output;
+}
+
+std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx,
+                                                     agentlib::background_task_handle &handle,
+                                                     bool &out_ok,
+                                                     std::string &out_summary)
+{
+	out_ok = false;
 	std::error_code ec;
 	std::string project_root = ctx.fs_security.get_working_directory();
 	if (project_root.empty()) {
@@ -1332,7 +1370,13 @@ std::string verilog_formal_tool::execute(agentlib::tool_context &ctx)
 	std::vector<sby_module_outcome> outcomes;
 	outcomes.reserve(target_modules.size());
 
-	for (const auto &mod : target_modules) {
+	for (size_t mi = 0; mi < target_modules.size(); ++mi) {
+		if (handle.is_cancelled()) {
+			break;
+		}
+		const auto &mod = target_modules[mi];
+		handle.set_progress(static_cast<int64_t>(mi), static_cast<int64_t>(target_modules.size()),
+		                    std::format("Verifying {}", mod));
 		sby_module_outcome mout;
 		mout.module_name = mod;
 		mout.unchecked_outputs = find_unchecked_output_ports(mod, rtl_files, bindings[mod]);
@@ -1584,6 +1628,8 @@ std::string verilog_formal_tool::execute(agentlib::tool_context &ctx)
 			}
 		}
 		outcomes.push_back(std::move(mout));
+		handle.set_progress(static_cast<int64_t>(mi + 1), static_cast<int64_t>(target_modules.size()),
+		                    std::format("Completed {}", mod));
 	}
 
 	// 7. Format Markdown reports (compact inline + full report persisted to system://verilog/formal.md)
@@ -1833,9 +1879,13 @@ std::string verilog_formal_tool::execute(agentlib::tool_context &ctx)
 	}
 
 	if (fail_tasks > 0) {
-		set_failure(ctx, std::format("{} of {} formal task(s) failed", fail_tasks, pass_tasks + fail_tasks));
+		out_ok = false;
+		out_summary = std::format("{} of {} formal task(s) failed", fail_tasks, pass_tasks + fail_tasks);
+		set_failure(ctx, out_summary);
 	} else {
-		set_success(ctx, std::format("{} formal task(s) passed", pass_tasks));
+		out_ok = true;
+		out_summary = std::format("{} formal task(s) passed", pass_tasks);
+		set_success(ctx, out_summary);
 	}
 	return report.str();
 }

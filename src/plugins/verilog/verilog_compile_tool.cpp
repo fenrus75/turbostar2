@@ -388,6 +388,45 @@ std::string verilog_compile_tool::execute(agentlib::tool_context &ctx)
 		ctx.doc_provider->save_all_documents();
 	}
 
+	std::string target_label = args_.requested_module.empty() ? "top module" : args_.requested_module;
+	const bool wait_is_default = !args_.wait_sec.has_value();
+	const int effective_wait = args_.wait_sec.has_value() ? *args_.wait_sec : ctx.default_wait_sec();
+
+	auto self_args = args_;
+	auto fs_sec = ctx.fs_security;
+	const bool is_cli = ctx.is_cli_mode;
+
+	auto run_res = agentlib::background_task_manager::get_instance().run_with_wait(
+		"vlint", "verilog_compile", target_label, effective_wait, wait_is_default, ctx,
+		[self_args, fs_sec, is_cli](agentlib::background_task_handle &handle, std::string &out_result, std::string &out_summary) -> bool {
+			agentlib::tool_context worker_ctx;
+			worker_ctx.fs_security = fs_sec;
+			worker_ctx.is_cli_mode = is_cli;
+			verilog_compile_tool worker_tool(self_args);
+			bool ok = true;
+			out_result = worker_tool.execute_with_handle(worker_ctx, handle, ok, out_summary);
+			return ok;
+		});
+
+	if (!run_res.completed) {
+		set_success(ctx, std::format("Background task {}", run_res.task_id));
+		return run_res.status_text;
+	}
+	if (run_res.succeeded) {
+		set_success(ctx);
+	} else {
+		set_failure(ctx);
+	}
+	return run_res.output;
+}
+
+std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ctx,
+                                                      agentlib::background_task_handle &handle,
+                                                      bool &out_ok,
+                                                      std::string &out_summary)
+{
+	out_ok = false;
+	handle.set_stage(args_.lint_only ? "Verilator lint" : (args_.synth_only ? "Lint & Yosys synthesis" : "Lint, synthesis & PnR"));
 	std::string project_root = ctx.fs_security.get_working_directory().string();
 	if (project_root.empty()) {
 		project_root = ".";
@@ -826,9 +865,13 @@ std::string verilog_compile_tool::execute(agentlib::tool_context &ctx)
 	}
 
 	if (!pnr_ok) {
-		set_failure(ctx, "nextpnr place-and-route failed");
+		out_ok = false;
+		out_summary = "nextpnr place-and-route failed";
+		set_failure(ctx, out_summary);
 	} else {
-		set_success(ctx, "Compilation succeeded");
+		out_ok = true;
+		out_summary = "Compilation succeeded";
+		set_success(ctx, out_summary);
 	}
 	return out;
 }
