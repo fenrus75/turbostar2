@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <ctime>
@@ -9,11 +10,12 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
-#include "../../agentlib/ai_agent.h"
-#include "../../agentlib/tool_context.h"
-#include "../../config_manager.h"
-#include "../../fs_utils.h"
-#include "../terminal_command_runner.h"
+#include "agentlib/ai_agent.h"
+#include "agentlib/background_task_manager.h"
+#include "agentlib/tool_context.h"
+#include "config_manager.h"
+#include "fs_utils.h"
+#include "tools/terminal_command_runner.h"
 #include "run_shell_command.h"
 
 namespace tools
@@ -195,69 +197,61 @@ std::string run_shell_command_tool::execute(agentlib::tool_context &ctx)
 	runner->set_project_dir(ctx.fs_security.get_working_directory().string());
 	runner->set_timeout(args_.timeout);
 
-	bool async_enabled = args_.is_async;
+	bool wait_is_default = (args_.wait_sec < 0);
+	int wait_sec = wait_is_default ? ctx.default_wait_sec() : std::clamp(args_.wait_sec, 0, 120);
 	if (ctx.active_agent && !ctx.active_agent->is_mutation_possible()) {
-		async_enabled = false;
+		wait_sec = -1;
 	}
 
-	if (async_enabled) {
-		std::weak_ptr<agentlib::ai_agent> weak_agent;
-		if (ctx.active_agent) {
-			// Need to convert raw ptr to shared_ptr if possible. Oh wait, ai_agent inherits from enable_shared_from_this.
-			weak_agent = ctx.active_agent->shared_from_this();
-		}
-		std::string captured_tool_call_id = ctx.tool_call_id;
+	std::string cmd = args_.command;
+	std::string target_summary = cmd.size() > 60 ? cmd.substr(0, 60) + "..." : cmd;
+	auto interaction = interaction_;
+	auto trigger_ui_update = ctx.trigger_ui_update;
 
-		std::thread([runner, cmd = args_.command, weak_agent, captured_tool_call_id]() {
-			fs_utils::set_current_thread_name("shell_cmd");
-			runner->execute(cmd);
+	auto task_res = agentlib::background_task_manager::get_instance().run_with_wait(
+	    "cmd", "run_shell_command", target_summary, wait_sec, wait_is_default, ctx,
+	    [runner, cmd, interaction, trigger_ui_update, approval_note](
+		agentlib::background_task_handle &handle, std::string &out_result, std::string &out_summary) -> bool {
+		    handle.set_stage("Running shell command");
+		    runner->set_cancel_check([&handle]() { return handle.is_cancelled(); });
+		    runner->set_line_callback([&handle](std::string_view line) {
+			    while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) {
+				    line.remove_prefix(1);
+			    }
+			    if (!line.empty()) {
+				    handle.set_stage(line.size() > 60 ? line.substr(0, 60) : line);
+			    }
+		    });
 
-			if (auto agent = weak_agent.lock()) {
-				std::string output = runner->get_final_output();
-				if (output.empty()) {
-					output = "Command finished successfully with no output.";
-				}
+		    // Execute directly: command_runner automatically escapes and wraps it via systemd-run ... -- bash -c '...'
+		    int exit_code = runner->execute(cmd);
 
-				if (output.length() > 20000) {
-					output = output.substr(output.length() - 20000);
-					output = "\n...[output truncated due to length]...\n" + output;
-				}
+		    std::string output = runner->get_final_output();
+		    if (output.empty()) {
+			    output = "Command finished successfully with no output.";
+			    if (interaction) {
+				    interaction->set_text(output);
+				    if (trigger_ui_update) {
+					    trigger_ui_update();
+				    }
+			    }
+		    }
 
-				std::string formatted_injection = "\n\n--- ASYNC COMMAND COMPLETED ---\n" + fs_utils::wrap_prompt_untrusted_data_tag("shell_output", output);
-				agent->replace_tool_result(captured_tool_call_id, formatted_injection);
+		    // Cap output at 20,000 characters to protect context window
+		    if (output.length() > 20000) {
+			    output = output.substr(output.length() - 20000);
+			    output = "\n...[output truncated due to length]...\n" + output;
+		    }
 
-				// Wake up the LLM
-				agent->inject_untrusted_context("system",
-						      "The background task 'run_shell_command' (" + cmd +
-							  ") has completed. I updated your previous tool result with the output.",
-						      true);
-			}
-		}).detach();
-		return "Command started in background. The output will be injected here when it completes." + approval_note;
+		    out_result = fs_utils::wrap_prompt_untrusted_data_tag("shell_output", output) + approval_note;
+		    out_summary = (exit_code == 0) ? "Command succeeded" : std::format("Command exited {}", exit_code);
+		    return exit_code == 0;
+	    });
+
+	if (task_res.completed) {
+		return task_res.output;
 	}
-
-	// Execute directly: command_runner automatically escapes and wraps it via systemd-run ... -- bash -c '...'
-	runner->execute(args_.command);
-
-	std::string output = runner->get_final_output();
-
-	if (output.empty()) {
-		output = "Command finished successfully with no output.";
-		if (interaction_) {
-			interaction_->set_text(output);
-			if (ctx.trigger_ui_update) {
-				ctx.trigger_ui_update();
-			}
-		}
-	}
-
-	// Cap output at 20,000 characters to protect context window
-	if (output.length() > 20000) {
-		output = output.substr(output.length() - 20000);
-		output = "\n...[output truncated due to length]...\n" + output;
-	}
-
-	return fs_utils::wrap_prompt_untrusted_data_tag("shell_output", output) + approval_note;
+	return approval_note.empty() ? task_res.status_text : (task_res.status_text + approval_note);
 }
 
 } // namespace tools

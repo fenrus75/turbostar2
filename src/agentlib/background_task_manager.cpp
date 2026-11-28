@@ -465,6 +465,9 @@ task_run_result background_task_manager::run_with_wait(std::string_view prefix,
 	ss << std::format("- **Output URI**: `{}`\n", info.result_vfs_uri);
 	ss << std::format("- **Check / Wait**: `manage_task(task_id=\"{}\")` or `manage_task()` to list all active tasks.\n",
 	                  info.task_id);
+	if (ctx.active_agent != nullptr) {
+		ss << "- **Auto-Notify**: You will be notified automatically when this task completes.\n";
+	}
 	res.completed = false;
 	res.succeeded = true;
 	res.status_text = ss.str();

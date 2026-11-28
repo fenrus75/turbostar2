@@ -9,7 +9,7 @@ namespace tools {
 struct run_shell_command_args {
     std::string command;
     int timeout = 300;
-    bool is_async = false;
+    int wait_sec = -1;
     bool force = false;
 };
 
@@ -43,9 +43,9 @@ public:
                     {"type", "integer"},
                     {"description", "Optional timeout in seconds. Default is 300."}
                 }},
-                {"async", {
-                    {"type", "boolean"},
-                    {"description", "Optional. If true, runs the command in the background. Default is false."}
+                {"wait_sec", {
+                    {"type", "integer"},
+                    {"description", "Optional. Seconds to wait for completion before returning a background task ID (0 = immediate background, max 120). Defaults to 30s in TUI or 90s over MCP."}
                 }},
                 {"force", {
                     {"type", "boolean"},

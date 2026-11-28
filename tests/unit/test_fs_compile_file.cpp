@@ -49,7 +49,7 @@ int main()
 
 		// 1. Success case: compile src/main.cpp (sync)
 		{
-			std::string args = R"({"path": "src/main.cpp", "async": false})";
+			std::string args = R"({"path": "src/main.cpp"})";
 			std::string res = registry.execute_tool("fs_compile_file", args, ctx);
 			std::cout << "Compile file sync result: " << res << std::endl;
 			assert(!res.empty());
@@ -58,9 +58,9 @@ int main()
 
 		// 2. Stage 1 validation failure: reject unexpected properties (based on review recommendations)
 		{
-			std::string args = R"({"path": "src/main.cpp", "async": false, "unexpected_arg": 123})";
+			std::string args = R"({"path": "src/main.cpp", "unexpected_arg": 123})";
 			auto prep = registry.prepare_tool("fs_compile_file", args, ctx);
-			assert(prep.tool == nullptr); // This will fail initially as expected
+			assert(prep.tool == nullptr);
 			assert(!prep.error_message.empty());
 		}
 
@@ -71,20 +71,23 @@ int main()
 			assert(!prep.error_message.empty());
 		}
 
-		// 4. Success case: compile file (async)
+		// 4. Success case: compile file (background via wait_sec=0)
 		{
-			std::string args = R"({"path": "src/main.cpp", "async": true})";
+			std::string args = R"({"path": "src/main.cpp", "wait_sec": 0})";
 			std::string res = registry.execute_tool("fs_compile_file", args, ctx);
 			std::cout << "Compile file async result: " << res << std::endl;
 			assert(res.find("background") != std::string::npos);
+			assert(res.find("manage_task") != std::string::npos);
+			assert(res.find("notified automatically") != std::string::npos);
 
-			// Now wait for the detached thread to run and update the agent
+			// Wait for the background worker to complete and notify the agent
 			bool found_msg = false;
 			for (int i = 0; i < 100; ++i) {
-				std::this_thread::sleep_for(std::chrono::milliseconds(100));
+				std::this_thread::sleep_for(std::chrono::milliseconds(50));
 				auto conv = agent->get_conversation();
 				for (const auto &msg : conv) {
-					if (msg.role == "system" && (msg.content.find("successfully") != std::string::npos || msg.content.find("with errors") != std::string::npos)) {
+					if (msg.role == "system" &&
+					    (msg.content.find("completed") != std::string::npos || msg.content.find("failed") != std::string::npos)) {
 						found_msg = true;
 						std::cout << "Found expected async message: " << msg.content << std::endl;
 						break;

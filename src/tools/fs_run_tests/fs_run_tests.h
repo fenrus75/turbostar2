@@ -14,7 +14,7 @@ class fs_run_tests_tool : public agentlib::llm_tool
 {
       public:
 	fs_run_tests_tool(std::vector<std::string> test_names = {}, int timeout = 300, std::string verbose = "auto",
-			  std::string build_dir = "");
+			  std::string build_dir = "", int wait_sec = -1);
 
 	std::shared_ptr<agentlib::agent_interaction> get_interaction() const override;
 	bool validate_runtime(const agentlib::tool_context &ctx, std::string &out_error) const override;
@@ -45,6 +45,7 @@ class fs_run_tests_tool : public agentlib::llm_tool
 	int timeout_;
 	std::string verbose_{"auto"};
 	std::string build_dir_{""};
+	int wait_sec_{-1};
 };
 
 class fs_run_tests_validator : public agentlib::tool_validator
@@ -80,7 +81,12 @@ class fs_run_tests_validator : public agentlib::tool_validator
 			  {"build_dir",
 			   {{"type", "string"},
 			    {"description", "Optional build directory path relative to project root (e.g. 'build' or 'build-asan'). "
-					    "Defaults to the configured project build directory."}}}}}};
+					    "Defaults to the configured project build directory."}}},
+			  {"wait_sec",
+			   {{"type", "integer"},
+			    {"description",
+			     "Optional. Seconds to wait for completion before returning a background task ID (0 = immediate background, "
+			     "max 120). Defaults to 30s in TUI or 90s over MCP."}}}}}};
 	}
 
 	std::unordered_map<std::string, std::string> get_custom_parameter_aliases() const override
@@ -99,6 +105,7 @@ class fs_run_tests_validator : public agentlib::tool_validator
 	mutable int parsed_timeout_{300};
 	mutable std::string parsed_verbose_{"auto"};
 	mutable std::string parsed_build_dir_{""};
+	mutable int parsed_wait_sec_{-1};
 };
 
 } // namespace tools

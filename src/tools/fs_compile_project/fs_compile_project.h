@@ -15,11 +15,11 @@ namespace tools
 
 struct fs_compile_project_args {
 	bool clean{false};
-	bool async{false};
+	int wait_sec{-1};
 	int timeout{600};
 	std::string build_dir{};
 };
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(fs_compile_project_args, clean, async, timeout, build_dir);
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(fs_compile_project_args, clean, wait_sec, timeout, build_dir);
 
 class fs_compile_project_tool : public agentlib::llm_tool
 {
@@ -45,7 +45,7 @@ class fs_compile_project_validator : public agentlib::tool_validator
 	std::string get_description() const override
 	{
 		return "Compiles the entire project and returns raw console output. Populates the workspace error list. Supports clean "
-		       "rebuilds and background execution via the async flag.";
+		       "rebuilds and automatic backgrounding via wait_sec (use manage_task to check progress or wait).";
 	}
 
 	nlohmann::json get_parameters_schema() const override
@@ -56,8 +56,11 @@ class fs_compile_project_validator : public agentlib::tool_validator
 			   {{"type", "boolean"},
 			    {"description",
 			     "Optional. If true, forces a completely clean rebuild before compiling to clear out stale artifacts."}}},
-			  {"async",
-			   {{"type", "boolean"}, {"description", "Optional. If true, starts the project compilation in the background."}}},
+			  {"wait_sec",
+			   {{"type", "integer"},
+			    {"description",
+			     "Optional. Seconds to wait for completion before returning a background task ID (0 = immediate background, "
+			     "max 120). Defaults to 30s in TUI or 90s over MCP."}}},
 			  {"timeout", {{"type", "integer"}, {"description", "Optional timeout in seconds. Default is 600."}}},
 			  {"build_dir",
 			   {{"type", "string"},
@@ -76,6 +79,10 @@ class fs_compile_project_validator : public agentlib::tool_validator
 	{
 		try {
 			args_ = untrusted_args.get<fs_compile_project_args>();
+			args_.timeout = std::clamp<int>(args_.timeout, 1, 3600);
+			if (untrusted_args.contains("wait_sec")) {
+				args_.wait_sec = std::clamp<int>(args_.wait_sec, 0, 120);
+			}
 			if (!args_.build_dir.empty()) {
 				std::string untrusted_build_dir = args_.build_dir;
 				std::string safe_build_dir;

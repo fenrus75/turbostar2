@@ -32,10 +32,10 @@ bool run_shell_command_validator::validate_args_impl(const nlohmann::json& args,
         return false;
     }
 
-    if (args.contains("async") && args["async"].is_boolean()) {
-        parsed_args_.is_async = args["async"].get<bool>();
+    if (args.contains("wait_sec") && args["wait_sec"].is_number_integer()) {
+        parsed_args_.wait_sec = std::clamp<int>(args["wait_sec"].get<int>(), 0, 120);
     } else {
-        parsed_args_.is_async = false;
+        parsed_args_.wait_sec = -1;
     }
 
     if (args.contains("force") && args["force"].is_boolean()) {
@@ -84,7 +84,7 @@ std::vector<agentlib::tool_example> run_shell_command_validator::get_examples() 
 			"Asynchronous Background Shell Command Execution",
 			nlohmann::json{
 				{"command", "ninja -C build"},
-				{"async", true},
+				{"wait_sec", 0},
 				{"timeout", 300}
 			},
 			"Launches long-running build command in background task. Note: Always prefer built-in tools (fs_grep_files over grep, git_* over git CLI, system://project/testlist.md over ctest) for speed, efficiency, and user approval bypass."

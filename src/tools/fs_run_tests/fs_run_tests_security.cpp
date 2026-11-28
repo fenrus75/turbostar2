@@ -105,16 +105,27 @@ bool fs_run_tests_validator::validate_args_impl(const nlohmann::json &args, cons
 		}
 	}
 
+	int wait_sec = -1;
+	if (args.contains("wait_sec")) {
+		if (!args["wait_sec"].is_number_integer()) {
+			out_error = "Invalid 'wait_sec' parameter: must be an integer.";
+			return false;
+		}
+		wait_sec = std::clamp<int>(args["wait_sec"].get<int>(), 0, 120);
+	}
+
 	parsed_test_names_ = test_names;
 	parsed_timeout_ = timeout;
 	parsed_verbose_ = safe_verbose;
 	parsed_build_dir_ = safe_build_dir;
+	parsed_wait_sec_ = wait_sec;
 	return true;
 }
 
 std::unique_ptr<agentlib::llm_tool> fs_run_tests_validator::create_tool_impl(const nlohmann::json & /*args*/) const
 {
-	return std::make_unique<fs_run_tests_tool>(parsed_test_names_, parsed_timeout_, parsed_verbose_, parsed_build_dir_);
+	return std::make_unique<fs_run_tests_tool>(parsed_test_names_, parsed_timeout_, parsed_verbose_, parsed_build_dir_,
+						   parsed_wait_sec_);
 }
 
 std::vector<agentlib::tool_example> fs_run_tests_validator::get_examples() const

@@ -7,6 +7,7 @@
 #include <unordered_set>
 #include <vector>
 #include "agentlib/ai_agent.h"
+#include "agentlib/background_task_manager.h"
 #include "config_manager.h"
 #include "crashdump_manager.h"
 #include "fs_run_tests.h"
@@ -165,8 +166,10 @@ static std::string escape_ctest_regex(const std::string &name)
 	return out;
 }
 
-fs_run_tests_tool::fs_run_tests_tool(std::vector<std::string> test_names, int timeout, std::string verbose, std::string build_dir)
-    : test_names_(std::move(test_names)), timeout_(timeout), verbose_(std::move(verbose)), build_dir_(std::move(build_dir))
+fs_run_tests_tool::fs_run_tests_tool(std::vector<std::string> test_names, int timeout, std::string verbose, std::string build_dir,
+				     int wait_sec)
+    : test_names_(std::move(test_names)), timeout_(timeout), verbose_(std::move(verbose)), build_dir_(std::move(build_dir)),
+      wait_sec_(wait_sec)
 {
 	interaction_ = std::make_shared<agentlib::interaction_terminal>("Test Suite", "Running tests...");
 }
@@ -185,14 +188,6 @@ std::string fs_run_tests_tool::execute(agentlib::tool_context &ctx)
 {
 	if (ctx.doc_provider) {
 		ctx.doc_provider->save_all_documents();
-	}
-
-	terminal_command_runner runner(interaction_, ctx.trigger_ui_update);
-	runner.set_enable_crash_catcher(true);
-	runner.set_timeout(timeout_);
-	runner.set_project_dir(ctx.fs_security.get_working_directory().string());
-	if (config_manager::get_instance().is_run_outside_sandbox()) {
-		runner.set_bypass_sandbox(true);
 	}
 
 	std::string build_system = config_manager::get_instance().get_build_system();
@@ -283,66 +278,121 @@ std::string fs_run_tests_tool::execute(agentlib::tool_context &ctx)
 		       ". Read system://project/testlist.md to discover valid test names.\n";
 	}
 
-	size_t crashes_before = crashdump_manager::get_instance().get_crashdumps().size();
-	runner.execute(cmd);
-
-	std::string output = runner.get_final_output();
-	runner.get_new_crashdumps(); // Trigger refresh in the runner to update the manager
-	size_t crashes_after = crashdump_manager::get_instance().get_crashdumps().size();
-
-	// Apply output filters to summarize/prune execution logs proactively. Skip pruning when we
-	// expanded a substring to multiple tests, so the full (unfiltered) output shows the agent
-	// exactly which tests were matched and ran.
-	std::vector<std::shared_ptr<output_filter>> filters;
-	int lines_removed = 0;
-	if (!did_substring_expand && verbose_ != "true") {
-		filters.push_back(std::make_shared<meson_test_filter>());
-		output = apply_output_filters(cmd, output, filters, &lines_removed);
-
-		if (lines_removed > 0 && ctx.active_agent) {
-			ctx.active_agent->increment_stat("test_lines_pruned", lines_removed);
-		}
+	std::string target_summary;
+	if (resolved.empty()) {
+		target_summary = "all tests";
+	} else if (resolved.size() == 1) {
+		target_summary = resolved.front();
+	} else {
+		target_summary = std::format("{} (+{} more)", resolved.front(), resolved.size() - 1);
 	}
 
-	if (crashes_after > crashes_before) {
-		output += crashdump_manager::format_crash_notification(crashes_after - crashes_before);
+	bool wait_is_default = (wait_sec_ < 0);
+	int wait_sec = wait_is_default ? ctx.default_wait_sec() : std::clamp(wait_sec_, 0, 120);
+	std::weak_ptr<agentlib::ai_agent> weak_agent;
+	if (ctx.active_agent) {
+		weak_agent = ctx.active_agent->shared_from_this();
 	}
+	std::string workspace_dir = ctx.fs_security.get_working_directory().string();
+	bool bypass_sandbox = config_manager::get_instance().is_run_outside_sandbox();
+	auto interaction = interaction_;
+	auto trigger_ui_update = ctx.trigger_ui_update;
+	int timeout = timeout_;
+	std::string verbose = verbose_;
 
-	// Cap output at 10,000 characters to protect context window
-	if (output.length() > 10000) {
-		output = output.substr(output.length() - 10000);
-		output = "\n...[output truncated due to length]...\n" + output;
-	}
+	auto task_res = agentlib::background_task_manager::get_instance().run_with_wait(
+	    "test", "fs_run_tests", target_summary, wait_sec, wait_is_default, ctx,
+	    [cmd, workspace_dir, bypass_sandbox, interaction, trigger_ui_update, timeout, verbose, did_substring_expand, weak_agent,
+	     res](agentlib::background_task_handle &handle, std::string &out_result, std::string &out_summary) -> bool {
+		    handle.set_stage("Running tests");
+		    terminal_command_runner runner(interaction, trigger_ui_update);
+		    runner.set_enable_crash_catcher(true);
+		    runner.set_timeout(timeout);
+		    runner.set_project_dir(workspace_dir);
+		    if (bypass_sandbox) {
+			    runner.set_bypass_sandbox(true);
+		    }
+		    runner.set_cancel_check([&handle]() { return handle.is_cancelled(); });
+		    runner.set_line_callback([&handle](std::string_view line) {
+			    int cur = 0;
+			    int tot = 0;
+			    std::string stage;
+			    if (parse_ninja_progress_line(line, cur, tot, stage)) {
+				    handle.set_progress(cur, tot, std::format("Build: {}", stage));
+			    } else if (parse_test_progress_line(line, cur, tot, stage)) {
+				    handle.set_progress(cur, tot, stage);
+			    }
+		    });
 
-	std::string notes_prefix;
-	for (const auto &note : res.auto_matched_notes) {
-		notes_prefix += note + "\n";
-	}
-	if (!notes_prefix.empty()) {
-		notes_prefix += "\n";
-	}
+		    size_t crashes_before = crashdump_manager::get_instance().get_crashdumps().size();
+		    int exit_code = runner.execute(cmd);
 
-	std::string unresolved_suffix;
-	if (!res.unresolved_queries.empty()) {
-		std::string names;
-		for (size_t i = 0; i < res.unresolved_queries.size(); ++i) {
-			if (i > 0)
-				names += ", ";
-			names += "'" + res.unresolved_queries[i] + "'";
-		}
-		unresolved_suffix =
-		    "\nWarning: The following requested test name(s) did not match any available test and were not run: " + names + ".\n";
-		if (!res.suggestions.empty()) {
-			unresolved_suffix += "Did you mean one of these?\n";
-			for (const auto &s : res.suggestions) {
-				unresolved_suffix += std::format("  - {}\n", s);
-			}
-		}
-		unresolved_suffix += "Read system://project/testlist.md to discover valid test names.\n";
-	}
+		    std::string output = runner.get_final_output();
+		    runner.get_new_crashdumps(); // Trigger refresh in the runner to update the manager
+		    size_t crashes_after = crashdump_manager::get_instance().get_crashdumps().size();
 
-	return fs_utils::wrap_prompt_untrusted_data_tag("fs_run_tests_result",
-							notes_prefix + "```bash\n$ " + cmd + "\n" + output + "\n```" + unresolved_suffix);
+		    // Apply output filters to summarize/prune execution logs proactively. Skip pruning when we
+		    // expanded a substring to multiple tests, so the full (unfiltered) output shows the agent
+		    // exactly which tests were matched and ran.
+		    std::vector<std::shared_ptr<output_filter>> filters;
+		    int lines_removed = 0;
+		    if (!did_substring_expand && verbose != "true") {
+			    filters.push_back(std::make_shared<meson_test_filter>());
+			    output = apply_output_filters(cmd, output, filters, &lines_removed);
+
+			    if (lines_removed > 0) {
+				    if (auto agent = weak_agent.lock()) {
+					    agent->increment_stat("test_lines_pruned", lines_removed);
+				    }
+			    }
+		    }
+
+		    if (crashes_after > crashes_before) {
+			    output += crashdump_manager::format_crash_notification(crashes_after - crashes_before);
+		    }
+
+		    // Cap output at 10,000 characters to protect context window
+		    if (output.length() > 10000) {
+			    output = output.substr(output.length() - 10000);
+			    output = "\n...[output truncated due to length]...\n" + output;
+		    }
+
+		    std::string notes_prefix;
+		    for (const auto &note : res.auto_matched_notes) {
+			    notes_prefix += note + "\n";
+		    }
+		    if (!notes_prefix.empty()) {
+			    notes_prefix += "\n";
+		    }
+
+		    std::string unresolved_suffix;
+		    if (!res.unresolved_queries.empty()) {
+			    std::string names;
+			    for (size_t i = 0; i < res.unresolved_queries.size(); ++i) {
+				    if (i > 0)
+					    names += ", ";
+				    names += "'" + res.unresolved_queries[i] + "'";
+			    }
+			    unresolved_suffix = "\nWarning: The following requested test name(s) did not match any available test and "
+						"were not run: " +
+						names + ".\n";
+			    if (!res.suggestions.empty()) {
+				    unresolved_suffix += "Did you mean one of these?\n";
+				    for (const auto &s : res.suggestions) {
+					    unresolved_suffix += std::format("  - {}\n", s);
+				    }
+			    }
+			    unresolved_suffix += "Read system://project/testlist.md to discover valid test names.\n";
+		    }
+
+		    out_result = fs_utils::wrap_prompt_untrusted_data_tag(
+			"fs_run_tests_result",
+			std::format("{}```bash\n$ {}\n{}\n```{}", notes_prefix, cmd, output, unresolved_suffix));
+		    out_summary = (exit_code == 0) ? "Tests passed" : std::format("Tests failed (exit {})", exit_code);
+		    return exit_code == 0;
+	    });
+
+	return task_res.completed ? task_res.output : task_res.status_text;
 }
 
 } // namespace tools

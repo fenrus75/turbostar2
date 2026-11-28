@@ -9,10 +9,10 @@ namespace tools {
 
 struct fs_compile_file_args {
     std::string path;
-    bool async{false};
+    int wait_sec{-1};
     int timeout{600};
 };
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(fs_compile_file_args, path, async, timeout);
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(fs_compile_file_args, path, wait_sec, timeout);
 
 class fs_compile_file_tool : public agentlib::llm_tool {
 public:
@@ -41,9 +41,9 @@ public:
                     {"type", "string"},
                     {"description", "The path to the file to compile, relative to the project root."}
                 }},
-                {"async", {
-                    {"type", "boolean"},
-                    {"description", "Optional. If true, starts the compilation in the background."}
+                {"wait_sec", {
+                    {"type", "integer"},
+                    {"description", "Optional. Seconds to wait for completion before returning a background task ID (0 = immediate background, max 120). Defaults to 30s in TUI or 90s over MCP."}
                 }},
                 {"timeout", {
                     {"type", "integer"},

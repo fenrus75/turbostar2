@@ -1,14 +1,90 @@
 #pragma once
 
-#include "../command_runner.h"
 #include "../agentlib/interactions/terminal.h"
+#include "../command_runner.h"
 #include "../utf8.h"
+#include <cctype>
+#include <charconv>
 #include <deque>
-#include <string>
 #include <functional>
 #include <memory>
+#include <string>
+#include <string_view>
 
 namespace tools {
+
+// Parses Ninja progress lines of the form "[123/456] Compiling ..." into (current, total, stage).
+inline bool parse_ninja_progress_line(std::string_view line, int &out_current, int &out_total, std::string &out_stage)
+{
+    while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) {
+        line.remove_prefix(1);
+    }
+    if (line.size() < 5 || line.front() != '[') {
+        return false;
+    }
+    size_t slash = line.find('/', 1);
+    size_t close = (slash != std::string_view::npos) ? line.find(']', slash + 1) : std::string_view::npos;
+    if (slash == std::string_view::npos || close == std::string_view::npos) {
+        return false;
+    }
+    int cur = 0;
+    int tot = 0;
+    auto r1 = std::from_chars(line.data() + 1, line.data() + slash, cur);
+    auto r2 = std::from_chars(line.data() + slash + 1, line.data() + close, tot);
+    if (r1.ec != std::errc{} || r1.ptr != line.data() + slash ||
+        r2.ec != std::errc{} || r2.ptr != line.data() + close || tot <= 0 || cur < 0) {
+        return false;
+    }
+    out_current = cur;
+    out_total = tot;
+    std::string_view rest = line.substr(close + 1);
+    while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t')) {
+        rest.remove_prefix(1);
+    }
+    if (rest.size() > 64) {
+        rest = rest.substr(0, 64);
+    }
+    out_stage = std::string(rest);
+    return true;
+}
+
+// Parses Meson/CTest progress lines of the form " 1/12 unit_foo OK 0.12s" into (current, total, stage).
+inline bool parse_test_progress_line(std::string_view line, int &out_current, int &out_total, std::string &out_stage)
+{
+    while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) {
+        line.remove_prefix(1);
+    }
+    if (line.empty() || !std::isdigit(static_cast<unsigned char>(line.front()))) {
+        return false;
+    }
+    size_t slash = line.find('/');
+    if (slash == std::string_view::npos || slash == 0) {
+        return false;
+    }
+    size_t space = line.find(' ', slash + 1);
+    if (space == std::string_view::npos) {
+        return false;
+    }
+    int cur = 0;
+    int tot = 0;
+    auto r1 = std::from_chars(line.data(), line.data() + slash, cur);
+    auto r2 = std::from_chars(line.data() + slash + 1, line.data() + space, tot);
+    if (r1.ec != std::errc{} || r1.ptr != line.data() + slash ||
+        r2.ec != std::errc{} || r2.ptr != line.data() + space || tot <= 0 || cur < 0 || cur > tot) {
+        return false;
+    }
+    out_current = cur;
+    out_total = tot;
+    std::string_view rest = line.substr(space + 1);
+    while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t')) {
+        rest.remove_prefix(1);
+    }
+    if (rest.size() > 64) {
+        rest = rest.substr(0, 64);
+    }
+    out_stage = std::string(rest);
+    return true;
+}
 
 class terminal_parser {
 public:
@@ -90,9 +166,15 @@ public:
     }
 
     std::string get_final_output() const { return utf8::sanitize(parser_.get_full_output()); }
-    
+
+    void set_line_callback(std::function<void(std::string_view)> cb) { line_callback_ = std::move(cb); }
+    void set_cancel_check(std::function<bool()> is_cancelled) { cancel_check_ = std::move(is_cancelled); }
+
 protected:
     bool should_continue() const override {
+        if (cancel_check_ && cancel_check_()) {
+            return false;
+        }
         // Periodically trigger UI updates to keep animations active during execution
         auto now = std::chrono::steady_clock::now();
         if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_ui_update_time_).count() > 250) {
@@ -106,6 +188,20 @@ protected:
 
     void on_output_chunk(const std::string& chunk) override {
         parser_.process_chunk(chunk);
+        if (line_callback_) {
+            for (char c : chunk) {
+                if (c == '\n' || c == '\r') {
+                    if (!progress_line_buf_.empty()) {
+                        line_callback_(progress_line_buf_);
+                        progress_line_buf_.clear();
+                    }
+                } else {
+                    if (progress_line_buf_.size() < 256) {
+                        progress_line_buf_ += c;
+                    }
+                }
+            }
+        }
         if (interaction_) {
             interaction_->set_text(parser_.get_display_text());
             if (trigger_update_) trigger_update_();
@@ -117,6 +213,9 @@ private:
     terminal_parser parser_;
     std::shared_ptr<agentlib::interaction_terminal> interaction_;
     std::function<void()> trigger_update_;
+    std::function<void(std::string_view)> line_callback_;
+    std::function<bool()> cancel_check_;
+    std::string progress_line_buf_;
     mutable std::chrono::time_point<std::chrono::steady_clock> last_ui_update_time_;
 };
 
