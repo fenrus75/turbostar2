@@ -83,20 +83,19 @@ Timing closure works best when combining the structural view with the post-routi
   Measures LUT levels between flip-flops (`In->Reg`, `Reg->Reg`, `Reg->Out`, `In->Out`) to reveal the underlying architectural cause of long combinational chains (`verilog_logic_depth(module="alu", top_k=3)`).
 - **Physical Place-and-Route Timing (`verilog_pnr_timing`)**:
   Runs multi-seed `nextpnr` to report post-routing $F_{\max}$, critical paths decomposed into logic vs. routing wire delay, and net fan-out (`verilog_pnr_timing(top_k=3)`).
+
+#### 4. Async Background Execution, Progress & Virtual Filesystem (`manage_task`, `system://`, `tmp://`)
+- **Bounded-Wait Auto-Backgrounding (`wait_sec`)**:
+  Long-running EDA tools (`verilog_simulate`, `verilog_formal`, `verilog_compile`, `verilog_pnr_timing`, `verilog_update_timing`) run asynchronously and auto-background if they exceed `wait_sec` (default 30s in native TUI / 90s over MCP; pass `wait_sec=0` to launch immediately and fan out multiple jobs such as compile + sim + formal in parallel).
+- **Tracking, Waiting & Cancelling (`manage_task`)**:
+  Use `manage_task()` (list active/recent tasks with live progress), `manage_task(action="wait_any")` (return as soon as any running task completes — ideal after parallel `wait_sec=0` launches), `manage_task(task_id="...", wait_sec=90)` (wait for a specific task), or `manage_task(action="cancel", task_id="...")` to stop a running job early.
+- **Virtual Filesystem Reports & Templates (`system://`, `tmp://`)**:
+  Full logs, formal/coverage reports, task outputs, and SystemVerilog templates live under `system://` and `tmp://` (e.g. `system://tasks/index.md`, `system://tasks/<id>.md`, `system://verilog/formal.md`, `system://verilog/coverage.md`, `system://verilog/formal_template_props.sv`, `system://verilog/formal_comb_template_props.sv`, `tmp://synthesis.log`) — read them with `fs_read_lines` / `fs_batch_read`, search them with `fs_grep_files`, or browse them with `fs_list_dir`.
 )";
 
 inline std::string get_verilog_mcp_instructions()
 {
-	return std::string(kVerilogWorkflowGuide) +
-	       "\n#### 4. Async Execution, Progress & Virtual Filesystem (`manage_task`, `system://`, `tmp://`)\n"
-	       "- All long-running EDA tools (`verilog_simulate`, `verilog_formal`, `verilog_compile`, `verilog_pnr_timing`, "
-	       "`verilog_update_timing`) auto-background after `wait_sec` (default 90s over MCP; pass `wait_sec=0` for immediate "
-	       "parallel fan-out). Use `manage_task(action=\"wait_any\")`, `manage_task(task_id=\"...\")`, or `manage_task()` to "
-	       "track live progress, wait for results, or cancel running jobs.\n"
-	       "- Full logs, formal/coverage reports, task outputs, and SystemVerilog templates live under `system://` and `tmp://` "
-	       "(e.g. `system://tasks/<id>.md`, `system://verilog/formal.md`, `system://verilog/coverage.md`, "
-	       "`system://verilog/formal_template_props.sv`, `tmp://synthesis.log`) — read them with `fs_read_lines` / `fs_batch_read`, "
-	       "search them with `fs_grep_files`, or browse them with `fs_list_dir`.\n";
+	return std::string(kVerilogWorkflowGuide);
 }
 
 inline void register_all_verilog_tools()
