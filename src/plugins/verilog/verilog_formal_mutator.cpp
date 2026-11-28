@@ -550,13 +550,19 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 	fs::create_directories(sim_dir, ec);
 
 	// 1. Build a single multiplexed mutated_<mod>.v from prepped.il using `mutate -ctrl mutsel 16 <k>`.
-	//    chformal -remove + opt_clean strips bound formal checker logic before write_verilog.
+	//    chformal -remove + deleting bound formal checker instances + opt_clean strips all formal
+	//    checker logic before write_verilog so Verilator never sees dangling `*_props` instances.
+	const auto formal_mods = verilog_module_scanner::discover_modules_in_files(cfg.formal_files);
 	fs::path mut_v = sim_dir / std::format("mutated_{}.v", cfg.module_name);
 	fs::path ys_file = sim_dir / "make_mut_sim.ys";
 	{
 		std::ofstream sf(ys_file, std::ios::binary | std::ios::trunc);
 		sf << std::format("read_rtlil {}\n", prepped_il.string());
 		sf << "chformal -remove\n";
+		for (const auto &fm : formal_mods) {
+			sf << std::format("delete */t:{}\n", fm.module_name);
+		}
+		sf << "delete */t:*_props\n";
 		for (size_t k = 0; k < survivor_indices.size(); ++k) {
 			const auto &cand = outcomes[survivor_indices[k]].candidate;
 			// Insert `-ctrl mutsel 16 <k+1>` right after `mutate `
@@ -669,8 +675,18 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 		fs::path sim_bin = obj_dir / "Vmut_tb";
 		if (!fs::is_regular_file(sim_bin, ec)) {
 			if (out_skip_reason.empty()) {
-				out_skip_reason = std::format("Verilator compile skipped for '{}' (port/parameter mismatch with write_verilog)",
-				                              fs::path(cfg.testbench_files[tb_idx]).filename().string());
+				std::string first_err = extract_first_matching_line(vout, "%Error");
+				if (first_err.size() > 140) {
+					first_err.resize(140);
+				}
+				if (!first_err.empty()) {
+					out_skip_reason = std::format("Verilator compile skipped for '{}' ({})",
+					                              fs::path(cfg.testbench_files[tb_idx]).filename().string(),
+					                              first_err);
+				} else {
+					out_skip_reason = std::format("Verilator compile skipped for '{}' (port/parameter mismatch with write_verilog)",
+					                              fs::path(cfg.testbench_files[tb_idx]).filename().string());
+				}
 			}
 			continue;
 		}
