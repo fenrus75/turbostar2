@@ -39,6 +39,7 @@ The `verilog` plugin (`src/plugins/verilog/`) and standalone CLI (`turbostar-ver
 
 - **Unified Bounded-Wait Async Execution (`wait_sec`, `manage_task`)**:
   - All long-running EDA tools (`verilog_simulate`, `verilog_formal`, `verilog_pnr_timing`, `verilog_update_timing`, `verilog_compile`) execute through `agentlib::background_task_manager` (`docs/design-async-task.md`).
+  - Supports native Yosys mutation coverage (`verilog_formal_mutator`) via `mode="mutate"` (unbiased per-module Formal%/Combined% coverage overview) and `mode="gaps"` (early-stopping top-K deduplicated non-equivalent blind spots with RTL snippets), combining `sby` BMC+cover screening, compile-once Verilator `+MUTSEL` screening (assertion failures + VCD/stdout diffs), and lazy `miter -equiv` filtering on survivors, with full reports persisted at `system://verilog/formal_mutation.md`.
   - Default wait windows are environment-aware (`30s` in native TUI, `90s` over MCP, inline synchronous in `turbostar-verilog` CLI), with `wait_sec=0` enabling immediate parallel fan-out, live `current/total` progress reporting, cooperative cancellation between testbenches/modules/seeds, and full results persisted under `system://tasks/<task_id>.md`.
 
 ---

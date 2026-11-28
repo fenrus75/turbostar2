@@ -643,18 +643,28 @@ int main(int argc, char **argv)
 	sub_sim->add_flag("--no-formal", sim_no_formal, "Exclude formal/*.sv property bind files from Verilator simulation");
 
 	// Subcommand: formal (verilog_formal)
-	auto *sub_formal = app.add_subcommand("formal", "Run SymbiYosys (sby) formal verification on formal/*_props.sv bindings");
+	auto *sub_formal = app.add_subcommand("formal", "Run SymbiYosys (sby) formal verification or mutation coverage (mutate / gaps)");
 	sub_formal->fallthrough();
-	std::string frm_module, frm_mode, frm_solver;
+	std::string frm_pos1, frm_module, frm_mode, frm_solver;
 	int frm_depth = 0;
 	int frm_timeout = 0;
+	int frm_mutations = 0;
+	int frm_max_findings = 0;
+	int frm_seed = 1;
+	bool frm_seed_set = false;
+	bool frm_skip_sim = false;
 	std::vector<std::string> frm_params;
 	bool frm_verbose = false;
-	sub_formal->add_option("module,-m,--module", frm_module, "Target RTL module name (default: all modules with formal/*_props.sv bindings)");
-	sub_formal->add_option("--mode", frm_mode, "Formal mode: bmc, prove, cover, prove+cover, bmc+cover, or all (default: all = prove+cover)");
+	sub_formal->add_option("target", frm_pos1, "Optional shorthand mode ('mutate' or 'gaps') or target RTL module name");
+	sub_formal->add_option("-m,--module", frm_module, "Target RTL module name (default: all modules with formal/*_props.sv bindings)");
+	sub_formal->add_option("--mode", frm_mode, "Formal mode: bmc, prove, cover, prove+cover, bmc+cover, all (default), mutate, or gaps");
 	sub_formal->add_option("--depth", frm_depth, "Maximum step depth for BMC, prove, and cover tasks (default: 20)");
 	sub_formal->add_option("--solver", frm_solver, "SMT solver: auto, bitwuzla, yices, or z3 (default: auto)");
-	sub_formal->add_option("--timeout", frm_timeout, "Timeout in seconds per module (default: 60)");
+	sub_formal->add_option("--timeout", frm_timeout, "Timeout in seconds per module (default: 600)");
+	sub_formal->add_option("--mutations", frm_mutations, "Mutation sample budget for mutate/gaps mode (1..500)");
+	sub_formal->add_option("--max-findings", frm_max_findings, "Target distinct gaps before early-stopping in gaps mode (default: 5)");
+	auto *opt_frm_seed = sub_formal->add_option("--seed", frm_seed, "PRNG seed for yosys mutate -list (default: 1)");
+	sub_formal->add_flag("--skip-sim", frm_skip_sim, "Skip Verilator testbench screening in mutate/gaps mode (formal-only audit)");
 	sub_formal->add_option("-P,--param", frm_params, "Override top-module Verilog parameter(s) as KEY=VAL (repeatable or comma-separated)");
 	sub_formal->add_flag("-v,--verbose", frm_verbose, "Print all passing coverpoint tables inline (default collapses passing coverpoints)");
 
@@ -1091,11 +1101,23 @@ int main(int argc, char **argv)
 
 	if (*sub_formal) {
 		nlohmann::json j = nlohmann::json::object();
+		if (!frm_pos1.empty()) {
+			if (frm_mode.empty() && (frm_pos1 == "mutate" || frm_pos1 == "gaps")) {
+				frm_mode = frm_pos1;
+			} else if (frm_module.empty()) {
+				frm_module = frm_pos1;
+			}
+		}
 		if (!frm_module.empty()) j["module"] = frm_module;
 		if (!frm_mode.empty()) j["mode"] = frm_mode;
 		if (frm_depth > 0) j["depth"] = frm_depth;
 		if (!frm_solver.empty()) j["solver"] = frm_solver;
 		if (frm_timeout > 0) j["timeout_sec"] = frm_timeout;
+		if (frm_mutations > 0) j["mutations"] = frm_mutations;
+		if (frm_max_findings > 0) j["max_findings"] = frm_max_findings;
+		frm_seed_set = (opt_frm_seed->count() > 0);
+		if (frm_seed_set) j["seed"] = frm_seed;
+		if (frm_skip_sim) j["skip_sim"] = true;
 		if (!frm_params.empty()) {
 			nlohmann::json kv = nlohmann::json::object();
 			std::string kv_err;

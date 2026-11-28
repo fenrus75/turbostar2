@@ -647,6 +647,19 @@ system_vfs_provider::system_vfs_provider()
 		return ss.str();
 	});
 
+	// Dynamic Generator: system://verilog/formal_mutation.md
+	register_generator("verilog/formal_mutation.md", [](const std::string &) -> std::string {
+		std::filesystem::path mut_path =
+		    std::filesystem::path(fs_utils::get_project_tmp_dir()) / "verilog_formal_mutation.md";
+		std::ifstream in(mut_path, std::ios::binary);
+		if (!in.is_open()) {
+			return "(No Verilog formal mutation coverage report recorded yet. Run verilog_formal with mode='mutate' or mode='gaps'.)\n";
+		}
+		std::ostringstream ss;
+		ss << in.rdbuf();
+		return ss.str();
+	});
+
 	// Static Template: system://verilog/formal_template_props.sv
 	register_description("verilog/formal_template_props.sv",
 	                     "Annotated SystemVerilog formal property starter template (*_props.sv) for verilog_formal / SymbiYosys + Verilator.");

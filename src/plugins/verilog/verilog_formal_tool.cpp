@@ -17,6 +17,7 @@
 #include "mapped_file.h"
 #include "plugins/verilog/fpga_project_settings.h"
 #include "plugins/verilog/vcd_parser_cache.h"
+#include "plugins/verilog/verilog_formal_mutator.h"
 #include "plugins/verilog/verilog_module_scanner.h"
 
 namespace fs = std::filesystem;
@@ -1297,6 +1298,166 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 	std::vector<std::string> formal_files = verilog::verilog_module_scanner::find_formal_files(root_path);
 	auto discovered_mods = verilog::verilog_module_scanner::discover_modules_in_files(rtl_files);
 	auto bindings = discover_formal_bindings(formal_files);
+
+	// 2b. Native Yosys mutation coverage mode (`mode="mutate"` or `mode="gaps"`)
+	if (args_.mode == "mutate" || args_.mode == "gaps") {
+		const bool gaps_mode = (args_.mode == "gaps");
+		const bool use_slang_mut = yosys_supports_slang(sby_dir);
+		std::string yosys_bin = find_tool_with_prefix(sby_dir, "yosys");
+		if (yosys_bin.empty()) {
+			yosys_bin = fs_utils::find_executable("yosys");
+		}
+		std::string verilator_bin = fs_utils::find_executable("verilator");
+
+		std::map<std::string, std::string> mod_to_file_mut;
+		for (const auto &dm : discovered_mods) {
+			mod_to_file_mut[dm.module_name] = dm.source_file;
+		}
+
+		// Resolve target modules:
+		// - Explicit module: run on that module (even if it has no *_props.sv -> reports 0.0%)
+		// - Omitted + mode="mutate": overview across ALL discovered RTL modules
+		// - Omitted + mode="gaps": all modules with formal bindings (or all discovered if none)
+		std::vector<std::string> mut_targets;
+		if (!args_.requested_module.empty()) {
+			std::string resolved_mod =
+			    verilog::verilog_module_scanner::resolve_module_name(args_.requested_module, "", rtl_files);
+			mut_targets.push_back(resolved_mod.empty() ? args_.requested_module : resolved_mod);
+		} else if (!gaps_mode || bindings.empty()) {
+			for (const auto &dm : discovered_mods) {
+				if (std::find(mut_targets.begin(), mut_targets.end(), dm.module_name) == mut_targets.end()) {
+					mut_targets.push_back(dm.module_name);
+				}
+			}
+			for (const auto &[m, _] : bindings) {
+				if (std::find(mut_targets.begin(), mut_targets.end(), m) == mut_targets.end()) {
+					mut_targets.push_back(m);
+				}
+			}
+		} else {
+			for (const auto &[m, _] : bindings) {
+				mut_targets.push_back(m);
+			}
+		}
+
+		if (mut_targets.empty()) {
+			set_failure(ctx, "No RTL modules found for mutation analysis");
+			return "Error: No synthesizable SystemVerilog/Verilog modules found in project.";
+		}
+
+		std::vector<verilog::testbench_entry> configured_tbs;
+		std::string tb_cfg_path, tb_err;
+		verilog::fpga_project_settings::load_testbenches(project_root, configured_tbs, tb_cfg_path, tb_err);
+
+		const int default_muts = gaps_mode ? 60 : (mut_targets.size() > 1 ? 20 : 40);
+		const int mut_budget = args_.mutations.value_or(default_muts);
+
+		std::vector<verilog::module_mutation_report> reports;
+		reports.reserve(mut_targets.size());
+
+		for (size_t mi = 0; mi < mut_targets.size(); ++mi) {
+			if (handle.is_cancelled()) {
+				break;
+			}
+			const std::string &mod = mut_targets[mi];
+			verilog::mutation_run_config mcfg;
+			mcfg.project_root = root_path.string();
+			mcfg.module_name = mod;
+			mcfg.parameters = args_.parameters;
+			mcfg.sby_bin = sby_bin;
+			mcfg.yosys_bin = yosys_bin;
+			mcfg.verilator_bin = verilator_bin;
+			mcfg.use_slang = use_slang_mut;
+			mcfg.max_mutations = mut_budget;
+			mcfg.seed = args_.seed;
+			mcfg.skip_sim = args_.skip_sim;
+			mcfg.gaps_mode = gaps_mode;
+			mcfg.max_findings = args_.max_findings;
+
+			if (auto bit = bindings.find(mod); bit != bindings.end()) {
+				mcfg.formal_files = bit->second;
+			}
+
+			// Scope transitive RTL dependencies for this module
+			std::vector<std::string> hier =
+			    verilog::verilog_module_scanner::discover_submodule_hierarchy(mod, rtl_files);
+			std::set<std::string> needed_mods(hier.begin(), hier.end());
+			needed_mods.insert(mod);
+			std::vector<std::string> mod_rtl;
+			std::set<std::string> seen_rtl;
+			for (const auto &dm : discovered_mods) {
+				if (needed_mods.contains(dm.module_name) && seen_rtl.insert(dm.source_file).second) {
+					mod_rtl.push_back(dm.source_file);
+				}
+			}
+			if (mod_rtl.empty()) {
+				mod_rtl = rtl_files;
+			}
+			mcfg.rtl_files = std::move(mod_rtl);
+
+			// Attach matching testbenches for Stage 3 simulation screening
+			for (const auto &tb : configured_tbs) {
+				if (std::find(tb.modules.begin(), tb.modules.end(), mod) != tb.modules.end()) {
+					fs::path tb_abs = fs::path(tb.testbench).is_absolute()
+					                      ? fs::path(tb.testbench)
+					                      : (root_path / tb.testbench);
+					if (fs::is_regular_file(tb_abs, ec)) {
+						mcfg.testbench_files.push_back(tb_abs.string());
+					}
+					ec.clear();
+				}
+			}
+
+			// Apply per-module // formal: pragmas (depth, solver)
+			int mod_depth = args_.depth;
+			bool depth_from_pragma = false;
+			int mod_timeout = args_.timeout_sec;
+			std::string mod_solver_req = args_.solver;
+			std::string mod_mode_unused = "all";
+			if (!mcfg.formal_files.empty()) {
+				formal_pragma_config pragma = parse_formal_pragmas(mcfg.formal_files);
+				resolve_module_formal_config(args_, pragma, mod_depth, depth_from_pragma, mod_timeout,
+				                             mod_solver_req, mod_mode_unused);
+			}
+			mcfg.formal_depth = mod_depth;
+			std::string resolved_mod_solver = detect_smt_solver(sby_dir, mod_solver_req);
+			mcfg.solver = resolved_mod_solver.empty() ? solver : resolved_mod_solver;
+			mcfg.per_mutant_timeout_sec = std::clamp(mod_timeout / 4, 15, 120);
+
+			reports.push_back(verilog::verilog_formal_mutator::run_module(mcfg, handle));
+		}
+
+		// Persist full report to <project_tmp>/verilog_formal_mutation.md for system://verilog/formal_mutation.md
+		std::string full_vfs = verilog::verilog_formal_mutator::format_full_vfs_report(reports, root_path.string());
+		{
+			fs::path vfs_out = fs::path(fs_utils::get_project_tmp_dir()) / "verilog_formal_mutation.md";
+			fs::create_directories(vfs_out.parent_path(), ec);
+			std::ofstream ofs(vfs_out, std::ios::binary | std::ios::trunc);
+			if (ofs) {
+				ofs << full_vfs;
+			}
+		}
+
+		std::ostringstream inline_out;
+		if (gaps_mode) {
+			for (const auto &r : reports) {
+				inline_out << verilog::verilog_formal_mutator::format_gaps_markdown(
+				    r, root_path.string(), static_cast<size_t>(args_.max_findings))
+				           << "\n";
+			}
+		} else if (reports.size() == 1) {
+			inline_out << verilog::verilog_formal_mutator::format_overview_markdown(reports) << "\n"
+			           << verilog::verilog_formal_mutator::format_gaps_markdown(
+			                  reports.front(), root_path.string(), static_cast<size_t>(args_.max_findings));
+		} else {
+			inline_out << verilog::verilog_formal_mutator::format_overview_markdown(reports);
+		}
+
+		out_ok = true;
+		out_summary = std::format("Formal {} complete ({} module(s))", args_.mode, reports.size());
+		set_success(ctx, out_summary);
+		return inline_out.str();
+	}
 
 	if (formal_files.empty()) {
 		set_failure(ctx, "No formal/*.sv property files found");

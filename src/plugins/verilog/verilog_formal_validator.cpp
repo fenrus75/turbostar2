@@ -10,14 +10,16 @@ namespace tools
 
 std::string verilog_formal_validator::get_description() const
 {
-	return "Runs SymbiYosys (`sby`) formal verification (`bmc`, `prove`, `cover`, `prove+cover`, `bmc+cover`, or `all`) "
-	       "on SystemVerilog/Verilog modules using `bind`-based property files in `formal/*_props.sv`. Supports optional "
-	       "per-module `// formal: depth=N timeout=T solver=S mode=M` comment pragmas inside `formal/*_props.sv` "
+	return "Runs SymbiYosys (`sby`) formal verification (`bmc`, `prove`, `cover`, `prove+cover`, `bmc+cover`, `all`) "
+	       "and native Yosys mutation coverage (`mutate` for statistical Formal%/Combined% scores, `gaps` for "
+	       "early-stopping top-K actionable blind spots with RTL snippets) on SystemVerilog/Verilog modules using "
+	       "`bind`-based property files in `formal/*_props.sv`. Supports optional per-module "
+	       "`// formal: depth=N timeout=T solver=S mode=M` comment pragmas inside `formal/*_props.sv` "
 	       "(overridden by explicit tool arguments). Automatically resolves transitive submodules, stages `$readmem` data "
 	       "files, supports parameter overrides (`parameters`), auto-detects SMT solvers (`bitwuzla`, `yices`, `z3`), "
-	       "reports per-module timing, flags vacuity risks and unchecked output ports, expands failing/unreachable "
-	       "diagnostics inline (writing full coverpoint details to `system://verilog/formal.md`), and copies "
-	       "counterexample VCDs for immediate `vcd_wave` inspection.";
+	       "reports per-module timing, flags vacuity risks and unchecked output ports, writes full details to "
+	       "`system://verilog/formal.md` / `system://verilog/formal_mutation.md`, and copies counterexample VCDs for "
+	       "immediate `vcd_wave` inspection.";
 }
 
 nlohmann::json verilog_formal_validator::get_parameters_schema() const
@@ -31,8 +33,8 @@ nlohmann::json verilog_formal_validator::get_parameters_schema() const
 			}},
 			{"mode", {
 				{"type", "string"},
-				{"enum", {"bmc", "prove", "cover", "prove+cover", "bmc+cover", "all"}},
-				{"description", "Formal verification mode: 'bmc' (bounded model checking), 'prove' (k-induction unbounded proof + basecase), 'cover' (coverpoint reachability), 'prove+cover', 'bmc+cover', or 'all' (runs prove + cover; default: 'all')."}
+				{"enum", {"bmc", "prove", "cover", "prove+cover", "bmc+cover", "all", "mutate", "gaps"}},
+				{"description", "Formal mode: 'bmc' (bounded model checking), 'prove' (k-induction unbounded proof + basecase), 'cover' (coverpoint reachability), 'prove+cover', 'bmc+cover', 'all' (prove + cover; default), 'mutate' (statistical Formal%/Combined% mutation coverage), or 'gaps' (early-stopping top-K actionable formal/testbench blind spots)."}
 			}},
 			{"depth", {
 				{"type", "integer"},
@@ -58,6 +60,22 @@ nlohmann::json verilog_formal_validator::get_parameters_schema() const
 			{"verbose", {
 				{"type", "boolean"},
 				{"description", "When true, include all passing coverpoint tables inline. When false (default), only failing/unreachable coverpoints are expanded inline and the full report is written to `system://verilog/formal.md`."}
+			}},
+			{"mutations", {
+				{"type", "integer"},
+				{"description", "Mutation sample budget for mode='mutate' (default: 20/module project-wide, 40 single module) or cap for mode='gaps' (default: 60), range 1..500."}
+			}},
+			{"max_findings", {
+				{"type", "integer"},
+				{"description", "Target number of distinct non-equivalent verification gaps before early-stopping in mode='gaps' (default: 5, range 1..50)."}
+			}},
+			{"seed", {
+				{"type", "integer"},
+				{"description", "Deterministic PRNG seed for `yosys mutate -list` in mode='mutate'/'gaps' (default: 1)."}
+			}},
+			{"skip_sim", {
+				{"type", "boolean"},
+				{"description", "When true, skip Verilator testbench screening in mode='mutate'/'gaps' and audit formal properties only (default: false)."}
 			}}
 		}},
 		{"required", nlohmann::json::array()}
@@ -74,7 +92,10 @@ std::unordered_map<std::string, std::string> verilog_formal_validator::get_custo
 		{"timeout_seconds", "timeout_sec"},
 		{"Parameters", "parameters"},
 		{"chparam", "parameters"},
-		{"Verbose", "verbose"}
+		{"Verbose", "verbose"},
+		{"mutation_count", "mutations"},
+		{"top_k", "max_findings"},
+		{"findings", "max_findings"}
 	};
 }
 
@@ -99,8 +120,9 @@ bool verilog_formal_validator::validate_args_impl(const nlohmann::json &untruste
 		std::string untrusted_mode = untrusted_args["mode"].get<std::string>();
 		if (untrusted_mode != "bmc" && untrusted_mode != "prove" &&
 		    untrusted_mode != "cover" && untrusted_mode != "prove+cover" &&
-		    untrusted_mode != "bmc+cover" && untrusted_mode != "all") {
-			out_error = "Parameter 'mode' must be one of: 'bmc', 'prove', 'cover', 'prove+cover', 'bmc+cover', 'all'";
+		    untrusted_mode != "bmc+cover" && untrusted_mode != "all" &&
+		    untrusted_mode != "mutate" && untrusted_mode != "gaps") {
+			out_error = "Parameter 'mode' must be one of: 'bmc', 'prove', 'cover', 'prove+cover', 'bmc+cover', 'all', 'mutate', 'gaps'";
 			return false;
 		}
 		args_.mode = untrusted_mode;
@@ -163,6 +185,22 @@ bool verilog_formal_validator::validate_args_impl(const nlohmann::json &untruste
 
 	if (untrusted_args.contains("verbose") && untrusted_args["verbose"].is_boolean()) {
 		args_.verbose = untrusted_args["verbose"].get<bool>();
+	}
+
+	if (untrusted_args.contains("mutations") && untrusted_args["mutations"].is_number_integer()) {
+		args_.mutations = std::clamp(untrusted_args["mutations"].get<int>(), 1, 500);
+	}
+
+	if (untrusted_args.contains("max_findings") && untrusted_args["max_findings"].is_number_integer()) {
+		args_.max_findings = std::clamp(untrusted_args["max_findings"].get<int>(), 1, 50);
+	}
+
+	if (untrusted_args.contains("seed") && untrusted_args["seed"].is_number_integer()) {
+		args_.seed = untrusted_args["seed"].get<int>();
+	}
+
+	if (untrusted_args.contains("skip_sim") && untrusted_args["skip_sim"].is_boolean()) {
+		args_.skip_sim = untrusted_args["skip_sim"].get<bool>();
 	}
 
 	return true;

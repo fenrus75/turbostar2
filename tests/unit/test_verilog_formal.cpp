@@ -59,6 +59,10 @@ static void test_validator()
 	assert(v.validate_args(clamped, ctx, err));
 	assert(v.validate_args(nlohmann::json{{"timeout_seconds", 90}, {"wait_for_time", 45}}, ctx, err));
 
+	// Mutation coverage modes ('mutate' and 'gaps') and parameters validate cleanly
+	assert(v.validate_args(nlohmann::json{{"mode", "mutate"}, {"mutations", 25}, {"seed", 42}, {"skip_sim", true}}, ctx, err));
+	assert(v.validate_args(nlohmann::json{{"mode", "gaps"}, {"module", "alu8"}, {"max_findings", 5}, {"mutations", 60}}, ctx, err));
+
 	// Control characters in module name are rejected
 	nlohmann::json bad_mod = {{"module", "alu8\x1b[31m"}};
 	assert(!v.validate_args(bad_mod, ctx, err));

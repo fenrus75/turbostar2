@@ -15,7 +15,7 @@ namespace tools
 
 struct verilog_formal_args {
 	std::string requested_module;               // Optional target RTL module; if empty, runs all modules with formal/*_props.sv
-	std::string mode{"all"};                    // "bmc", "prove", "cover", "prove+cover", "bmc+cover", or "all" (prove + cover)
+	std::string mode{"all"};                    // "bmc", "prove", "cover", "prove+cover", "bmc+cover", "all", "mutate", or "gaps"
 	int depth{20};                              // BMC / prove / cover depth in steps
 	std::string solver{"auto"};                 // "auto", "bitwuzla", "yices", or "z3"
 	int timeout_sec{600};                       // Per-module SBY timeout in seconds (1..3600)
@@ -26,6 +26,10 @@ struct verilog_formal_args {
 	bool timeout_explicit{false};               // True when caller explicitly supplied 'timeout_sec' (overrides // formal: pragma)
 	std::map<std::string, std::string> parameters; // Optional Verilog parameter overrides (e.g. COUNTER_BITS=4)
 	bool verbose{false};                        // When true, inline all passing coverpoint tables (full report is always in system://verilog/formal.md)
+	std::optional<int> mutations;               // Optional mutation sample budget for mode="mutate" / "gaps" (1..500)
+	int max_findings{5};                        // Target distinct non-equivalent gaps before early-stopping in mode="gaps" (1..50)
+	int seed{1};                                // Deterministic PRNG seed for `yosys mutate -list`
+	bool skip_sim{false};                       // When true, skip Verilator testbench screening in mode="mutate"/"gaps"
 };
 
 // Optional per-module overrides parsed from `// formal: key=value ...` comment pragmas in formal/*_props.sv.
