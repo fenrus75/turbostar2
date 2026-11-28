@@ -37,6 +37,10 @@ The `verilog` plugin (`src/plugins/verilog/`) and standalone CLI (`turbostar-ver
   - Auto-detects `sby` (from `fpga.sby_path` in `turbostar.json` or `$PATH` with `~/` expansion), prefers Yosys `read_slang` when available so `bind` and SystemVerilog assertions compile cleanly, and auto-selects an available SMT solver (`bitwuzla` → `yices` → `z3`).
   - Default `mode="all"` runs `prove + cover` (unbounded k-induction + coverability) with per-module elapsed timing; collapses passing coverpoint tables inline while persisting the complete report to `system://verilog/formal.md`, emits an explicit **Vacuity Risk** warning if `bmc`/`prove` passes while any `cover()` is unreachable, displays `-->` ±2-line source context with failing step on assertion failures, and copies counterexample traces to `wave/formal_<module>_<task>.vcd` (pre-loaded into `vcd_parser_cache`) with a `vcd_wave(...)` / `turbostar-verilog vcd-wave` hint.
 
+- **Unified Bounded-Wait Async Execution (`wait_sec`, `manage_task`)**:
+  - All long-running EDA tools (`verilog_simulate`, `verilog_formal`, `verilog_pnr_timing`, `verilog_update_timing`, `verilog_compile`) execute through `agentlib::background_task_manager` (`docs/design-async-task.md`).
+  - Default wait windows are environment-aware (`30s` in native TUI, `90s` over MCP, inline synchronous in `turbostar-verilog` CLI), with `wait_sec=0` enabling immediate parallel fan-out, live `current/total` progress reporting, cooperative cancellation between testbenches/modules/seeds, and full results persisted under `system://tasks/<task_id>.md`.
+
 ---
 
 ## 3. Simulation Waveform Inspection (`vcd_*`)

@@ -218,12 +218,13 @@ When running as an MCP server (`turbomcp`), `tools/list` can advertise parameter
     *   `timeout` *(integer, optional)*: Optional execution timeout in seconds. Defaults to 300.
     *   `verbose` *(string or boolean, optional)*: Controls output verbosity. Accepts `"auto"` (default), `"true"` / `true`, or `"false"` / `false`. Error logs (`--print-errorlogs` / `--output-on-failure`) are always enabled so failing tests always surface their failure logs. Setting `true` additionally passes `-v` / `-V` to print full stdout/stderr even for passing tests.
     *   `build_dir` *(string, optional)*: Optional build directory path relative to project root (e.g. `"build"` or `"build-asan"`). Defaults to the configured project build directory. (Aliases: `build_directory`, `builddir`.)
+    *   `wait_sec` *(integer, optional)*: Seconds to wait for completion before auto-backgrounding (`0` = immediate background, max `120`). Defaults to `30s` in TUI or `90s` over MCP. Live Ninja build and Meson/CTest progress is reported via `manage_task`.
 
 ### `fs_compile_project`
-*   **Description:** Compiles the entire project and returns raw console output. Populates the workspace error list. Supports clean rebuilds and background execution via the async flag.
+*   **Description:** Compiles the entire project and returns raw console output. Populates the workspace error list. Supports clean rebuilds and bounded-wait auto-backgrounding via `wait_sec` (tracked via `manage_task` with live Ninja `[cur/tot]` progress).
 *   **Arguments:**
     *   `clean` *(boolean, optional)*: If true, forces a completely clean rebuild before compiling to clear out stale artifacts. Defaults to false.
-    *   `async` *(boolean, optional)*: If true, runs the compilation asynchronously in the background. Defaults to false.
+    *   `wait_sec` *(integer, optional)*: Seconds to wait for completion before returning a background task ID (`0` = immediate background, max `120`). Defaults to `30s` in TUI or `90s` over MCP.
     *   `timeout` *(integer, optional)*: Optional compilation timeout in seconds. Defaults to 600.
     *   `build_dir` *(string, optional)*: Optional build directory path relative to project root (e.g. `"build"` or `"build-asan"`). Defaults to the configured project build directory. (Aliases: `build_directory`, `builddir`.)
 
@@ -231,7 +232,8 @@ When running as an MCP server (`turbomcp`), `tools/list` can advertise parameter
 *   **Description:** Compiles a single file and returns the console output. Use this for fast compile and syntax feedback on a single file without running a full project build or link. NOTE: This does NOT link the project, so the binary is NOT updated; to rebuild/link the executable, use `fs_compile_project`.
 *   **Arguments:**
     *   `path` *(string, required)*: The path to the file to compile, relative to the project root.
-    *   `async` *(boolean, optional)*: If true, runs the compilation asynchronously in the background. Defaults to false.
+    *   `wait_sec` *(integer, optional)*: Seconds to wait for completion before returning a background task ID (`0` = immediate background, max `120`). Defaults to `30s` in TUI or `90s` over MCP.
+    *   `timeout` *(integer, optional)*: Optional timeout in seconds. Defaults to 600.
 
 ### `fs_compile_info`
 *   **Description:** Retrieves the exact compile command (from compile_commands.json), the last compile time, and any active build/LSP diagnostics for a specific file.
@@ -353,8 +355,15 @@ Tool discovery, skill discovery, and workspace diagnostic summaries are performe
 *   **Arguments:**
     *   `command` *(string, required)*: The exact shell command to execute.
     *   `timeout` *(integer, optional)*: Optional timeout in seconds. Default is 300.
-    *   `async` *(boolean, optional)*: Optional. If true, runs the command in the background. Default is false.
+    *   `wait_sec` *(integer, optional)*: Seconds to wait for completion after user approval before returning a background task ID (`0` = immediate background, max `120`). Defaults to `30s` in TUI or `90s` over MCP.
     *   `force` *(boolean, optional)*: Set to true ONLY if native specialized tools are genuinely insufficient and you require explicit user approval for a raw shell command.
+
+### `manage_task`
+*   **Description:** Lists, inspects, waits for, or cancels background tasks (and active `run_executable` sessions). Always includes a compact table of currently running/queued tasks. Full outputs of completed tasks are persisted at `system://tasks/<task_id>.md`, and the live task index is at `system://tasks/index.md`.
+*   **Arguments:**
+    *   `action` *(string, optional)*: `"list"` (default when `task_id` is omitted), `"status"` (default when `task_id` is provided), or `"cancel"` / `"kill"`.
+    *   `task_id` *(string, optional)*: Task ID to inspect, wait for, or cancel (e.g., `"sim-1"`, `"build-2"`, `"app-1001"`).
+    *   `wait_sec` *(integer, optional)*: Seconds to wait for `task_id` to finish (`0..120`). Defaults to `0` when `task_id` is omitted (instant snapshot), or `30s` (TUI) / `90s` (MCP) when `task_id` is provided.
 
 ---
 
@@ -614,9 +623,9 @@ These tools allow the agent to interact with the project's Git repository.
     *   `arguments` *(string, optional)*: Command line arguments to pass to the application. Aliased by `args`.
     *   `args` *(string, optional)*: Command line arguments to pass to the application. Alias for `arguments`.
     *   `debugger` *(boolean, optional)*: If true, starts the application with a split screen debugger (GDB/GDBServer). Defaults to false.
-    *   `wait_for_time` *(integer, optional)*: Optional time in seconds to wait for the application to finish or exit after starting. Defaults to 0 (async execution), or 5 if `output` is true and `wait_for_time` is omitted.
+    *   `wait_sec` *(integer, optional)*: Optional time in seconds to wait for the application to finish or exit after starting. Defaults to `0` (async execution, max `300`), or `5` if `output` is true and `wait_sec` is omitted. (Alias: `wait_for_time`.) Also registers `app-<id>` (and `gdb-<id>` in debugger mode) in `manage_task`.
     *   `collect_performance` *(boolean, optional)*: If true, enables CPU cycle performance profiling sampling via `LD_PRELOAD` during execution. Defaults to false.
-    *   `output` *(boolean, optional)*: Optional. If true, captures and returns the application output that results from running the executable. When true, waits up to `wait_for_time` seconds (defaulting to 5s if omitted) for the process to finish before returning. Defaults to false.
+    *   `output` *(boolean, optional)*: Optional. If true, captures and returns the application output that results from running the executable. When true, waits up to `wait_sec` seconds (defaulting to 5s if omitted) for the process to finish before returning. Defaults to false.
 
 ### `agent_get_profile_summary`
 *   **Description:** Returns top functions and source lines ranked by CPU cycle percentage from the active or specified performance profile run.
@@ -1033,6 +1042,7 @@ Tools in this family assist in digital ASIC and FPGA hardware engineering, simul
 *   **Arguments:**
     *   `path` *(string, optional)*: Directory path to scan for Verilog modules (defaults to `sv_path` from project settings, or auto-detected `sv/`, `rtl/`, `src/`).
     *   `target` *(string, optional)*: Synthesis target mode (`"Generic LUT4"`, `"Generic LUT6"`, `"Generic Gates"`, or `"iCE40"`). Defaults to project target architecture or `"Generic LUT4"`.
+    *   `wait_sec` *(integer, optional)*: Seconds to wait for completion before auto-backgrounding (`0` = immediate background, max `120`; defaults to `30s` TUI / `90s` MCP).
 ### `verilog_project_map` (Family: `verilog`)
 *   **Description:** Maps a Verilog/SystemVerilog project's module instantiation hierarchy, RTL/testbench subdirectories, and testbench coverage in one fast read-only pass (no Yosys/Verilator invocations). Ideal as the first step when exploring a project.
 *   **Arguments:**
@@ -1065,6 +1075,7 @@ Tools in this family assist in digital ASIC and FPGA hardware engineering, simul
     *   `collapse` *(boolean, optional)*: Whether to collapse noisy multi-hop carry chains and intermediate techmap routing hops into concise stages with logic/routing breakdown, fanout, and physical span (default: `true`).
     *   `verbose` / `show_segments` *(boolean, optional)*: When `true`, prints the full hop-by-hop segment list (cell type, input/output pins, tile coordinates, and intermediate nets) for each critical path in addition to the stage summary (default: `false`; aliases: `segments`, `detailed`, `full_path`).
     *   `show_code` *(integer or boolean, optional)*: Number of RTL source code lines to display per hop/endpoint: `1` (default, or `true`) shows a concise 1-line statement snippet inline, `>1` prints a multi-line code block of up to $N$ lines, and `0` (or `false`) disables code snippets (aliases: `code_lines`, `snippet_lines`, `include_code`).
+    *   `wait_sec` *(integer, optional)*: Seconds to wait for completion before auto-backgrounding (`0` = immediate background, max `120`; defaults to `30s` TUI / `90s` MCP).
 
 ### `verilog_simulate` (Family: `verilog`)
 *   **Description:** Compiles and runs one or more SystemVerilog/Verilog testbenches together with project RTL using Verilator (`--binary --timing --trace`), supporting module-targeted unit testing (`module`), optional bottom-up submodule testing (`hierarchical`), and test tier filtering (`level`: `'quick'`, `'comprehensive'`, `'extreme'`). Automatically stages relative `$readmemh`/`$readmemb` initialization files, detects `$dumpfile` VCD collisions across testbenches (renaming colliding outputs to `<tb_stem>.vcd` and warning the agent), preserves prior waveforms as `<stem>.previous.vcd` (and `<stem>.lastpass.vcd` on passing runs), automatically compares the new waveform against `.previous.vcd` and `.lastpass.vcd`, warms `vcd_parser_cache`, and returns simulation stdout along with pass/fail summaries and next-step `vcd_file_info`, `vcd_wave`, and `vcd_compare` commands.
@@ -1075,6 +1086,7 @@ Tools in this family assist in digital ASIC and FPGA hardware engineering, simul
     *   `level` *(string, optional)*: Cumulative test tier filter: `'quick'` runs only quick tests; `'comprehensive'` runs quick + comprehensive tests; `'extreme'` runs quick + comprehensive + extreme tests (default: `'comprehensive'`).
     *   `top_module` *(string, optional)*: Optional top-level testbench module name (e.g. `'tb_main'`). If omitted, automatically extracted from each testbench file.
     *   `timeout_sec` *(integer, optional)*: Maximum wall-clock runtime in seconds per testbench before timing out (default: `30`).
+    *   `wait_sec` *(integer, optional)*: Seconds to wait for completion before auto-backgrounding (`0` = immediate background, max `120`; defaults to `30s` TUI / `90s` MCP). Reports live `completed/total` testbench progress via `manage_task`.
 
 ### `verilog_configure_testbench` (Family: `verilog`)
 *   **Description:** Configures, scans, lists, or removes many-to-many associations between SystemVerilog/Verilog testbenches (e.g. `'tb/tb_alu.sv'`) and the RTL modules they verify (e.g. `'alu_mod'` or `'sv/alu/alu.sv'`), along with a test duration/rigor tier (`'quick'`, `'comprehensive'`, or `'extreme'`) or per-module default `hierarchical` setting persisted in `turbostar.json`. Pass `scan=true` to auto-discover all workspace testbenches, infer their DUT bindings, enable `hierarchical=true` on composite parent modules, and persist the full configuration in one step. Also warns if multiple testbenches share colliding `$dumpfile("...")` VCD paths.

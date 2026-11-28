@@ -78,7 +78,7 @@ end
 - Emit explicit `PASS` on success and `FAIL` / `$error` / `$fatal` on failure so `verilog_simulate()` can verify results (benches without assertions report `INFO`).
 - Use `verilog_configure_testbench()` to bind testbenches in `turbostar.json` (set `hierarchical=true` on integration/top modules).
 - For bugs, write a failing reproducing test first, then fix the RTL and verify it passes.
-- Run tests with `verilog_simulate()`; passing runs snapshot `.lastpass.vcd` and every run diffs against `.previous.vcd` to isolate the first diverging cycle/signal (use `vcd_compare()` to diff any two VCDs directly).
+- Run tests with `verilog_simulate()`; passing runs snapshot `.lastpass.vcd` and every run diffs against `.previous.vcd` to isolate the first diverging cycle/signal (use `vcd_compare()` to diff any two VCDs directly). Long simulation, formal, and P&R runs auto-background after `wait_sec` (default 30s TUI / 90s MCP; pass `wait_sec=0` to fan out in parallel) and can be tracked, waited on, or cancelled via `manage_task()` and `system://tasks/<task_id>.md`.
 
 ## Formal verification readiness
 - Keep `src/` strictly synthesizable RTL — place formal properties in separate `formal/<module>_props.sv` checker modules instead of `` `ifdef FORMAL `` blocks inside RTL files (avoids macro collisions with Verilator lint/sim and keeps Yosys/SBY clean). Read `system://verilog/formal_template_props.sv` (sequential/FSM/handshake modules) or `system://verilog/formal_comb_template_props.sv` (purely combinational modules, `depth=1`) for annotated `*_props.sv` starter templates.
