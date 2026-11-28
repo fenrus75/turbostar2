@@ -214,10 +214,57 @@ std::string build_path_prefix(const mutation_run_config &cfg)
 bool sby_log_has_fail(std::string_view out, std::string_view task_name)
 {
 	std::string needle = std::format("_{}] DONE (FAIL", task_name);
-	if (out.find(needle) != std::string_view::npos) {
-		return true;
+	return out.find(needle) != std::string_view::npos;
+}
+
+bool sim_output_failed(std::string_view out)
+{
+	return (out.find("Process exited with code") != std::string_view::npos) ||
+	       (out.find("Command timed out") != std::string_view::npos) ||
+	       (out.find("FAIL") != std::string_view::npos) ||
+	       (out.find("%Error") != std::string_view::npos) ||
+	       (out.find("Assertion failed") != std::string_view::npos);
+}
+
+// Stage RTL files by basename in `stage_dir` (matching SBY's `[files]` layout) so Yosys generates
+// identical `-cell $<basename>:<line>$...` identifiers across Stage 1, Stage 2, Stage 3, and Stage 4.
+std::map<std::string, std::string> stage_rtl_by_basename(const mutation_run_config &cfg,
+                                                         const fs::path &stage_dir,
+                                                         std::string &out_file_args)
+{
+	std::error_code ec;
+	fs::create_directories(stage_dir, ec);
+	std::map<std::string, std::string> base_to_rel;
+	out_file_args.clear();
+	for (const auto &src : cfg.rtl_files) {
+		fs::path canon = fs::weakly_canonical(src, ec);
+		if (ec) {
+			canon = fs::path(src);
+			ec.clear();
+		}
+		std::string base = canon.filename().string();
+		fs::path link_path = stage_dir / base;
+		if (!fs::exists(link_path, ec)) {
+			fs::create_symlink(canon, link_path, ec);
+			if (ec) {
+				ec.clear();
+				fs::copy_file(canon, link_path, fs::copy_options::overwrite_existing, ec);
+			}
+			ec.clear();
+		}
+		out_file_args += " " + base;
+
+		std::string rel_str = canon.string();
+		if (!cfg.project_root.empty()) {
+			fs::path rel = fs::relative(canon, fs::path(cfg.project_root), ec);
+			if (!ec && !rel.empty() && !rel.generic_string().starts_with("..")) {
+				rel_str = rel.generic_string();
+			}
+			ec.clear();
+		}
+		base_to_rel[base] = std::move(rel_str);
 	}
-	return out.find("DONE (FAIL") != std::string_view::npos;
+	return base_to_rel;
 }
 
 std::string extract_first_matching_line(std::string_view text, std::string_view needle)
@@ -242,6 +289,10 @@ std::vector<mutation_candidate> generate_mutations(const mutation_run_config &cf
                                                    std::string &out_error)
 {
 	std::vector<mutation_candidate> result;
+	fs::path stage_dir = work_dir / "src_stage";
+	std::string file_args;
+	auto base_to_rel = stage_rtl_by_basename(cfg, stage_dir, file_args);
+
 	fs::path mut_list_file = work_dir / "mutations.txt";
 	fs::path gen_script = work_dir / "gen_mutations.ys";
 
@@ -251,13 +302,8 @@ std::vector<mutation_candidate> generate_mutations(const mutation_run_config &cf
 			out_error = "Failed to write Yosys mutation generation script.";
 			return result;
 		}
-		// Read ONLY RTL files (never formal/*_props.sv) so mutations target RTL logic exclusively.
-		std::string file_args;
-		for (const auto &src : cfg.rtl_files) {
-			std::error_code ec;
-			fs::path canon = fs::weakly_canonical(src, ec);
-			file_args += " " + (ec ? src : canon.string());
-		}
+		// Read ONLY RTL files by basename from src_stage/ (matching SBY's [files] layout)
+		// so `-cell` names generated here match Stage 2 (mut.sby), Stage 3, and Stage 4 (eq.sby) 100%.
 		if (cfg.use_slang) {
 			std::string param_args;
 			for (const auto &[pk, pv] : cfg.parameters) {
@@ -278,7 +324,8 @@ std::vector<mutation_candidate> generate_mutations(const mutation_run_config &cf
 	}
 
 	std::string yosys_exe = cfg.yosys_bin.empty() ? "yosys" : cfg.yosys_bin;
-	std::string cmd = std::format("PATH={} {} -q -s {} 2>&1",
+	std::string cmd = std::format("cd {} && PATH={} {} -q -s {} 2>&1",
+	                              fs_utils::escape_shell_arg(stage_dir.string()),
 	                              fs_utils::escape_shell_arg(path_prefix),
 	                              fs_utils::escape_shell_arg(yosys_exe),
 	                              fs_utils::escape_shell_arg(gen_script.string()));
@@ -296,6 +343,10 @@ std::vector<mutation_candidate> generate_mutations(const mutation_run_config &cf
 		auto cand = verilog_formal_mutator::parse_mutation_line(line, next_id, cfg.project_root);
 		if (!cand) {
 			continue;
+		}
+		// Resolve staged basename back to project-relative path (e.g. `agi_mod.sv` -> `src/agi_mod.sv`)
+		if (auto it = base_to_rel.find(cand->source_file); it != base_to_rel.end()) {
+			cand->source_file = it->second;
 		}
 		// Skip any mutation that lacks a source location or accidentally points into formal/
 		if (cand->source_file.empty() || cand->source_line <= 0) {
@@ -420,16 +471,15 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 	fs::create_directories(sim_dir, ec);
 
 	// 1. Build a single multiplexed mutated_<mod>.v using `mutate -ctrl mutsel 16 <k>`
+	// Run from work_dir/src_stage/ using basenames so `-cell` names match Stage 1 100%.
+	fs::path stage_dir = work_dir / "src_stage";
+	std::string file_args;
+	stage_rtl_by_basename(cfg, stage_dir, file_args);
+
 	fs::path mut_v = sim_dir / std::format("mutated_{}.v", cfg.module_name);
 	fs::path ys_file = sim_dir / "make_mut_sim.ys";
 	{
 		std::ofstream sf(ys_file, std::ios::binary | std::ios::trunc);
-		std::string file_args;
-		for (const auto &src : cfg.rtl_files) {
-			fs::path canon = fs::weakly_canonical(src, ec);
-			file_args += " " + (ec ? src : canon.string());
-			ec.clear();
-		}
 		if (cfg.use_slang) {
 			std::string param_args;
 			for (const auto &[pk, pv] : cfg.parameters) {
@@ -457,7 +507,8 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 	}
 
 	std::string yosys_exe = cfg.yosys_bin.empty() ? "yosys" : cfg.yosys_bin;
-	std::string ys_cmd = std::format("PATH={} {} -q -s {} 2>&1",
+	std::string ys_cmd = std::format("cd {} && PATH={} {} -q -s {} 2>&1",
+	                                 fs_utils::escape_shell_arg(stage_dir.string()),
 	                                 fs_utils::escape_shell_arg(path_prefix),
 	                                 fs_utils::escape_shell_arg(yosys_exe),
 	                                 fs_utils::escape_shell_arg(ys_file.string()));
@@ -539,13 +590,20 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 			continue;
 		}
 
-		// Run golden (+MUTSEL=0)
+		// Run golden (+MUTSEL=0) and verify baseline passes before trusting mutant failures
 		fs::path gold_run_dir = tb_dir / "run_0";
 		fs::create_directories(gold_run_dir / "wave", ec);
 		std::string gold_cmd = std::format("cd {} && {} +MUTSEL=0 2>&1",
 		                                   fs_utils::escape_shell_arg(gold_run_dir.string()),
 		                                   fs_utils::escape_shell_arg(sim_bin.string()));
 		std::string gold_raw = fs_utils::execute_command_sync(gold_cmd, 30, [&handle]() { return handle.is_cancelled(); });
+		if (sim_output_failed(gold_raw)) {
+			if (out_skip_reason.empty()) {
+				out_skip_reason = std::format("Golden +MUTSEL=0 failed for '{}' (skipping TB screening)",
+				                              fs::path(cfg.testbench_files[tb_idx]).filename().string());
+			}
+			continue;
+		}
 		std::string gold_norm = verilog_formal_mutator::normalize_sim_stdout(gold_raw);
 		fs::path gold_vcd_path = find_first_vcd_in_dir(gold_run_dir);
 		std::string gold_vcd_bytes = gold_vcd_path.empty() ? "" : read_file_bytes(gold_vcd_path);
@@ -582,12 +640,7 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 					auto t1 = std::chrono::steady_clock::now();
 					outcomes[out_idx].elapsed_sec += std::chrono::duration<double>(t1 - t0).count();
 
-					const bool sim_failed =
-					    (rout.find("Process exited with code") != std::string::npos) ||
-					    (rout.find("Command timed out") != std::string::npos) ||
-					    (rout.find("FAIL") != std::string::npos) ||
-					    (rout.find("%Error") != std::string::npos) ||
-					    (rout.find("Assertion failed") != std::string::npos);
+					const bool sim_failed = sim_output_failed(rout);
 
 					if (sim_failed) {
 						outcomes[out_idx].verdict = mutation_verdict::sim_caught_assert;
