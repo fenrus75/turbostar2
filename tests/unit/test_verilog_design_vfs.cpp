@@ -259,6 +259,18 @@ static void test_system_verilog_agents_md()
 	assert(content.find("Development Guidelines") != std::string_view::npos);
 	assert(content.find("@@PROJECT_NAME@@") == std::string_view::npos);
 	assert(content.find("verilog_compile") != std::string_view::npos);
+
+	auto bram = provider.read_file("system://verilog/bram_template.sv");
+	assert(bram.has_value());
+	assert(bram->get()->view().find("module inferred_bram") != std::string_view::npos);
+
+	auto fseq = provider.read_file("system://verilog/formal_template_props.sv");
+	assert(fseq.has_value());
+	assert(fseq->get()->view().find("f_past_valid") != std::string_view::npos);
+
+	auto fcomb = provider.read_file("system://verilog/formal_comb_template_props.sv");
+	assert(fcomb.has_value());
+	assert(fcomb->get()->view().find("formal: depth=1") != std::string_view::npos);
 }
 
 int main()
