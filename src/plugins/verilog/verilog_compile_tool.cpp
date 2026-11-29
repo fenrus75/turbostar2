@@ -601,7 +601,7 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 				out += std::format("- `{}`\n", e);
 			}
 			out += format_categorized_warnings(v_diag, {}, {}, display_log_uri);
-			out += std::format("\n> **Tip**: Inspect full context with `fs_read_lines(file_path=\"{}\", start_line=1, end_line=100)`.\n",
+			out += std::format("\n> **Tip**: Inspect full context with `fs_read_lines(path=\"{}\", start_line=1, end_line=100)`.\n",
 			                   sidecar_uri);
 			set_failure(ctx, "Verilator compilation failed");
 			return out;
@@ -620,7 +620,7 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 		out += std::format("- **Target Scope**: {}\n", scope_summary);
 		out += std::format("- **Diagnostics Summary**: {} correctness warning(s), {} style/unused note(s)\n",
 		                   v_diag.correctness_warnings.size(), v_diag.style_warnings.size());
-		out += std::format("- **Full Log**: `fs_read_lines(file_path=\"{}\")` ({} lines, {} bytes)\n",
+		out += std::format("- **Full Log**: `fs_read_lines(path=\"{}\")` ({} lines, {} bytes)\n",
 		                   sidecar_uri, total_lines, combined_raw_log.size());
 
 		if (!v_diag.correctness_warnings.empty() || !v_diag.style_warnings.empty()) {
@@ -698,7 +698,7 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 				out += std::format("- `{}`\n", y_diag.warnings[i]);
 			}
 		}
-		out += std::format("\n> **Tip**: Search warnings/errors with `fs_grep_files(path=\"{}\", pattern=\"ERROR|Warning\", is_regex=true)` or read with `fs_read_lines(file_path=\"{}\")`.\n",
+		out += std::format("\n> **Tip**: Search warnings/errors with `fs_grep_files(path=\"{}\", pattern=\"ERROR|Warning\", is_regex=true)` or read with `fs_read_lines(path=\"{}\")`.\n",
 		                   sidecar_uri, sidecar_uri);
 		set_failure(ctx, "Yosys synthesis failed");
 		return out;
@@ -837,7 +837,7 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 	std::string out = std::format("# Verilog Compile Report: `{}`\n\n", target_mod);
 	out += std::format("- **Status**: **{}** ({}, {:.2f}s)\n", pnr_ok ? "PASSED" : "FAILED (nextpnr Place-and-Route)", stages_str, elapsed_s);
 	out += std::format("- **Target Scope**: {}\n", scope_summary);
-	out += std::format("- **Full Log**: `fs_read_lines(file_path=\"{}\")` ({} lines, {} bytes; latest also at `{}`)\n",
+	out += std::format("- **Full Log**: `fs_read_lines(path=\"{}\")` ({} lines, {} bytes; latest also at `{}`)\n",
 	                   sidecar_uri, total_lines, combined_raw_log.size(), display_log_uri);
 
 	// Design Health & Diagnostics

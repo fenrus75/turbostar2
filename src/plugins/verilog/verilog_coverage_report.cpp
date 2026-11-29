@@ -572,11 +572,11 @@ std::string verilog_coverage_report::format_summary_markdown(
 				stem = stem.substr(0, dot);
 			}
 			out << std::format("\n> [!TIP] Inspect uncovered line ranges & RTL snippets with "
-			                   "`fs_read_lines(file_path=\"system://verilog/design/{}.coverage.md\")`.\n",
+			                   "`fs_read_lines(path=\"system://verilog/design/{}.coverage.md\")`.\n",
 			                   stem);
 		} else {
 			out << "\n> [!TIP] Inspect uncovered line ranges & RTL snippets with "
-			       "`fs_read_lines(file_path=\"system://verilog/coverage.md\")` "
+			       "`fs_read_lines(path=\"system://verilog/coverage.md\")` "
 			       "(or browse per-module reports via `fs_list_dir(path=\"system://verilog/design/\")`).\n";
 		}
 	}

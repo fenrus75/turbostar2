@@ -41,7 +41,7 @@ Limit the use of SystemVerilog language constructs to those supported by both `y
 - Reset polarity: Pick one reset polarity (rst or rst_n) for the whole design
 - On `valid`/`ready` interfaces, `valid` must never depend combinationally on `ready` (prevents cross-module combinational loops).
 - Clock Domain Crossing (CDC): Never pass multi-bit buses or raw combinational logic across clock domains; isolate CDC paths in dedicated 2-FF synchronizers (single-bit) or Gray-coded async FIFOs (multi-bit).
-- Block RAM inference (Yosys/FPGA): Never reset a `mem` array and always register reads synchronously on `posedge clk` so Yosys infers BRAM instead of flip-flops (`fs_read_lines(file_path="system://verilog/bram_template.sv")` for a proven starter template).
+- Block RAM inference (Yosys/FPGA): Never reset a `mem` array and always register reads synchronously on `posedge clk` so Yosys infers BRAM instead of flip-flops (`fs_read_lines(path="system://verilog/bram_template.sv")` for a proven starter template).
 - When using tristates (`inout` / `'z`), detect multi-driver collisions in simulation with an assertion (supported cleanly by both `verilator --assert` and `yosys` without `` `ifndef SYNTHESIS ``):
 ```systemverilog
 assign bus = en ? val : 'z;
@@ -87,7 +87,7 @@ end
 - Run tests with `verilog_simulate()`; passing runs snapshot `.lastpass.vcd` and every run diffs against `.previous.vcd` to isolate the first diverging cycle/signal (use `vcd_compare()` to diff any two VCDs directly).
 
 ## Formal verification readiness
-- Keep `src/` strictly synthesizable RTL — place formal properties in separate `formal/<module>_props.sv` checker modules instead of `` `ifdef FORMAL `` blocks inside RTL files (avoids macro collisions with Verilator lint/sim and keeps Yosys/SBY clean). Starter templates: `fs_read_lines(file_path="system://verilog/formal_template_props.sv")` (sequential/FSM/handshake) or `fs_read_lines(file_path="system://verilog/formal_comb_template_props.sv")` (combinational, `depth=1`).
+- Keep `src/` strictly synthesizable RTL — place formal properties in separate `formal/<module>_props.sv` checker modules instead of `` `ifdef FORMAL `` blocks inside RTL files (avoids macro collisions with Verilator lint/sim and keeps Yosys/SBY clean). Starter templates: `fs_read_lines(path="system://verilog/formal_template_props.sv")` (sequential/FSM/handshake) or `fs_read_lines(path="system://verilog/formal_comb_template_props.sv")` (combinational, `depth=1`).
 - Attach property modules at elaboration time with SystemVerilog `bind` (supported by both `yosys` and `verilator`), which can also bind directly to internal signals.
 - Structure each property module around four basics:
   1. **Start-up guard**: track `f_past_valid` (init `0`, set `1` on `posedge clk`) before using `$past(...)`.

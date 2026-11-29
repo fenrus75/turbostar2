@@ -1517,10 +1517,10 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 			inline_out << verilog::verilog_formal_mutator::format_overview_markdown(reports);
 		}
 		if (mut_sidecar_uris.size() == 1) {
-			inline_out << std::format("\n> [!TIP] Full per-mutant report: `fs_read_lines(file_path=\"{}\")`\n",
+			inline_out << std::format("\n> [!TIP] Full per-mutant report: `fs_read_lines(path=\"{}\")`\n",
 			                          mut_sidecar_uris.front());
 		} else if (mut_sidecar_uris.size() > 1) {
-			inline_out << "\n> [!TIP] Full project mutation report: `fs_read_lines(file_path=\"system://verilog/formal_mutation.md\")` "
+			inline_out << "\n> [!TIP] Full project mutation report: `fs_read_lines(path=\"system://verilog/formal_mutation.md\")` "
 			              "or browse per-module reports with `fs_list_dir(path=\"system://verilog/design/\")`.\n";
 		}
 
@@ -1534,8 +1534,8 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 		set_failure(ctx, "No formal/*.sv property files found");
 		return "Error: No formal property files found under `formal/`. "
 		       "Create `formal/<module>_props.sv` with a `bind <module> ...` statement to run `verilog_formal`. "
-		       "Read starter templates with `fs_read_lines(file_path=\"system://verilog/formal_template_props.sv\")` "
-		       "or `fs_read_lines(file_path=\"system://verilog/formal_comb_template_props.sv\")`.";
+		       "Read starter templates with `fs_read_lines(path=\"system://verilog/formal_template_props.sv\")` "
+		       "or `fs_read_lines(path=\"system://verilog/formal_comb_template_props.sv\")`.";
 	}
 
 	// Determine target modules to verify
@@ -2164,8 +2164,8 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 		} else {
 			std::string read_hint =
 			    (formal_sidecar_uris.size() == 1)
-			        ? std::format("`fs_read_lines(file_path=\"{}\")`", formal_sidecar_uris.front())
-			        : std::string("`fs_read_lines(file_path=\"system://verilog/formal.md\")` or per-module files via `fs_list_dir(path=\"system://verilog/design/\")`");
+			        ? std::format("`fs_read_lines(path=\"{}\")`", formal_sidecar_uris.front())
+			        : std::string("`fs_read_lines(path=\"system://verilog/formal.md\")` or per-module files via `fs_list_dir(path=\"system://verilog/design/\")`");
 			report << std::format("\n> [!TIP] {} passing coverpoint table(s) collapsed for brevity. "
 			                      "Read full coverpoints with {}.\n",
 			                      collapsed_cover_tables, read_hint);

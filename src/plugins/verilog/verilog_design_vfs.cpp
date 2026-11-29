@@ -364,6 +364,84 @@ struct fsm_transition {
 	std::string label;
 };
 
+// Recursively extract target state transitions from an assignment RHS token slice `[start, end)`,
+// handling plain enum states as well as arbitrarily nested/parenthesized ternary expressions such as
+// `is_signed_reg ? ST_CHK_SGN : (is_16bit_reg ? ST_DONE : ST_PACK)`.
+void extract_rhs_state_transitions(const std::vector<sv_token> &toks,
+                                   size_t start,
+                                   size_t end,
+                                   std::string_view src,
+                                   const std::string &from_state,
+                                   const std::set<std::string> &enum_states,
+                                   const std::string &guard_label,
+                                   std::vector<fsm_transition> &out_edges)
+{
+	// Strip matching outer parentheses: `(...)`
+	while (start + 1 < end && toks[start].text == "(" && toks[end - 1].text == ")") {
+		int d = 0;
+		bool wraps_all = true;
+		for (size_t k = start; k < end; ++k) {
+			if (toks[k].text == "(") ++d;
+			else if (toks[k].text == ")") --d;
+			if (d == 0 && k + 1 < end) {
+				wraps_all = false;
+				break;
+			}
+		}
+		if (!wraps_all) {
+			break;
+		}
+		++start;
+		--end;
+	}
+	if (start >= end) {
+		return;
+	}
+
+	// Find top-level `?` and its matching `:`
+	size_t qmark = end;
+	size_t colon = end;
+	int pdepth = 0;
+	int qdepth = 0;
+	for (size_t k = start; k < end; ++k) {
+		if (toks[k].text == "(") {
+			++pdepth;
+		} else if (toks[k].text == ")") {
+			--pdepth;
+		} else if (pdepth == 0) {
+			if (toks[k].text == "?") {
+				if (qmark == end) {
+					qmark = k;
+				} else {
+					++qdepth;
+				}
+			} else if (toks[k].text == ":" && qmark != end) {
+				if (qdepth == 0) {
+					colon = k;
+					break;
+				}
+				--qdepth;
+			}
+		}
+	}
+
+	if (qmark < colon && colon < end) {
+		std::string t_cond = collapse_ws(src.substr(toks[start].pos, toks[qmark].pos - toks[start].pos));
+		std::string neg = (t_cond.find(' ') == std::string::npos && !t_cond.starts_with("!"))
+		                      ? ("!" + t_cond)
+		                      : std::format("!({})", t_cond);
+		std::string true_guard = guard_label.empty() ? t_cond : std::format("{} && {}", guard_label, t_cond);
+		std::string false_guard = guard_label.empty() ? neg : std::format("{} && {}", guard_label, neg);
+		extract_rhs_state_transitions(toks, qmark + 1, colon, src, from_state, enum_states, true_guard, out_edges);
+		extract_rhs_state_transitions(toks, colon + 1, end, src, from_state, enum_states, false_guard, out_edges);
+		return;
+	}
+
+	if (start + 1 == end && enum_states.contains(toks[start].text)) {
+		out_edges.push_back({from_state, toks[start].text, guard_label});
+	}
+}
+
 // Recursively parse a statement or `begin ... end` block inside a `case (state)` branch,
 // recording every transition assigned to one of `state_vars` where the RHS is a known enum state.
 void parse_branch_stmt(const std::vector<sv_token> &toks,
@@ -422,35 +500,8 @@ void parse_branch_stmt(const std::vector<sv_token> &toks,
 		while (semi < limit && toks[semi].text != ";") {
 			++semi;
 		}
-		// Check for ternary: `<cond> ? <ST_A> : <ST_B>`
-		size_t qmark = limit;
-		size_t colon = limit;
-		int pdepth = 0;
-		for (size_t k = rhs_start; k < semi; ++k) {
-			if (toks[k].text == "(") ++pdepth;
-			else if (toks[k].text == ")") --pdepth;
-			else if (pdepth == 0 && toks[k].text == "?" && qmark == limit) qmark = k;
-			else if (pdepth == 0 && toks[k].text == ":" && qmark != limit && colon == limit) colon = k;
-		}
-		if (qmark < colon && colon + 1 < semi) {
-			std::string t_cond = collapse_ws(src.substr(toks[rhs_start].pos, toks[qmark].pos - toks[rhs_start].pos));
-			std::string t_true = toks[qmark + 1].text;
-			std::string t_false = toks[colon + 1].text;
-			if (enum_states.contains(t_true)) {
-				std::string lbl = guard_label.empty() ? t_cond : std::format("{} && {}", guard_label, t_cond);
-				out_edges.push_back({from_state, t_true, lbl});
-			}
-			if (enum_states.contains(t_false)) {
-				std::string neg = std::format("!({})", t_cond);
-				if (t_cond.find(' ') == std::string::npos && !t_cond.starts_with("!")) {
-					neg = "!" + t_cond;
-				}
-				std::string lbl = guard_label.empty() ? neg : std::format("{} && {}", guard_label, neg);
-				out_edges.push_back({from_state, t_false, lbl});
-			}
-		} else if (rhs_start < semi && enum_states.contains(toks[rhs_start].text)) {
-			out_edges.push_back({from_state, toks[rhs_start].text, guard_label});
-		}
+		// Recursively extract transitions from RHS (plain state or nested/parenthesized ternaries)
+		extract_rhs_state_transitions(toks, rhs_start, semi, src, from_state, enum_states, guard_label, out_edges);
 		idx = (semi < limit) ? (semi + 1) : limit;
 		return;
 	}
@@ -693,6 +744,44 @@ std::optional<std::string> verilog_design_vfs::extract_fsm_mermaid(std::string_v
 				} else {
 					++k;
 				}
+			}
+
+			// Also scan post-`endcase` overrides within the same `always_comb`/`always_ff` block
+			// (e.g. `if ((state == ST_CHECK) && (div_is_zero || add_cout)) next_state = ST_DONE;`).
+			size_t post = (endcase_idx < toks.size()) ? (endcase_idx + 1) : toks.size();
+			int bdepth = 1;
+			while (post < toks.size() && bdepth > 0) {
+				if (toks[post].text == "begin") {
+					++bdepth;
+					++post;
+					continue;
+				}
+				if (toks[post].text == "end") {
+					--bdepth;
+					++post;
+					continue;
+				}
+				if (toks[post].text == "if" && post + 1 < toks.size() && toks[post + 1].text == "(") {
+					size_t cond_start = post + 1;
+					size_t after_cond = cond_start;
+					std::string cond_str = parse_paren_expr(toks, after_cond, clean);
+					// Check if condition references `<state_var> == <ENUM_STATE>`
+					std::string matched_from;
+					for (size_t c = cond_start; c + 2 < after_cond; ++c) {
+						if (state_vars.contains(toks[c].text) && toks[c + 1].text == "==" &&
+						    ed.state_set.contains(toks[c + 2].text)) {
+							matched_from = toks[c + 2].text;
+							break;
+						}
+					}
+					if (!matched_from.empty()) {
+						post = after_cond;
+						parse_branch_stmt(toks, post, toks.size(), clean, matched_from, state_vars,
+						                  ed.state_set, cond_str, edges);
+						continue;
+					}
+				}
+				++post;
 			}
 		}
 

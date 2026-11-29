@@ -122,6 +122,21 @@ static void test_extract_fsm_mermaid_real_sequencer()
 	assert(m->find("ST_LOAD16_2 --> ST_LOAD32_3 : need_load32") != std::string::npos);
 	assert(m->find("ST_LOAD16_2 --> ST_LOAD_CAP : !need_load32") != std::string::npos);
 	assert(m->find("ST_RETIRE --> ST_EXEC : xchg_more") != std::string::npos);
+
+	// Also verify div_mod.sv: nested parenthesized ternary + post-endcase next_state override
+	fs::path div_path = "examples/vibe8086/src/div_mod.sv";
+	if (fs::is_regular_file(div_path, ec)) {
+		std::ifstream difs(div_path);
+		std::ostringstream dss;
+		dss << difs.rdbuf();
+		auto dm = verilog::verilog_design_vfs::extract_fsm_mermaid(dss.str(), "src/div_mod.sv");
+		assert(dm.has_value());
+		assert(dm->find("ST_RUN --> ST_CHK_SGN") != std::string::npos);
+		assert(dm->find("ST_RUN --> ST_DONE") != std::string::npos);
+		assert(dm->find("ST_RUN --> ST_PACK") != std::string::npos);
+		assert(dm->find("ST_CHECK --> ST_RUN") != std::string::npos);
+		assert(dm->find("ST_CHECK --> ST_DONE") != std::string::npos);
+	}
 }
 
 static void test_stale_sidecar_warning_and_age()

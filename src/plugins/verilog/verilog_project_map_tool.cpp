@@ -391,7 +391,7 @@ std::string verilog_project_map_tool::execute(agentlib::tool_context &ctx)
 		std::sort(fsm_diagrams.begin(), fsm_diagrams.end());
 		ss << "#### FSM State Diagrams (Live)\n";
 		for (const auto &[rel, uri] : fsm_diagrams) {
-			ss << std::format("- `{}`: `fs_read_lines(file_path=\"{}\")`\n", rel, uri);
+			ss << std::format("- `{}`: `fs_read_lines(path=\"{}\")`\n", rel, uri);
 		}
 		ss << "\n";
 	}
