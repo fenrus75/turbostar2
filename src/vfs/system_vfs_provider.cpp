@@ -660,6 +660,52 @@ system_vfs_provider::system_vfs_provider()
 		return ss.str();
 	});
 
+	// Static Template: system://verilog/bram_template.sv
+	register_description("verilog/bram_template.sv",
+	                     "Proven synchronous-read simple dual-port Block RAM (BRAM) starter template for Yosys/FPGA (iCE40/ECP5).");
+	register_generator("verilog/bram_template.sv", [](const std::string &) -> std::string {
+		return R"SV(// src/ram.sv — Proven synchronous-read simple dual-port Block RAM (BRAM) template for Yosys/FPGA.
+// Rules for guaranteed BRAM inference (iCE40 SB_RAM40_4K, ECP5 DP16KD, etc.):
+//   1. Do NOT reset the `mem` array inside `always_ff` (resetting `mem` forces flip-flop synthesis).
+//   2. Register reads synchronously on `posedge clk` (asynchronous `assign rdata = mem[raddr];` breaks BRAM inference).
+//   3. Keep read/write ports within target BRAM capabilities (1R1W or true dual-port on a shared clock).
+//   4. For high Fmax, capture `rdata` in a downstream FF before feeding wide ALU/carry chains (`BRAM -> FF -> ALU`).
+
+`default_nettype none
+
+module inferred_bram #(
+    parameter int    WIDTH     = 8,
+    parameter int    ADDR_BITS = 14, // 2^14 = 16384 entries (e.g. 16 KB = 32 x SB_RAM40_4K on iCE40 HX8K)
+    parameter string INIT_FILE = ""  // Optional hex file (e.g. "ram/ram_init.hex")
+) (
+    input  logic                 clk,
+    input  logic                 we,
+    input  logic [WIDTH-1:0]     wdata,
+    input  logic [ADDR_BITS-1:0] waddr,
+    input  logic [ADDR_BITS-1:0] raddr,
+    output logic [WIDTH-1:0]     rdata
+);
+    localparam int DEPTH = 1 << ADDR_BITS;
+    logic [WIDTH-1:0] mem [0:DEPTH-1];
+
+    initial begin
+        if (INIT_FILE != "") begin
+            $readmemh(INIT_FILE, mem);
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (we) begin
+            mem[waddr] <= wdata;
+        end
+        rdata <= mem[raddr]; // Synchronous read required for BRAM inference
+    end
+endmodule
+
+`default_nettype wire
+)SV";
+	});
+
 	// Static Template: system://verilog/formal_template_props.sv
 	register_description("verilog/formal_template_props.sv",
 	                     "Annotated SystemVerilog formal property starter template (*_props.sv) for verilog_formal / SymbiYosys + Verilator.");

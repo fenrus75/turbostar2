@@ -31,11 +31,17 @@ Limit the use of SystemVerilog language constructs to those supported by both `y
   - use `typedef enum` for FSM states
   - use `unique case` for state machines as much as possible; mandatory for the FSM case
   - always define a `default:` case in case statements.
+  - use sized literals (`1'b0`, `8'd1`), fill literals (`'0`, `'1`), or explicit width casts (`WIDTH'(expr)`) instead of unsized `0`/`1` to avoid Verilator `WIDTHTRUNC`/`WIDTHEXPAND` warnings.
+  - avoid Yosys-hostile SV constructs (`inside` ranges, streaming operators `{<<{}}`, unpacked struct ports, and `interface` modports in top-level/bound modules).
+  - never use `initial` blocks or declaration initializers for register resets in `src/` (`initial` with `$readmemh`/`$readmemb` is for ROM/RAM init only).
 - For larger designs where the top levels are exclusively modules connected by wires, avoid adding direct logic
 	- instead create new modules or integrate the logic into existing modules.
 - Use the `_q` suffix when one signal is a one-cycle delayed version of another signal, `_q2` for two cycles and so on.
 - Use the `_n` suffix convention for active-low signals
 - Reset polarity: Pick one reset polarity (rst or rst_n) for the whole design
+- On `valid`/`ready` interfaces, `valid` must never depend combinationally on `ready` (prevents cross-module combinational loops).
+- Clock Domain Crossing (CDC): Never pass multi-bit buses or raw combinational logic across clock domains; isolate CDC paths in dedicated 2-FF synchronizers (single-bit) or Gray-coded async FIFOs (multi-bit).
+- Block RAM inference (Yosys/FPGA): Never reset a `mem` array and always register reads synchronously on `posedge clk` so Yosys infers BRAM instead of flip-flops (read `system://verilog/bram_template.sv` for a proven starter template).
 - When using tristates (`inout` / `'z`), detect multi-driver collisions in simulation with an assertion (supported cleanly by both `verilator --assert` and `yosys` without `` `ifndef SYNTHESIS ``):
 ```systemverilog
 assign bus = en ? val : 'z;
