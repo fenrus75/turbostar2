@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <ctre.hpp>
 #include <filesystem>
 #include <format>
@@ -106,6 +107,117 @@ std::string read_text_file(const fs::path &p)
 	std::ostringstream ss;
 	ss << ifs.rdbuf();
 	return ss.str();
+}
+
+std::string format_relative_age(fs::file_time_type tp)
+{
+	auto now = fs::file_time_type::clock::now();
+	auto diff_sec = std::chrono::duration_cast<std::chrono::seconds>(now - tp).count();
+	if (diff_sec < 0) {
+		diff_sec = 0;
+	}
+	if (diff_sec < 60) {
+		return std::format("{}s ago", diff_sec);
+	}
+	if (diff_sec < 3600) {
+		return std::format("{}m {}s ago", diff_sec / 60, diff_sec % 60);
+	}
+	return std::format("{}h {}m ago", diff_sec / 3600, (diff_sec % 3600) / 60);
+}
+
+struct sidecar_freshness {
+	bool is_stale{false};
+	std::string stale_source_rel;
+	std::string primary_source_rel;
+	std::string age_str;
+};
+
+// Strip known sidecar suffix (`.formal.md`, `.mutation.md`, `.coverage.md`, `.synthesis.log`)
+// to recover the project-relative RTL stem (e.g. `src/alu_mod`).
+std::string strip_sidecar_suffix(std::string_view safe_sub)
+{
+	for (std::string_view suf : {".formal.md", ".mutation.md", ".coverage.md", ".synthesis.log"}) {
+		if (safe_sub.ends_with(suf) && safe_sub.size() > suf.size()) {
+			return std::string(safe_sub.substr(0, safe_sub.size() - suf.size()));
+		}
+	}
+	return {};
+}
+
+sidecar_freshness inspect_sidecar_freshness(const fs::path &proj_root,
+                                            std::string_view safe_sub,
+                                            const fs::path &disk_p)
+{
+	sidecar_freshness res;
+	std::error_code ec;
+	auto sidecar_mtime = fs::last_write_time(disk_p, ec);
+	if (ec) {
+		return res;
+	}
+	res.age_str = format_relative_age(sidecar_mtime);
+
+	std::string stem = strip_sidecar_suffix(safe_sub);
+	if (stem.empty()) {
+		return res;
+	}
+
+	auto check_src = [&](const fs::path &cand, const std::string &rel_label) {
+		std::error_code lec;
+		if (!fs::is_regular_file(cand, lec)) {
+			return;
+		}
+		if (res.primary_source_rel.empty()) {
+			res.primary_source_rel = rel_label;
+		}
+		auto src_mtime = fs::last_write_time(cand, lec);
+		if (!lec && src_mtime > sidecar_mtime && !res.is_stale) {
+			res.is_stale = true;
+			res.stale_source_rel = rel_label;
+		}
+	};
+
+	for (const char *ext : {".sv", ".v"}) {
+		std::string rel = stem + ext;
+		check_src(proj_root / rel, rel);
+	}
+	if (safe_sub.ends_with(".formal.md") || safe_sub.ends_with(".mutation.md")) {
+		std::string mod_name = fs::path(stem).filename().string();
+		std::string props_rel = std::format("formal/{}_props.sv", mod_name);
+		check_src(proj_root / props_rel, props_rel);
+	}
+	return res;
+}
+
+std::string decorate_sidecar_content(std::string_view safe_sub,
+                                     const sidecar_freshness &fresh,
+                                     std::string content)
+{
+	if (fresh.age_str.empty()) {
+		return content;
+	}
+	const bool is_log = safe_sub.ends_with(".log");
+	std::string banner;
+	if (fresh.is_stale) {
+		if (is_log) {
+			banner = std::format("# WARNING: STALE LOG — {} was modified after this log was generated ({}).\n",
+			                     fresh.stale_source_rel, fresh.age_str);
+		} else {
+			banner = std::format("> [!WARNING] **STALE REPORT**: `{}` was modified after this report was generated "
+			                     "(generated {}). Re-run the corresponding tool to refresh.\n\n",
+			                     fresh.stale_source_rel, fresh.age_str);
+		}
+	} else {
+		if (is_log) {
+			banner = fresh.primary_source_rel.empty()
+			             ? std::format("# Generated {}.\n", fresh.age_str)
+			             : std::format("# Generated {} for {}.\n", fresh.age_str, fresh.primary_source_rel);
+		} else {
+			banner = fresh.primary_source_rel.empty()
+			             ? std::format("*Generated {}.*\n\n", fresh.age_str)
+			             : std::format("*Generated {} for `{}`.*\n\n", fresh.age_str, fresh.primary_source_rel);
+		}
+	}
+	return banner + std::move(content);
 }
 
 // Resolve a `<rel_stem>.mermaid` subpath under `verilog/design/` to its underlying `.sv` or `.v` source file.
@@ -670,7 +782,8 @@ void verilog_design_vfs::register_vfs_subtree()
 			std::error_code ec;
 			fs::path disk_p = design_disk_root() / safe_sub;
 			if (fs::is_regular_file(disk_p, ec)) {
-				content = read_text_file(disk_p);
+				auto fresh = inspect_sidecar_freshness(current_project_root(), safe_sub, disk_p);
+				content = decorate_sidecar_content(safe_sub, fresh, read_text_file(disk_p));
 			} else if (auto sv_src = resolve_mermaid_source_file(current_project_root(), safe_sub)) {
 				fs::path rel_sv = fs::relative(*sv_src, current_project_root(), ec);
 				std::string lbl = (!ec && !rel_sv.empty()) ? rel_sv.generic_string() : sv_src->filename().string();
@@ -709,13 +822,16 @@ void verilog_design_vfs::register_vfs_subtree()
 			std::error_code ec;
 			fs::path disk_p = design_disk_root() / safe_sub;
 			if (fs::is_regular_file(disk_p, ec)) {
-				std::string content = read_text_file(disk_p);
+				auto fresh = inspect_sidecar_freshness(current_project_root(), safe_sub, disk_p);
+				std::string content = decorate_sidecar_content(safe_sub, fresh, read_text_file(disk_p));
 				agentlib::vfs_file_info info;
 				info.uri = "system://" + std::string(kDesignPrefix) + safe_sub;
 				info.type = 'F';
 				info.size = content.size();
 				info.size_in_lines = static_cast<size_t>(std::count(content.begin(), content.end(), '\n')) + 1;
-				info.details = "Persisted per-module Verilog verification report";
+				info.details = fresh.is_stale
+				                   ? std::format("[STALE — generated {}] Persisted per-module Verilog report", fresh.age_str)
+				                   : std::format("Persisted per-module Verilog report (generated {})", fresh.age_str);
 				return info;
 			}
 			ec.clear();
@@ -808,13 +924,19 @@ void verilog_design_vfs::register_vfs_subtree()
 						fs::path rel = fs::relative(it.path(), disk_root, ec);
 						if (!ec && !rel.empty()) {
 							std::string rel_s = rel.generic_string();
-							std::string content = read_text_file(it.path());
+							auto fresh = inspect_sidecar_freshness(current_project_root(), rel_s, it.path());
+							std::string content = decorate_sidecar_content(rel_s, fresh, read_text_file(it.path()));
 							size_t lines = static_cast<size_t>(std::count(content.begin(), content.end(), '\n')) + 1;
 							std::string desc = "Persisted per-module Verilog verification report";
 							if (rel_s.ends_with(".formal.md")) desc = "Per-module SymbiYosys formal verification report";
 							else if (rel_s.ends_with(".mutation.md")) desc = "Per-module formal/sim mutation coverage report";
 							else if (rel_s.ends_with(".coverage.md")) desc = "Per-module Verilator line/port coverage report";
 							else if (rel_s.ends_with(".synthesis.log")) desc = "Per-module Verilator/Yosys/nextpnr synthesis log";
+							if (fresh.is_stale) {
+								desc = std::format("[STALE — generated {}] {}", fresh.age_str, desc);
+							} else if (!fresh.age_str.empty()) {
+								desc = std::format("{} (generated {})", desc, fresh.age_str);
+							}
 							add_rel_entry(rel_s, 'F', content.size(), lines, std::move(desc));
 						}
 					}

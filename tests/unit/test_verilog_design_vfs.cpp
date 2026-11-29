@@ -2,6 +2,7 @@
 #include "plugins/verilog/verilog_design_vfs.h"
 
 #include <cassert>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -35,8 +36,10 @@ static void test_uri_and_sidecar_roundtrip()
 
 	auto ha = provider.read_file(uri_a);
 	auto hb = provider.read_file(uri_b);
-	assert(ha.has_value() && (*ha)->view() == "# ALU Formal PASS\n");
-	assert(hb.has_value() && (*hb)->view() == "# Decode Mutation 95%\n");
+	assert(ha.has_value() && ha->get()->view().find("# ALU Formal PASS\n") != std::string_view::npos);
+	assert(ha->get()->view().find("Generated ") != std::string_view::npos);
+	assert(ha->get()->view().find("STALE") == std::string_view::npos);
+	assert(hb.has_value() && hb->get()->view().find("# Decode Mutation 95%\n") != std::string_view::npos);
 
 	// Directory listing under system://verilog/ surfaces design/
 	auto verilog_entries = provider.list_directory("system://verilog/");
@@ -121,6 +124,57 @@ static void test_extract_fsm_mermaid_real_sequencer()
 	assert(m->find("ST_RETIRE --> ST_EXEC : xchg_more") != std::string::npos);
 }
 
+static void test_stale_sidecar_warning_and_age()
+{
+	verilog::verilog_design_vfs::register_vfs_subtree();
+	turbostar::system_vfs_provider provider;
+
+	// Create a temporary project directory with a real RTL file and chdir into it for the test
+	fs::path orig_cwd = fs::current_path();
+	fs::path tmp_proj = fs::temp_directory_path() / "turbostar_design_vfs_stale_test";
+	std::error_code ec;
+	fs::remove_all(tmp_proj, ec);
+	fs::create_directories(tmp_proj / "src", ec);
+	fs::path rtl_file = tmp_proj / "src" / "demo_mod.sv";
+	{
+		std::ofstream ofs(rtl_file);
+		ofs << "module demo_mod(input logic a, output logic y); assign y = a; endmodule\n";
+	}
+
+	fs::current_path(tmp_proj);
+	std::string uri = verilog::verilog_design_vfs::write_sidecar(
+	    tmp_proj.string(), rtl_file.string(), "formal.md", "## Demo Formal\n");
+	fs::path disk_p = verilog::verilog_design_vfs::sidecar_disk_path(
+	    tmp_proj.string(), rtl_file.string(), "formal.md");
+
+	// Fresh: RTL mtime <= sidecar mtime
+	auto sidecar_t = fs::last_write_time(disk_p);
+	fs::last_write_time(rtl_file, sidecar_t - std::chrono::seconds(5));
+	auto fresh_h = provider.read_file(uri);
+	assert(fresh_h.has_value());
+	assert(fresh_h->get()->view().find("Generated ") != std::string_view::npos);
+	assert(fresh_h->get()->view().find("STALE") == std::string_view::npos);
+
+	// Stale: touch RTL file 5s newer than sidecar
+	fs::last_write_time(rtl_file, sidecar_t + std::chrono::seconds(5));
+	auto stale_h = provider.read_file(uri);
+	assert(stale_h.has_value());
+	assert(stale_h->get()->view().find("STALE REPORT") != std::string_view::npos);
+	assert(stale_h->get()->view().find("src/demo_mod.sv") != std::string_view::npos);
+
+	auto listing = provider.list_directory("system://verilog/design/src/");
+	bool found_stale_tag = false;
+	for (const auto &e : listing) {
+		if (e.uri == uri && e.details.find("[STALE") != std::string::npos) {
+			found_stale_tag = true;
+		}
+	}
+	assert(found_stale_tag);
+
+	fs::current_path(orig_cwd);
+	fs::remove_all(tmp_proj, ec);
+}
+
 int main()
 {
 	test_watchdog::setup_watchdog();
@@ -128,6 +182,7 @@ int main()
 	test_uri_and_sidecar_roundtrip();
 	test_extract_fsm_mermaid_synthetic_and_non_fsm();
 	test_extract_fsm_mermaid_real_sequencer();
+	test_stale_sidecar_warning_and_age();
 
 	std::cout << "test_verilog_design_vfs passed!" << std::endl;
 	return 0;
