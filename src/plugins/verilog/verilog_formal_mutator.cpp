@@ -409,6 +409,14 @@ std::vector<mutation_candidate> generate_mutations(const mutation_run_config &cf
 		    (cand->module_name != cfg.module_name && cfg.skip_submodules.contains(cand->module_name))) {
 			continue;
 		}
+		// Skip Yosys $mem_v2 internal clock/reset/async-enable tie-off ports: mutating RD_SRST,
+		// RD_ARST, or RD_EN on a combinational read port violates Yosys kernel/mem.cc assertions
+		// during Stage 3 `memory_map` (e.g. `Assert port.srst == State::S0 failed`).
+		if (cand->port_name == "RD_SRST" || cand->port_name == "RD_ARST" ||
+		    cand->port_name == "RD_EN" || cand->port_name == "RD_CLK" ||
+		    cand->port_name == "WR_CLK") {
+			continue;
+		}
 		std::string src_base = fs::path(cand->source_file).filename().string();
 		if (formal_basenames.contains(src_base) || cand->source_file.find("_props.sv") != std::string::npos) {
 			continue;
