@@ -41,7 +41,7 @@ nlohmann::json verilog_pnr_timing_validator::get_parameters_schema() const
 			}},
 			{"seeds", {
 				{"type", "integer"},
-				{"description", "Optional number of placement seeds (accepted for compatibility with verilog_compile; default: 1)."}
+				{"description", "Optional number of placement seeds to run (1-20, e.g. 3 or 5) for median/spread Fmax reporting. When omitted, adaptively runs up to 5 seeds within a 10s budget."}
 			}},
 			{"group_by_sink", {
 				{"type", "boolean"},

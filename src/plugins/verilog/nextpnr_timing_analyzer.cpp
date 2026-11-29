@@ -924,7 +924,7 @@ std::vector<timing_endpoint_summary> nextpnr_timing_analyzer::get_top_endpoint_t
 
 bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg, std::span<const std::string> sources,
                                                    std::string &out_error, int timeout_sec,
-                                                   std::function<bool()> is_cancelled)
+                                                   std::function<bool()> is_cancelled, int requested_seeds)
 {
 	std::string tmp_dir = fs_utils::get_project_tmp_dir();
 	fs::path synth_json = fs::path(tmp_dir) / "pnr_synth.json";
@@ -1089,10 +1089,23 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 		seed_runs.push_back(std::move(sr1));
 	}
 
-	// Run additional seeds (up to 5 total) as long as we are well within a 10-second budget
-	for (int seed = 2; seed <= 5; ++seed) {
-		if ((is_cancelled && is_cancelled()) || total_pnr_sec >= 10.0 || (total_pnr_sec + last_seed_sec) >= 10.0) {
+	// Run additional seeds:
+	// - When requested_seeds > 0: honor the explicit seed count (up to 20), respecting overall timeout_sec.
+	// - When requested_seeds <= 0: adaptively run up to 5 seeds as long as we stay within a 10-second budget.
+	const bool explicit_seeds = (requested_seeds > 0);
+	const int max_seeds = explicit_seeds ? std::clamp(requested_seeds, 1, 20) : 5;
+	for (int seed = 2; seed <= max_seeds; ++seed) {
+		if (is_cancelled && is_cancelled()) {
 			break;
+		}
+		if (explicit_seeds) {
+			if (timeout_sec > 0 && (total_pnr_sec + last_seed_sec) >= static_cast<double>(timeout_sec)) {
+				break;
+			}
+		} else {
+			if (total_pnr_sec >= 10.0 || (total_pnr_sec + last_seed_sec) >= 10.0) {
+				break;
+			}
 		}
 		fs::path seed_timing = fs::path(tmp_dir) / std::format("pnr_timing_seed{}.json", seed);
 		fs::remove(seed_timing, ec_rm);
@@ -1123,6 +1136,9 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 		}
 	};
 
+	seed_fmax_results_.clear();
+	median_seed_ = 0;
+
 	if (seed_runs.empty()) {
 		if (!load_from_files(seed1_timing.string(), synth_json.string(), out_error)) {
 			return false;
@@ -1131,11 +1147,17 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 		return true;
 	}
 
+	// Preserve seed-order Fmax list for per-seed reporting before sorting by Fmax to pick median
+	for (const auto &sr : seed_runs) {
+		seed_fmax_results_.emplace_back(sr.seed, sr.primary_fmax);
+	}
+
 	std::sort(seed_runs.begin(), seed_runs.end(), [](const seed_run &a, const seed_run &b) {
 		return a.primary_fmax < b.primary_fmax;
 	});
 
 	const auto &median_run = seed_runs[seed_runs.size() / 2];
+	median_seed_ = median_run.seed;
 	if (!load_from_files(median_run.timing_path.string(), synth_json.string(), out_error)) {
 		return false;
 	}
@@ -1179,6 +1201,19 @@ std::string nextpnr_timing_analyzer::generate_timing_markdown(bool reg_to_reg_on
 				: std::format("**{:.2f} MHz**", cd.achieved_mhz);
 			md += std::format("| `{}` | {:.2f} MHz | {} | {} | {} |\n",
 			                  cd.domain_name, cd.constraint_mhz, fmax_str, slack_str, status);
+		}
+		if (seed_fmax_results_.size() > 1) {
+			md += std::format("\n*Per-seed Fmax ({} seeds): ", seed_fmax_results_.size());
+			for (size_t i = 0; i < seed_fmax_results_.size(); ++i) {
+				if (i > 0) md += ", ";
+				const auto &[sid, fmax] = seed_fmax_results_[i];
+				if (sid == median_seed_) {
+					md += std::format("seed {} = **{:.2f} MHz** (median)", sid, fmax);
+				} else {
+					md += std::format("seed {} = {:.2f} MHz", sid, fmax);
+				}
+			}
+			md += "*\n";
 		}
 		md += "\n";
 	}

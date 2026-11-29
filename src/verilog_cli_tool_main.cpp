@@ -519,7 +519,7 @@ int main(int argc, char **argv)
 
 	size_t top_k = 3;
 	int show_code = 1;
-	int seeds = 1;
+	int seeds = 0;
 	bool show_segments = false;
 	bool all_paths = false;
 	bool no_group = false;
@@ -541,7 +541,7 @@ int main(int argc, char **argv)
 
 	app.add_option("-k,--top-k", top_k, "Maximum number of critical paths/bottlenecks to display (default: 3)");
 	app.add_option("-c,--show-code", show_code, "RTL source lines per hop: 1=inline snippet (default), >1=multi-line block, 0=off");
-	app.add_option("--seeds", seeds, "Number of placement seeds in --pnr mode (default: 1)");
+	app.add_option("--seeds", seeds, "Number of placement seeds in --pnr mode (1-20; default: adaptive up to 5 within 10s)");
 	app.add_flag("--segments", show_segments, "Show full hop-by-hop cell/pin/net segments in --pnr mode");
 	app.add_flag("--all-paths", all_paths, "Include async I/O pad paths in --pnr mode (default: Reg -> Reg only)");
 	app.add_flag("--no-group", no_group, "Do not group converging paths by sink endpoint");
@@ -1489,7 +1489,7 @@ int main(int argc, char **argv)
 			}
 		}
 
-		if (!pnr_analyzer.synthesize_and_route(cfg, sources, err)) {
+		if (!pnr_analyzer.synthesize_and_route(cfg, sources, err, 600, nullptr, seeds)) {
 			std::cerr << std::format("On-demand synthesis and place-and-route failed: {}\n", err);
 			return 1;
 		}

@@ -139,8 +139,9 @@ public:
 	bool load_from_json_strings(std::string_view timing_json_content, std::string_view netlist_json_content, std::string &out_error);
 
 	// Synthesize RTL with Yosys and run nextpnr on demand
+	// requested_seeds == 0: adaptive multi-seed (up to 5 seeds within 10s budget); >= 1: run exact seed count
 	bool synthesize_and_route(const fpga_target_config &cfg, std::span<const std::string> sources, std::string &out_error,
-	                          int timeout_sec = 600, std::function<bool()> is_cancelled = nullptr);
+	                          int timeout_sec = 600, std::function<bool()> is_cancelled = nullptr, int requested_seeds = 0);
 
 	// Access parsed metrics
 	// Clean and normalize synthetic net names (e.g. cpu8008.A_reg.load_SB_LUT4... -> cpu8008.A_reg.load)
@@ -186,6 +187,8 @@ private:
 	std::vector<device_resource_utilization> utilization_;
 	std::vector<timing_critical_path> critical_paths_;
 	std::vector<timing_endpoint_summary> detailed_endpoints_;
+	std::vector<std::pair<int, double>> seed_fmax_results_; // (seed_id, primary_fmax_mhz) in seed order
+	int median_seed_{0};
 
 	// Netlist cache for correlation
 	struct cell_info {

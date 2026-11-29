@@ -17,7 +17,7 @@ struct verilog_pnr_timing_args {
 	std::string safe_file;
 	std::string requested_module;
 	size_t top_k{3};
-	int seeds{1};
+	int seeds{0}; // 0 = adaptive up to 5 seeds within 10s budget; >= 1 = explicit seed count
 	int timeout_sec{600};
 	std::optional<int> wait_sec;
 	bool group_by_sink{true};
