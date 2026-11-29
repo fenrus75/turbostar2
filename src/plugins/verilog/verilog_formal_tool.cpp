@@ -1224,6 +1224,12 @@ std::string verilog_formal_tool::execute(agentlib::tool_context &ctx)
 	auto fs_sec = ctx.fs_security;
 	const bool is_cli = ctx.is_cli_mode;
 
+	const bool wants_parallel =
+	    (args_.mode == "mutate" || args_.mode == "gaps" || args_.requested_module.empty());
+	const auto concurrency_hint = wants_parallel
+	                                  ? agentlib::task_concurrency_hint::parallel()
+	                                  : agentlib::task_concurrency_hint::sequential();
+
 	auto run_res = agentlib::background_task_manager::get_instance().run_with_wait(
 		"formal", "verilog_formal", target_label, effective_wait, wait_is_default, ctx,
 		[self_args, fs_sec, is_cli](agentlib::background_task_handle &handle, std::string &out_result, std::string &out_summary) -> bool {
@@ -1234,7 +1240,8 @@ std::string verilog_formal_tool::execute(agentlib::tool_context &ctx)
 			bool ok = true;
 			out_result = worker_tool.execute_with_handle(worker_ctx, handle, ok, out_summary);
 			return ok;
-		});
+		},
+		concurrency_hint);
 
 	if (!run_res.completed) {
 		set_success(ctx, std::format("Background task {}", run_res.task_id));

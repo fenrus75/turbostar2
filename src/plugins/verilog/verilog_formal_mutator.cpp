@@ -732,47 +732,65 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 		ofs << patched_v;
 	}
 
-	// 3. For each configured testbench, compile ONCE with Verilator and screen remaining survivors
-	for (size_t tb_idx = 0; tb_idx < cfg.testbench_files.size(); ++tb_idx) {
-		if (handle.is_cancelled()) {
-			break;
-		}
-		// Check if any survivors remain un-caught
-		bool any_left = false;
-		for (size_t idx : survivor_indices) {
-			if (outcomes[idx].verdict == mutation_verdict::pending) {
-				any_left = true;
-				break;
-			}
-		}
-		if (!any_left) {
-			break;
-		}
+	// 3. Compile & screen configured testbenches against remaining survivors.
+	//    When multiple testbenches exist (e.g. a top-level CPU with dozens of instruction TBs),
+	//    compile and screen testbenches in parallel across `sim_budget` workers with early-exit
+	//    as soon as all survivors are caught.
+	const size_t sim_budget = std::max<size_t>(
+	    1, (cfg.max_inner_workers > 0)
+	           ? static_cast<size_t>(cfg.max_inner_workers)
+	           : static_cast<size_t>(handle.allocated_workers()));
 
+	std::mutex outcome_mu;
+	std::atomic<size_t> remaining_uncaught{0};
+	for (size_t idx : survivor_indices) {
+		if (outcomes[idx].verdict == mutation_verdict::pending) {
+			remaining_uncaught.fetch_add(1);
+		}
+	}
+	std::atomic<size_t> tbs_done{0};
+
+	auto screen_one_tb = [&](size_t tb_idx, bool fanout_inner) {
+		if (handle.is_cancelled() || remaining_uncaught.load() == 0) {
+			return;
+		}
+		std::error_code lec;
 		fs::path tb_dir = sim_dir / std::format("tb_{}", tb_idx);
 		fs::path obj_dir = tb_dir / "obj_dir";
-		fs::create_directories(tb_dir, ec);
+		fs::create_directories(tb_dir, lec);
 
 		std::string compile_files;
 		for (const auto &src : cfg.rtl_files) {
-			fs::path canon = fs::weakly_canonical(src, ec);
-			ec.clear();
+			fs::path canon = fs::weakly_canonical(src, lec);
+			lec.clear();
 			if (replaced_def_files.contains(canon.string())) {
 				continue; // Replaced by mut_v
 			}
 			compile_files += " " + fs_utils::escape_shell_arg(canon.string());
 		}
 		compile_files += " " + fs_utils::escape_shell_arg(mut_v.string());
-		fs::path tb_canon = fs::weakly_canonical(cfg.testbench_files[tb_idx], ec);
-		compile_files += " " + fs_utils::escape_shell_arg(ec ? cfg.testbench_files[tb_idx] : tb_canon.string());
+		fs::path tb_canon = fs::weakly_canonical(cfg.testbench_files[tb_idx], lec);
+		const fs::path tb_resolved = lec ? fs::path(cfg.testbench_files[tb_idx]) : tb_canon;
+		lec.clear();
+		compile_files += " " + fs_utils::escape_shell_arg(tb_resolved.string());
 
 		std::string inc_flags;
 		if (!cfg.project_root.empty()) {
 			inc_flags += " -I" + fs_utils::escape_shell_arg(cfg.project_root);
 		}
-		fs::path tb_parent = (ec ? fs::path(cfg.testbench_files[tb_idx]) : tb_canon).parent_path();
+		fs::path tb_parent = tb_resolved.parent_path();
 		if (!tb_parent.empty()) {
 			inc_flags += " -I" + fs_utils::escape_shell_arg(tb_parent.string());
+		}
+		// Add RTL source directories via -y so testbenches that instantiate auxiliary peripheral
+		// modules outside the DUT hierarchy (e.g. `dipswitch`) resolve them automatically.
+		std::set<std::string> rtl_dirs;
+		for (const auto &src : cfg.rtl_files) {
+			fs::path dir = fs::weakly_canonical(src, lec).parent_path();
+			lec.clear();
+			if (!dir.empty() && rtl_dirs.insert(dir.string()).second) {
+				inc_flags += " -y " + fs_utils::escape_shell_arg(dir.string());
+			}
 		}
 
 		std::string vcmd = std::format(
@@ -787,16 +805,17 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 		std::string vout;
 		{
 			scoped_worker_slot slot(cfg.shared_worker_slots, handle);
-			if (handle.is_cancelled()) {
-				break;
+			if (handle.is_cancelled() || remaining_uncaught.load() == 0) {
+				fs::remove_all(tb_dir, lec);
+				return;
 			}
 			vout = fs_utils::execute_command_sync(vcmd, 90, [&handle]() { return handle.is_cancelled(); });
 		}
 		fs::path sim_bin = obj_dir / "Vmut_tb";
-		if (!fs::is_regular_file(sim_bin, ec)) {
+		if (!fs::is_regular_file(sim_bin, lec)) {
+			std::lock_guard<std::mutex> lk(outcome_mu);
 			if (out_skip_reason.empty()) {
 				std::string first_err = extract_first_matching_line(vout, "%Error");
-				// Strip verbose temp directory prefix so the actual Verilator diagnostic isn't truncated
 				std::string sim_prefix = sim_dir.string() + "/";
 				if (size_t p = first_err.find(sim_prefix); p != std::string::npos) {
 					first_err.erase(p, sim_prefix.size());
@@ -813,26 +832,29 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 					                              fs::path(cfg.testbench_files[tb_idx]).filename().string());
 				}
 			}
-			continue;
+			fs::remove_all(tb_dir, lec);
+			return;
 		}
 
 		// Run golden (+MUTSEL=0) and verify baseline passes before trusting mutant failures
 		fs::path gold_run_dir = tb_dir / "run_0";
-		fs::create_directories(gold_run_dir / "wave", ec);
-		fs::path sim_bin_abs = fs::absolute(sim_bin, ec);
-		ec.clear();
+		fs::create_directories(gold_run_dir / "wave", lec);
+		fs::path sim_bin_abs = fs::absolute(sim_bin, lec);
+		lec.clear();
 		std::string gold_cmd = std::format("cd {} && {} +MUTSEL=0 2>&1",
 		                                   fs_utils::escape_shell_arg(gold_run_dir.string()),
 		                                   fs_utils::escape_shell_arg(sim_bin_abs.string()));
 		std::string gold_raw;
 		{
 			scoped_worker_slot slot(cfg.shared_worker_slots, handle);
-			if (handle.is_cancelled()) {
-				break;
+			if (handle.is_cancelled() || remaining_uncaught.load() == 0) {
+				fs::remove_all(tb_dir, lec);
+				return;
 			}
 			gold_raw = fs_utils::execute_command_sync(gold_cmd, 30, [&handle]() { return handle.is_cancelled(); });
 		}
 		if (sim_output_failed(gold_raw)) {
+			std::lock_guard<std::mutex> lk(outcome_mu);
 			if (out_skip_reason.empty()) {
 				std::string first_err = trim_sv_str(gold_raw);
 				if (size_t nl = first_err.find('\n'); nl != std::string::npos) {
@@ -845,87 +867,153 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 				                              fs::path(cfg.testbench_files[tb_idx]).filename().string(),
 				                              first_err);
 			}
-			continue;
+			fs::remove_all(tb_dir, lec);
+			return;
 		}
 		std::string gold_norm = verilog_formal_mutator::normalize_sim_stdout(gold_raw);
 		fs::path gold_vcd_path = find_first_vcd_in_dir(gold_run_dir);
 		std::string gold_vcd_bytes = gold_vcd_path.empty() ? "" : read_normalized_vcd_bytes(gold_vcd_path);
-
-		// Run each un-caught survivor (+MUTSEL=k+1) in parallel
-		std::atomic<size_t> next_k{0};
-		const size_t sim_budget = (cfg.max_inner_workers > 0)
-		                              ? static_cast<size_t>(cfg.max_inner_workers)
-		                              : static_cast<size_t>(handle.allocated_workers());
-		const size_t n_workers = std::max<size_t>(1, std::min(sim_budget, survivor_indices.size()));
-		std::vector<std::thread> workers;
-		workers.reserve(n_workers);
 		std::string tb_name = fs::path(cfg.testbench_files[tb_idx]).filename().string();
 
-		for (size_t w = 0; w < n_workers; ++w) {
-			workers.emplace_back([&]() {
-				while (!handle.is_cancelled()) {
-					size_t k = next_k.fetch_add(1);
-					if (k >= survivor_indices.size()) {
-						break;
+		auto run_one_mutant = [&](size_t k) {
+			size_t out_idx = survivor_indices[k];
+			{
+				std::lock_guard<std::mutex> lk(outcome_mu);
+				if (outcomes[out_idx].verdict != mutation_verdict::pending) {
+					return; // Already caught by another testbench
+				}
+			}
+			fs::path rdir = tb_dir / std::format("run_{}", k + 1);
+			std::error_code rec;
+			fs::create_directories(rdir / "wave", rec);
+			std::string rcmd = std::format("cd {} && {} +MUTSEL={} 2>&1",
+			                               fs_utils::escape_shell_arg(rdir.string()),
+			                               fs_utils::escape_shell_arg(sim_bin_abs.string()),
+			                               k + 1);
+			std::string rout;
+			double dt = 0.0;
+			{
+				scoped_worker_slot slot(cfg.shared_worker_slots, handle);
+				if (handle.is_cancelled()) {
+					fs::remove_all(rdir, rec);
+					return;
+				}
+				auto t0 = std::chrono::steady_clock::now();
+				rout = fs_utils::execute_command_sync(
+				    rcmd, 20, [&handle]() { return handle.is_cancelled(); });
+				auto t1 = std::chrono::steady_clock::now();
+				dt = std::chrono::duration<double>(t1 - t0).count();
+			}
+
+			const bool sim_failed = sim_output_failed(rout);
+			mutation_verdict new_verdict = mutation_verdict::pending;
+			std::string new_detail;
+
+			if (sim_failed) {
+				new_verdict = mutation_verdict::sim_caught_assert;
+				new_detail = std::format("Caught by testbench `{}` assertion/failure", tb_name);
+			} else {
+				bool diff_found = false;
+				std::string diff_kind;
+				if (!gold_vcd_bytes.empty()) {
+					fs::path mvcd = find_first_vcd_in_dir(rdir);
+					if (!mvcd.empty() && read_normalized_vcd_bytes(mvcd) != gold_vcd_bytes) {
+						diff_found = true;
+						diff_kind = "VCD waveform diverged";
 					}
-					size_t out_idx = survivor_indices[k];
-					if (outcomes[out_idx].verdict != mutation_verdict::pending) {
-						continue; // Already caught by an earlier testbench
+				}
+				if (!diff_found) {
+					std::string mnorm = verilog_formal_mutator::normalize_sim_stdout(rout);
+					if (mnorm != gold_norm) {
+						diff_found = true;
+						diff_kind = "printed stdout diverged";
 					}
-					fs::path rdir = tb_dir / std::format("run_{}", k + 1);
-					std::error_code lec;
-					fs::create_directories(rdir / "wave", lec);
-					std::string rcmd = std::format("cd {} && {} +MUTSEL={} 2>&1",
-					                               fs_utils::escape_shell_arg(rdir.string()),
-					                               fs_utils::escape_shell_arg(sim_bin_abs.string()),
-					                               k + 1);
-					std::string rout;
-					{
-						scoped_worker_slot slot(cfg.shared_worker_slots, handle);
-						if (handle.is_cancelled()) {
-							fs::remove_all(rdir, lec);
+				}
+				if (diff_found) {
+					new_verdict = mutation_verdict::sim_caught_diff;
+					new_detail =
+					    std::format("Testbench `{}` passed, but {} (weak oracle + formal gap)", tb_name, diff_kind);
+				}
+			}
+
+			{
+				std::lock_guard<std::mutex> lk(outcome_mu);
+				outcomes[out_idx].elapsed_sec += dt;
+				if (new_verdict != mutation_verdict::pending &&
+				    outcomes[out_idx].verdict == mutation_verdict::pending) {
+					outcomes[out_idx].verdict = new_verdict;
+					outcomes[out_idx].detail = std::move(new_detail);
+					if (remaining_uncaught.load() > 0) {
+						remaining_uncaught.fetch_sub(1);
+					}
+				}
+			}
+			fs::remove_all(rdir, rec);
+		};
+
+		if (fanout_inner) {
+			std::atomic<size_t> next_k{0};
+			const size_t n_workers = std::max<size_t>(1, std::min(sim_budget, survivor_indices.size()));
+			std::vector<std::thread> workers;
+			workers.reserve(n_workers);
+			for (size_t w = 0; w < n_workers; ++w) {
+				workers.emplace_back([&]() {
+					while (!handle.is_cancelled() && remaining_uncaught.load() > 0) {
+						size_t k = next_k.fetch_add(1);
+						if (k >= survivor_indices.size()) {
 							break;
 						}
-						auto t0 = std::chrono::steady_clock::now();
-						rout = fs_utils::execute_command_sync(
-						    rcmd, 20, [&handle]() { return handle.is_cancelled(); });
-						auto t1 = std::chrono::steady_clock::now();
-						outcomes[out_idx].elapsed_sec += std::chrono::duration<double>(t1 - t0).count();
+						run_one_mutant(k);
 					}
+				});
+			}
+			for (auto &t : workers) {
+				if (t.joinable()) {
+					t.join();
+				}
+			}
+		} else {
+			for (size_t k = 0; k < survivor_indices.size(); ++k) {
+				if (handle.is_cancelled() || remaining_uncaught.load() == 0) {
+					break;
+				}
+				run_one_mutant(k);
+			}
+		}
 
-					const bool sim_failed = sim_output_failed(rout);
+		fs::remove_all(tb_dir, lec);
+		size_t done = tbs_done.fetch_add(1) + 1;
+		if (!cfg.quiet_progress && cfg.testbench_files.size() > 1) {
+			handle.set_stage(std::format("Sim screening {} (TB {}/{}, {} left)",
+			                             cfg.module_name, done, cfg.testbench_files.size(),
+			                             remaining_uncaught.load()));
+		}
+	};
 
-					if (sim_failed) {
-						outcomes[out_idx].verdict = mutation_verdict::sim_caught_assert;
-						outcomes[out_idx].detail = std::format("Caught by testbench `{}` assertion/failure", tb_name);
-					} else {
-						bool diff_found = false;
-						std::string diff_kind;
-						if (!gold_vcd_bytes.empty()) {
-							fs::path mvcd = find_first_vcd_in_dir(rdir);
-							if (!mvcd.empty() && read_normalized_vcd_bytes(mvcd) != gold_vcd_bytes) {
-								diff_found = true;
-								diff_kind = "VCD waveform diverged";
-							}
-						}
-						if (!diff_found) {
-							std::string mnorm = verilog_formal_mutator::normalize_sim_stdout(rout);
-							if (mnorm != gold_norm) {
-								diff_found = true;
-								diff_kind = "printed stdout diverged";
-							}
-						}
-						if (diff_found) {
-							outcomes[out_idx].verdict = mutation_verdict::sim_caught_diff;
-							outcomes[out_idx].detail =
-							    std::format("Testbench `{}` passed, but {} (weak oracle + formal gap)", tb_name, diff_kind);
-						}
+	if (cfg.testbench_files.size() <= 1 || sim_budget <= 1) {
+		for (size_t tb_idx = 0; tb_idx < cfg.testbench_files.size(); ++tb_idx) {
+			if (handle.is_cancelled() || remaining_uncaught.load() == 0) {
+				break;
+			}
+			screen_one_tb(tb_idx, /*fanout_inner=*/true);
+		}
+	} else {
+		std::atomic<size_t> next_tb{0};
+		const size_t tb_threads = std::min(cfg.testbench_files.size(), sim_budget);
+		std::vector<std::thread> tb_pool;
+		tb_pool.reserve(tb_threads);
+		for (size_t w = 0; w < tb_threads; ++w) {
+			tb_pool.emplace_back([&]() {
+				while (!handle.is_cancelled() && remaining_uncaught.load() > 0) {
+					size_t tb_idx = next_tb.fetch_add(1);
+					if (tb_idx >= cfg.testbench_files.size()) {
+						break;
 					}
-					fs::remove_all(rdir, lec);
+					screen_one_tb(tb_idx, /*fanout_inner=*/false);
 				}
 			});
 		}
-		for (auto &t : workers) {
+		for (auto &t : tb_pool) {
 			if (t.joinable()) {
 				t.join();
 			}
