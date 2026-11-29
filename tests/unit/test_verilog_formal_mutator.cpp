@@ -275,6 +275,9 @@ static void test_multi_module_mutsel_rewrite_and_sim_only_report()
 	assert(ov.find("no `*_props.sv`") != std::string::npos);
 	std::string gaps = verilog::verilog_formal_mutator::format_gaps_markdown(sim_only, "", 5);
 	assert(gaps.find("src/cpu8086_top.sv:42") != std::string::npos);
+	std::string full_vfs = verilog::verilog_formal_mutator::format_full_vfs_report(reps, "");
+	assert(full_vfs.find("### All Evaluated Mutants (`cpu8086_top`, 1)") != std::string::npos);
+	assert(full_vfs.find("`src/cpu8086_top.sv:42`") != std::string::npos);
 }
 
 int main()

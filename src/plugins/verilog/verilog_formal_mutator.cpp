@@ -2174,6 +2174,34 @@ std::string verilog_formal_mutator::format_full_vfs_report(std::span<const modul
 	oss << format_overview_markdown(reports) << "\n";
 	for (const auto &r : reports) {
 		oss << format_gaps_markdown(r, project_root, /*max_findings=*/50) << "\n";
+		if (!r.outcomes.empty()) {
+			oss << std::format("### All Evaluated Mutants (`{}`, {})\n\n", r.module_name, r.outcomes.size());
+			oss << "| # | Location | Mutation | Verdict | Time | Detail |\n";
+			oss << "| :---: | :--- | :--- | :--- | :---: | :--- |\n";
+			for (const auto &o : r.outcomes) {
+				std::string loc = o.candidate.source_file.empty()
+				                      ? "-"
+				                      : std::format("{}:{}", o.candidate.source_file, o.candidate.source_line);
+				std::string det = o.detail;
+				for (char &c : det) {
+					if (c == '\n' || c == '\r' || c == '|') {
+						c = ' ';
+					}
+				}
+				if (det.size() > 120) {
+					det.resize(117);
+					det += "...";
+				}
+				oss << std::format("| {} | `{}` | {} | `{}` | {:.2f}s | {} |\n",
+				                   o.candidate.id,
+				                   loc,
+				                   o.candidate.human_summary(),
+				                   verdict_label(o.verdict),
+				                   o.elapsed_sec,
+				                   det.empty() ? "-" : det);
+			}
+			oss << "\n";
+		}
 	}
 	return oss.str();
 }
