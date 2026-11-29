@@ -348,7 +348,7 @@ std::vector<mutation_candidate> generate_mutations(const mutation_run_config &cf
 				param_args += std::format(" -G {}={}", pk, pv);
 			}
 			sf << "plugin -i slang\n";
-			sf << std::format("read_slang{} --top {} -DFORMAL{}\n", param_args, cfg.module_name, file_args);
+			sf << std::format("read_slang --keep-hierarchy{} --top {} -DFORMAL{}\n", param_args, cfg.module_name, file_args);
 		} else {
 			sf << std::format("read_verilog -sv -formal{}\n", file_args);
 			for (const auto &[pk, pv] : cfg.parameters) {
@@ -364,11 +364,13 @@ std::vector<mutation_candidate> generate_mutations(const mutation_run_config &cf
 		const auto formal_mods = verilog_module_scanner::discover_modules_in_files(cfg.formal_files);
 		for (const auto &fm : formal_mods) {
 			sf << std::format("select -del {}\n", fm.module_name);
+			sf << std::format("select -del {}$*\n", fm.module_name);
 		}
-		sf << "select -del *_props\n";
+		sf << "select -del *_props*\n";
 		for (const auto &sub : cfg.skip_submodules) {
 			if (!sub.empty() && sub != cfg.module_name) {
 				sf << std::format("select -del {}\n", sub);
+				sf << std::format("select -del {}$*\n", sub);
 			}
 		}
 		// Request 2x max_mutations so any post-filtered lines still yield the full requested budget.
@@ -405,8 +407,14 @@ std::vector<mutation_candidate> generate_mutations(const mutation_run_config &cf
 			continue;
 		}
 		// Skip any mutation inside bound formal property modules or independently verified submodules
-		if (cand->module_name.ends_with("_props") || cand->cell_name.find("u_props") != std::string::npos ||
-		    (cand->module_name != cfg.module_name && cfg.skip_submodules.contains(cand->module_name))) {
+		// (handles both plain names and read_slang --keep-hierarchy names like `div_mod$cpu.u_div`).
+		std::string base_mod_name = cand->module_name;
+		if (size_t dollar = base_mod_name.find('$'); dollar != std::string::npos) {
+			base_mod_name = base_mod_name.substr(0, dollar);
+		}
+		if (base_mod_name.ends_with("_props") || cand->module_name.find("_props") != std::string::npos ||
+		    cand->cell_name.find("u_props") != std::string::npos ||
+		    (base_mod_name != cfg.module_name && cfg.skip_submodules.contains(base_mod_name))) {
 			continue;
 		}
 		// Skip Yosys $mem_v2 internal clock/reset/async-enable tie-off ports: mutating RD_SRST,
@@ -574,37 +582,10 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 	fs::create_directories(sim_dir, ec);
 
 	// 1. Build a single multiplexed mutated_<mod>.v from prepped.il using `mutate -ctrl mutsel 16 <k>`.
-	//    Collect all modules touched by survivors (supports both top-level and submodule mutations),
-	//    strip bound formal checker instances, lower $mem/$bwmux primitives, and emit all touched modules.
+	//    Yosys automatically threads `mutsel` from mutated leaf submodules up through intermediate
+	//    modules to `cfg.module_name`. Selecting `w:mutsel %m` (plus `cfg.module_name`) captures
+	//    exactly the modules modified by `mutate -ctrl` without touching unrelated huge modules (like RAMs).
 	const auto formal_mods = verilog_module_scanner::discover_modules_in_files(cfg.formal_files);
-	std::set<std::string> mutated_mods;
-	for (size_t idx : survivor_indices) {
-		const auto &mname = outcomes[idx].candidate.module_name;
-		mutated_mods.insert(mname.empty() ? cfg.module_name : mname);
-	}
-	if (mutated_mods.empty()) {
-		mutated_mods.insert(cfg.module_name);
-	}
-
-	// Identify which RTL files define any module in `mutated_mods` so we replace ONLY those files
-	// with `mut_v`, and also select any co-located modules from those same files.
-	auto discovered = verilog_module_scanner::discover_modules_in_files(cfg.rtl_files);
-	std::set<std::string> replaced_def_files;
-	for (const auto &d : discovered) {
-		if (mutated_mods.contains(d.module_name)) {
-			replaced_def_files.insert(fs::weakly_canonical(d.source_file, ec).string());
-			ec.clear();
-		}
-	}
-	std::set<std::string> select_mods = mutated_mods;
-	for (const auto &d : discovered) {
-		std::string canon = fs::weakly_canonical(d.source_file, ec).string();
-		ec.clear();
-		if (replaced_def_files.contains(canon)) {
-			select_mods.insert(d.module_name);
-		}
-	}
-
 	fs::path mut_v = sim_dir / std::format("mutated_{}.v", cfg.module_name);
 	fs::path ys_file = sim_dir / "make_mut_sim.ys";
 	{
@@ -613,8 +594,12 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 		sf << "chformal -remove\n";
 		for (const auto &fm : formal_mods) {
 			sf << std::format("delete */t:{}\n", fm.module_name);
+			sf << std::format("delete */t:{}$*\n", fm.module_name);
+			sf << std::format("delete {}\n", fm.module_name);
+			sf << std::format("delete {}$*\n", fm.module_name);
 		}
-		sf << "delete */t:*_props\n";
+		sf << "delete */t:*_props*\n";
+		sf << "delete *_props*\n";
 		for (size_t k = 0; k < survivor_indices.size(); ++k) {
 			const auto &cand = outcomes[survivor_indices[k]].candidate;
 			// Insert `-ctrl mutsel 16 <k+1>` right after `mutate `
@@ -624,12 +609,10 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 			}
 			sf << cmd_with_ctrl << "\n";
 		}
-		// Scope memory_map, techmap, and opt_clean to `select_mods` ONLY so large unmutated
-		// child memories (e.g. 64KB RAMs) are never expanded into flip-flops.
-		std::string select_line = "select";
-		for (const auto &sm : select_mods) {
-			select_line += " " + sm;
-		}
+		// Select only `cfg.module_name` and modules that received a `mutsel` wire (mutated children
+		// + intermediate bridges) so unmutated submodules keep their original RTL files (preserving
+		// unpacked arrays like `dut.u_regfile.gpr[i]` and avoiding memory_map on huge RAMs).
+		std::string select_line = std::format("select {} w:mutsel %m", cfg.module_name);
 		sf << select_line << "\n";
 		sf << "memory_map\n";
 		sf << "techmap t:$bwmux t:$bmux t:$demux t:$lut t:$sop t:$alu t:$fa t:$lcu t:$macc\n";
@@ -668,7 +651,8 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 	}
 
 	// 2. Rewrite `mutsel` from module port into internal `$value$plusargs("MUTSEL=%d", mutsel)` reg
-	//    for every mutated module in `mut_v`.
+	//    on the top mutated module (`cfg.module_name`) ONLY — child and intermediate modules keep
+	//    their `mutsel` input port driven cleanly by their parent instantiation.
 	std::string patched_v;
 	{
 		std::ifstream ifs(mut_v, std::ios::binary);
@@ -676,9 +660,73 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 			patched_v.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
 		}
 	}
-	for (const auto &mname : mutated_mods) {
-		patched_v = verilog_formal_mutator::rewrite_mutsel_port_to_plusargs(patched_v, mname, "mutsel", 16);
+	patched_v = verilog_formal_mutator::rewrite_mutsel_port_to_plusargs(patched_v, cfg.module_name, "mutsel", 16);
+
+	// Discover every module actually emitted into `mut_v` (including escaped `read_slang --keep-hierarchy`
+	// names like `\div_mod$cpu.u_div`), and rewrite references to UNMUTATED escaped submodule types
+	// (`\regfile_mod$cpu.u_regfile ` -> `regfile_mod `) back to their original RTL module names so
+	// Verilator links them against their untouched `.sv` sources.
+	std::set<std::string> emitted_mods;
+	{
+		size_t scan = 0;
+		while ((scan = patched_v.find("module ", scan)) != std::string::npos) {
+			if (scan == 0 || patched_v[scan - 1] == '\n') {
+				size_t ns = scan + 7;
+				while (ns < patched_v.size() && patched_v[ns] == ' ') ++ns;
+				size_t ne = ns;
+				while (ne < patched_v.size() && patched_v[ne] != '(' && patched_v[ne] != ' ' &&
+				       patched_v[ne] != '\n' && patched_v[ne] != '\r') {
+					++ne;
+				}
+				if (ne > ns) {
+					std::string m = patched_v.substr(ns, ne - ns);
+					if (!m.empty() && m.front() == '\\') {
+						m.erase(0, 1);
+					}
+					emitted_mods.insert(std::move(m));
+				}
+			}
+			scan += 7;
+		}
 	}
+	emitted_mods.insert(cfg.module_name);
+
+	auto rtl_discovered = verilog_module_scanner::discover_modules_in_files(cfg.rtl_files);
+	std::set<std::string> known_rtl_mods;
+	std::set<std::string> replaced_def_files;
+	for (const auto &d : rtl_discovered) {
+		known_rtl_mods.insert(d.module_name);
+		if (emitted_mods.contains(d.module_name)) {
+			replaced_def_files.insert(fs::weakly_canonical(d.source_file, ec).string());
+			ec.clear();
+		}
+	}
+
+	// Rewrite `\<rtl_mod>$<hier_path> ` -> `<rtl_mod> ` when `<rtl_mod>$<hier_path>` is not in `emitted_mods`
+	{
+		size_t pos = 0;
+		while ((pos = patched_v.find('\\', pos)) != std::string::npos) {
+			size_t end = pos + 1;
+			while (end < patched_v.size() && patched_v[end] != ' ' && patched_v[end] != '\t' &&
+			       patched_v[end] != '\n' && patched_v[end] != '\r' && patched_v[end] != '(' &&
+			       patched_v[end] != ';') {
+				++end;
+			}
+			std::string_view esc = std::string_view(patched_v).substr(pos + 1, end - (pos + 1));
+			size_t dollar = esc.find('$');
+			if (dollar != std::string_view::npos && dollar > 0) {
+				std::string base(esc.substr(0, dollar));
+				std::string full(esc);
+				if (known_rtl_mods.contains(base) && !emitted_mods.contains(full)) {
+					patched_v.replace(pos, end - pos, base);
+					pos += base.size();
+					continue;
+				}
+			}
+			pos = end;
+		}
+	}
+
 	{
 		std::ofstream ofs(mut_v, std::ios::binary | std::ios::trunc);
 		ofs << patched_v;
@@ -718,12 +766,22 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 		fs::path tb_canon = fs::weakly_canonical(cfg.testbench_files[tb_idx], ec);
 		compile_files += " " + fs_utils::escape_shell_arg(ec ? cfg.testbench_files[tb_idx] : tb_canon.string());
 
+		std::string inc_flags;
+		if (!cfg.project_root.empty()) {
+			inc_flags += " -I" + fs_utils::escape_shell_arg(cfg.project_root);
+		}
+		fs::path tb_parent = (ec ? fs::path(cfg.testbench_files[tb_idx]) : tb_canon).parent_path();
+		if (!tb_parent.empty()) {
+			inc_flags += " -I" + fs_utils::escape_shell_arg(tb_parent.string());
+		}
+
 		std::string vcmd = std::format(
-		    "cd {} && PATH={} {} --binary --sv --timing --assert --trace -Wno-fatal -Wno-WIDTH -Wno-UNOPTFLAT "
+		    "cd {} && PATH={} {} --binary --sv --timing --assert --trace -Wno-fatal -Wno-WIDTH -Wno-UNOPTFLAT{} "
 		    "--Mdir {} -o Vmut_tb {} 2>&1",
 		    fs_utils::escape_shell_arg(tb_dir.string()),
 		    fs_utils::escape_shell_arg(path_prefix),
 		    fs_utils::escape_shell_arg(cfg.verilator_bin),
+		    inc_flags,
 		    fs_utils::escape_shell_arg(obj_dir.string()),
 		    compile_files);
 		std::string vout;
