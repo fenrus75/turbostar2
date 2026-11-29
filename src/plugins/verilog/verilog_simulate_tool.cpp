@@ -1,5 +1,6 @@
 #include "plugins/verilog/verilog_simulate_tool.h"
 #include "plugins/verilog/verilog_coverage_report.h"
+#include "plugins/verilog/verilog_design_vfs.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1361,6 +1362,20 @@ std::string verilog_simulate_tool::execute_with_handle(agentlib::tool_context &c
 			verilog::verilog_coverage_report::apply_and_save_deltas(cov_tmp_dir / "verilog_coverage_last.json", cov_stats);
 			std::string detailed_md = verilog::verilog_coverage_report::format_detailed_markdown(cov_stats, dat_files.size(), formal_covers);
 			verilog::verilog_coverage_report::write_report_file(cov_tmp_dir / "verilog_coverage.md", detailed_md);
+			// Also persist per-module coverage sidecars under system://verilog/design/<rel_dir>/<stem>.coverage.md
+			for (const auto &ms : cov_stats) {
+				std::vector<verilog::module_coverage_stats> single_stat{ms};
+				std::vector<verilog::formal_coverpoint> mod_covers;
+				for (const auto &fc : formal_covers) {
+					if (fc.module_name == ms.module_name) {
+						mod_covers.push_back(fc);
+					}
+				}
+				std::string mod_cov_md = verilog::verilog_coverage_report::format_detailed_markdown(
+				    single_stat, dat_files.size(), mod_covers);
+				std::string src_f = ms.rel_file.empty() ? ms.module_name : ms.rel_file;
+				verilog::verilog_design_vfs::write_sidecar(root_path.string(), src_f, "coverage.md", mod_cov_md);
+			}
 			bool is_cli = verilog::fpga_project_settings::is_cli_mode();
 			coverage_summary_md = verilog::verilog_coverage_report::format_summary_markdown(cov_stats, dat_files.size(), !is_cli, formal_covers);
 			if (is_cli && (args_.verbose || cov_stats.size() == 1)) {

@@ -1,0 +1,855 @@
+#include "plugins/verilog/verilog_design_vfs.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <ctre.hpp>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <map>
+#include <set>
+#include <sstream>
+#include <vector>
+
+#include "fs_utils.h"
+#include "plugins/verilog/verilog_module_scanner.h"
+#include "vfs/system_vfs_provider.h"
+
+namespace fs = std::filesystem;
+
+namespace verilog
+{
+
+namespace
+{
+
+constexpr std::string_view kDesignPrefix = "verilog/design/";
+
+std::string trim_sv(std::string_view sv)
+{
+	while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) {
+		sv.remove_prefix(1);
+	}
+	while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) {
+		sv.remove_suffix(1);
+	}
+	return std::string(sv);
+}
+
+std::string collapse_ws(std::string_view sv)
+{
+	std::string out;
+	out.reserve(sv.size());
+	bool in_ws = false;
+	for (char c : sv) {
+		if (std::isspace(static_cast<unsigned char>(c))) {
+			if (!out.empty() && !in_ws) {
+				out.push_back(' ');
+			}
+			in_ws = true;
+		} else {
+			out.push_back(c);
+			in_ws = false;
+		}
+	}
+	while (!out.empty() && out.back() == ' ') {
+		out.pop_back();
+	}
+	return out;
+}
+
+// Validate a relative VFS subpath under `verilog/design/` against path traversal and control bytes.
+bool is_safe_design_subpath(std::string_view untrusted_subpath)
+{
+	if (untrusted_subpath.empty()) {
+		return true;
+	}
+	if (untrusted_subpath.front() == '/' || untrusted_subpath.front() == '\\') {
+		return false;
+	}
+	for (char c : untrusted_subpath) {
+		if (c == '\0' || c == '\\') {
+			return false;
+		}
+	}
+	fs::path p(untrusted_subpath);
+	if (p.is_absolute()) {
+		return false;
+	}
+	for (const auto &part : p) {
+		if (part == "..") {
+			return false;
+		}
+	}
+	return true;
+}
+
+fs::path design_disk_root()
+{
+	return fs::path(fs_utils::get_project_tmp_dir()) / "verilog_design";
+}
+
+fs::path current_project_root()
+{
+	std::error_code ec;
+	fs::path cwd = fs::current_path(ec);
+	return ec ? fs::path(".") : cwd;
+}
+
+std::string read_text_file(const fs::path &p)
+{
+	std::ifstream ifs(p, std::ios::binary);
+	if (!ifs.is_open()) {
+		return {};
+	}
+	std::ostringstream ss;
+	ss << ifs.rdbuf();
+	return ss.str();
+}
+
+// Resolve a `<rel_stem>.mermaid` subpath under `verilog/design/` to its underlying `.sv` or `.v` source file.
+std::optional<fs::path> resolve_mermaid_source_file(const fs::path &proj_root, std::string_view safe_subpath)
+{
+	constexpr std::string_view kExt = ".mermaid";
+	if (!safe_subpath.ends_with(kExt) || safe_subpath.size() <= kExt.size()) {
+		return std::nullopt;
+	}
+	std::string stem(safe_subpath.substr(0, safe_subpath.size() - kExt.size()));
+	std::error_code ec;
+	for (const char *ext : {".sv", ".v"}) {
+		fs::path cand = proj_root / (stem + ext);
+		if (fs::is_regular_file(cand, ec)) {
+			return cand;
+		}
+		ec.clear();
+	}
+	return std::nullopt;
+}
+
+bool is_ident_char(char c) noexcept
+{
+	return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+}
+
+bool is_ident_start(char c) noexcept
+{
+	return std::isalpha(static_cast<unsigned char>(c)) || c == '_';
+}
+
+// Simple SV tokenizer for FSM extraction (operates on comment-stripped source).
+struct sv_token {
+	std::string text;
+	size_t pos{0};
+};
+
+std::vector<sv_token> tokenize_sv(std::string_view src)
+{
+	std::vector<sv_token> toks;
+	size_t i = 0;
+	while (i < src.size()) {
+		if (std::isspace(static_cast<unsigned char>(src[i]))) {
+			++i;
+			continue;
+		}
+		if (src[i] == '"') {
+			size_t start = i++;
+			while (i < src.size() && src[i] != '"') {
+				if (src[i] == '\\' && i + 1 < src.size()) ++i;
+				++i;
+			}
+			if (i < src.size()) ++i;
+			toks.push_back({std::string(src.substr(start, i - start)), start});
+			continue;
+		}
+		if (is_ident_start(src[i])) {
+			size_t start = i++;
+			while (i < src.size() && is_ident_char(src[i])) ++i;
+			toks.push_back({std::string(src.substr(start, i - start)), start});
+			continue;
+		}
+		if (std::isdigit(static_cast<unsigned char>(src[i])) || src[i] == '\'') {
+			size_t start = i++;
+			while (i < src.size() && (is_ident_char(src[i]) || src[i] == '\'')) ++i;
+			toks.push_back({std::string(src.substr(start, i - start)), start});
+			continue;
+		}
+		// Two-character operators
+		if (i + 1 < src.size()) {
+			std::string_view two = src.substr(i, 2);
+			if (two == "<=" || two == "==" || two == "!=" || two == "&&" || two == "||" || two == ">=") {
+				toks.push_back({std::string(two), i});
+				i += 2;
+				continue;
+			}
+		}
+		toks.push_back({std::string(1, src[i]), i});
+		++i;
+	}
+	return toks;
+}
+
+// Extract balanced parenthesized expression starting at toks[idx] == "(".
+// Advances idx past the matching ")".
+std::string parse_paren_expr(const std::vector<sv_token> &toks, size_t &idx, std::string_view src)
+{
+	if (idx >= toks.size() || toks[idx].text != "(") {
+		return "";
+	}
+	size_t open_pos = toks[idx].pos;
+	int depth = 0;
+	while (idx < toks.size()) {
+		if (toks[idx].text == "(") {
+			++depth;
+		} else if (toks[idx].text == ")") {
+			--depth;
+			if (depth == 0) {
+				size_t close_pos = toks[idx].pos;
+				++idx;
+				if (close_pos > open_pos + 1) {
+					return collapse_ws(src.substr(open_pos + 1, close_pos - (open_pos + 1)));
+				}
+				return "";
+			}
+		}
+		++idx;
+	}
+	return "";
+}
+
+struct fsm_transition {
+	std::string from;
+	std::string to;
+	std::string label;
+};
+
+// Recursively parse a statement or `begin ... end` block inside a `case (state)` branch,
+// recording every transition assigned to one of `state_vars` where the RHS is a known enum state.
+void parse_branch_stmt(const std::vector<sv_token> &toks,
+                       size_t &idx,
+                       size_t limit,
+                       std::string_view src,
+                       const std::string &from_state,
+                       const std::set<std::string> &state_vars,
+                       const std::set<std::string> &enum_states,
+                       const std::string &guard_label,
+                       std::vector<fsm_transition> &out_edges)
+{
+	if (idx >= limit) {
+		return;
+	}
+
+	if (toks[idx].text == "begin") {
+		++idx;
+		// Optional named block `: block_name`
+		if (idx + 1 < limit && toks[idx].text == ":") {
+			idx += 2;
+		}
+		while (idx < limit && toks[idx].text != "end") {
+			parse_branch_stmt(toks, idx, limit, src, from_state, state_vars, enum_states, guard_label, out_edges);
+		}
+		if (idx < limit && toks[idx].text == "end") {
+			++idx;
+		}
+		return;
+	}
+
+	if (toks[idx].text == "if") {
+		++idx;
+		std::string cond = parse_paren_expr(toks, idx, src);
+		std::string then_guard = guard_label.empty() ? cond : std::format("{} && {}", guard_label, cond);
+		parse_branch_stmt(toks, idx, limit, src, from_state, state_vars, enum_states, then_guard, out_edges);
+		if (idx < limit && toks[idx].text == "else") {
+			++idx;
+			if (idx < limit && toks[idx].text == "if") {
+				// `else if` keeps its own crisp condition label rather than accumulating long negated chains
+				parse_branch_stmt(toks, idx, limit, src, from_state, state_vars, enum_states, guard_label, out_edges);
+			} else {
+				std::string else_guard = guard_label.empty() ? "else" : std::format("{} / else", guard_label);
+				parse_branch_stmt(toks, idx, limit, src, from_state, state_vars, enum_states, else_guard, out_edges);
+			}
+		}
+		return;
+	}
+
+	// Assignment: `<state_var> = <rhs>;` or `<state_var> <= <rhs>;`
+	if (state_vars.contains(toks[idx].text) && idx + 2 < limit &&
+	    (toks[idx + 1].text == "=" || toks[idx + 1].text == "<=")) {
+		idx += 2;
+		size_t rhs_start = idx;
+		size_t semi = idx;
+		while (semi < limit && toks[semi].text != ";") {
+			++semi;
+		}
+		// Check for ternary: `<cond> ? <ST_A> : <ST_B>`
+		size_t qmark = limit;
+		size_t colon = limit;
+		int pdepth = 0;
+		for (size_t k = rhs_start; k < semi; ++k) {
+			if (toks[k].text == "(") ++pdepth;
+			else if (toks[k].text == ")") --pdepth;
+			else if (pdepth == 0 && toks[k].text == "?" && qmark == limit) qmark = k;
+			else if (pdepth == 0 && toks[k].text == ":" && qmark != limit && colon == limit) colon = k;
+		}
+		if (qmark < colon && colon + 1 < semi) {
+			std::string t_cond = collapse_ws(src.substr(toks[rhs_start].pos, toks[qmark].pos - toks[rhs_start].pos));
+			std::string t_true = toks[qmark + 1].text;
+			std::string t_false = toks[colon + 1].text;
+			if (enum_states.contains(t_true)) {
+				std::string lbl = guard_label.empty() ? t_cond : std::format("{} && {}", guard_label, t_cond);
+				out_edges.push_back({from_state, t_true, lbl});
+			}
+			if (enum_states.contains(t_false)) {
+				std::string neg = std::format("!({})", t_cond);
+				if (t_cond.find(' ') == std::string::npos && !t_cond.starts_with("!")) {
+					neg = "!" + t_cond;
+				}
+				std::string lbl = guard_label.empty() ? neg : std::format("{} && {}", guard_label, neg);
+				out_edges.push_back({from_state, t_false, lbl});
+			}
+		} else if (rhs_start < semi && enum_states.contains(toks[rhs_start].text)) {
+			out_edges.push_back({from_state, toks[rhs_start].text, guard_label});
+		}
+		idx = (semi < limit) ? (semi + 1) : limit;
+		return;
+	}
+
+	// Skip any other statement up to `;` (or `endcase` / `end`)
+	while (idx < limit && toks[idx].text != ";" && toks[idx].text != "end" && toks[idx].text != "endcase") {
+		if (toks[idx].text == "begin") {
+			int d = 1;
+			++idx;
+			while (idx < limit && d > 0) {
+				if (toks[idx].text == "begin") ++d;
+				else if (toks[idx].text == "end") --d;
+				++idx;
+			}
+			return;
+		}
+		++idx;
+	}
+	if (idx < limit && toks[idx].text == ";") {
+		++idx;
+	}
+}
+
+std::string sanitize_mermaid_label(std::string_view label)
+{
+	std::string out;
+	out.reserve(label.size());
+	for (char c : label) {
+		if (c == '\n' || c == '\r') {
+			out.push_back(' ');
+		} else if (c == ':') {
+			out.push_back(';');
+		} else {
+			out.push_back(c);
+		}
+	}
+	if (out.size() > 72) {
+		out.resize(69);
+		out += "...";
+	}
+	return out;
+}
+
+} // namespace
+
+std::string verilog_design_vfs::relative_design_stem(std::string_view project_root,
+                                                     std::string_view source_file)
+{
+	std::error_code ec;
+	fs::path src_p(source_file);
+	fs::path rel = src_p;
+	if (!project_root.empty()) {
+		fs::path root_canon = fs::weakly_canonical(fs::path(project_root), ec);
+		ec.clear();
+		fs::path src_canon = fs::weakly_canonical(src_p, ec);
+		ec.clear();
+		fs::path r = fs::relative(src_canon, root_canon, ec);
+		if (!ec && !r.empty() && !r.generic_string().starts_with("..")) {
+			rel = r;
+		}
+	}
+	rel.replace_extension("");
+	std::string s = rel.generic_string();
+	while (!s.empty() && s.front() == '/') {
+		s.erase(0, 1);
+	}
+	if (s.starts_with("./")) {
+		s.erase(0, 2);
+	}
+	return s;
+}
+
+std::string verilog_design_vfs::sidecar_uri(std::string_view project_root,
+                                            std::string_view source_file,
+                                            std::string_view kind)
+{
+	std::string stem = relative_design_stem(project_root, source_file);
+	if (stem.empty()) {
+		stem = fs::path(source_file).stem().string();
+	}
+	return std::format("system://{}{}.{}", kDesignPrefix, stem, kind);
+}
+
+fs::path verilog_design_vfs::sidecar_disk_path(std::string_view project_root,
+                                               std::string_view source_file,
+                                               std::string_view kind)
+{
+	std::string stem = relative_design_stem(project_root, source_file);
+	if (stem.empty()) {
+		stem = fs::path(source_file).stem().string();
+	}
+	return design_disk_root() / std::format("{}.{}", stem, kind);
+}
+
+std::string verilog_design_vfs::write_sidecar(std::string_view project_root,
+                                              std::string_view source_file,
+                                              std::string_view kind,
+                                              std::string_view content)
+{
+	fs::path dest = sidecar_disk_path(project_root, source_file, kind);
+	std::error_code ec;
+	fs::create_directories(dest.parent_path(), ec);
+	std::ofstream ofs(dest, std::ios::binary | std::ios::trunc);
+	if (ofs.is_open()) {
+		ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+	}
+	return sidecar_uri(project_root, source_file, kind);
+}
+
+std::optional<std::string> verilog_design_vfs::extract_fsm_mermaid(std::string_view sv_source,
+                                                                   std::string_view source_label)
+{
+	std::string clean = verilog_module_scanner::strip_comments(std::string(sv_source));
+
+	// 1. Find `typedef enum ... { ... } <enum_type>;` declarations
+	struct enum_def {
+		std::string type_name;
+		std::vector<std::string> state_order;
+		std::set<std::string> state_set;
+	};
+	std::vector<enum_def> enums;
+	for (auto m : ctre::search_all<R"(typedef\s+enum\b[^{]*\{([^}]+)\}\s*([A-Za-z_][A-Za-z0-9_]*)\s*;)">(clean)) {
+		std::string body = m.get<1>().to_string();
+		std::string tname = m.get<2>().to_string();
+		enum_def ed;
+		ed.type_name = tname;
+		size_t pos = 0;
+		while (pos < body.size()) {
+			size_t comma = body.find(',', pos);
+			std::string_view item = (comma == std::string_view::npos) ? std::string_view(body).substr(pos)
+			                                                          : std::string_view(body).substr(pos, comma - pos);
+			pos = (comma == std::string_view::npos) ? body.size() : (comma + 1);
+			if (size_t eq = item.find('='); eq != std::string_view::npos) {
+				item = item.substr(0, eq);
+			}
+			std::string sname = trim_sv(item);
+			if (!sname.empty() && is_ident_start(sname.front())) {
+				ed.state_order.push_back(sname);
+				ed.state_set.insert(sname);
+			}
+		}
+		if (ed.state_order.size() >= 2) {
+			enums.push_back(std::move(ed));
+		}
+	}
+	if (enums.empty()) {
+		return std::nullopt;
+	}
+
+	auto toks = tokenize_sv(clean);
+	if (toks.empty()) {
+		return std::nullopt;
+	}
+
+	// 2. For each enum type, find variables declared with that type and `case (<var>)` transition tables
+	for (const auto &ed : enums) {
+		std::set<std::string> state_vars;
+		for (size_t i = 0; i + 1 < toks.size(); ++i) {
+			if (toks[i].text == ed.type_name && is_ident_start(toks[i + 1].text.front())) {
+				size_t j = i + 1;
+				while (j < toks.size() && toks[j].text != ";" && toks[j].text != ")" && toks[j].text != "(") {
+					if (is_ident_start(toks[j].text.front())) {
+						state_vars.insert(toks[j].text);
+					}
+					++j;
+					while (j < toks.size() && toks[j].text != "," && toks[j].text != ";" &&
+					       toks[j].text != ")" && toks[j].text != "(") {
+						++j;
+					}
+					if (j < toks.size() && toks[j].text == ",") {
+						++j;
+					}
+				}
+			}
+		}
+		if (state_vars.empty()) {
+			continue;
+		}
+
+		// Detect reset state (e.g. `if (rst) ... state <= ST_RESET;`)
+		std::string reset_state;
+		std::string reset_cond;
+		for (size_t i = 0; i + 3 < toks.size(); ++i) {
+			if (toks[i].text == "if" && toks[i + 1].text == "(") {
+				size_t k = i + 1;
+				std::string cond = parse_paren_expr(toks, k, clean);
+				if (cond.find("rst") == std::string::npos && cond.find("reset") == std::string::npos &&
+				    cond.find("RST") == std::string::npos) {
+					continue;
+				}
+				// Scan the reset block (up to `end` or `;`) for `<state_var> <= <ENUM_STATE>`
+				size_t scan_end = std::min(toks.size(), k + 40);
+				for (size_t s = k; s + 2 < scan_end; ++s) {
+					if (toks[s].text == "else") break;
+					if (state_vars.contains(toks[s].text) &&
+					    (toks[s + 1].text == "<=" || toks[s + 1].text == "=") &&
+					    ed.state_set.contains(toks[s + 2].text)) {
+						reset_state = toks[s + 2].text;
+						reset_cond = cond;
+						break;
+					}
+				}
+				if (!reset_state.empty()) {
+					break;
+				}
+			}
+		}
+
+		// Find `case (<state_var>)` ... `endcase` blocks
+		std::vector<fsm_transition> edges;
+		for (size_t i = 0; i + 3 < toks.size(); ++i) {
+			if (toks[i].text != "case" && toks[i].text != "casez" && toks[i].text != "casex") {
+				continue;
+			}
+			size_t k = i + 1;
+			std::string sel = parse_paren_expr(toks, k, clean);
+			if (!state_vars.contains(sel)) {
+				continue;
+			}
+			// Find matching `endcase`
+			size_t endcase_idx = k;
+			int cdepth = 1;
+			while (endcase_idx < toks.size() && cdepth > 0) {
+				if (toks[endcase_idx].text == "case" || toks[endcase_idx].text == "casez" ||
+				    toks[endcase_idx].text == "casex") {
+					++cdepth;
+				} else if (toks[endcase_idx].text == "endcase") {
+					--cdepth;
+					if (cdepth == 0) break;
+				}
+				++endcase_idx;
+			}
+
+			// Walk each `<ENUM_STATE>:` branch
+			while (k < endcase_idx) {
+				if (ed.state_set.contains(toks[k].text) && k + 1 < endcase_idx && toks[k + 1].text == ":") {
+					std::string from_st = toks[k].text;
+					k += 2;
+					parse_branch_stmt(toks, k, endcase_idx, clean, from_st, state_vars, ed.state_set, "", edges);
+				} else {
+					++k;
+				}
+			}
+		}
+
+		if (edges.empty()) {
+			continue;
+		}
+
+		// Deduplicate identical (from, to, label) edges while preserving source order
+		std::vector<fsm_transition> unique_edges;
+		std::set<std::string> seen_edge_keys;
+		std::set<std::string> has_outgoing;
+		std::set<std::string> has_incoming;
+		if (!reset_state.empty()) {
+			has_incoming.insert(reset_state);
+		}
+		for (const auto &e : edges) {
+			std::string clean_lbl = sanitize_mermaid_label(e.label);
+			std::string key = std::format("{}->{}|{}", e.from, e.to, clean_lbl);
+			if (seen_edge_keys.insert(key).second) {
+				unique_edges.push_back({e.from, e.to, std::move(clean_lbl)});
+				has_outgoing.insert(e.from);
+				has_incoming.insert(e.to);
+			}
+		}
+
+		std::ostringstream oss;
+		oss << std::format("%% FSM extracted from {} ({}: {} states, {} transitions)\n",
+		                   source_label.empty() ? "RTL" : source_label,
+		                   ed.type_name, ed.state_order.size(), unique_edges.size());
+		oss << "stateDiagram-v2\n";
+		if (!reset_state.empty()) {
+			oss << std::format("    [*] --> {} : {}\n", reset_state, sanitize_mermaid_label(reset_cond));
+		}
+		for (const auto &e : unique_edges) {
+			if (e.label.empty()) {
+				oss << std::format("    {} --> {}\n", e.from, e.to);
+			} else {
+				oss << std::format("    {} --> {} : {}\n", e.from, e.to, e.label);
+			}
+		}
+
+		// Flag states with no outgoing or no incoming transitions as helpful sanity comments
+		for (const auto &st : ed.state_order) {
+			if (!has_incoming.contains(st)) {
+				oss << std::format("    %% Note: state {} has no incoming transition in case(state)\n", st);
+			}
+			if (!has_outgoing.contains(st)) {
+				oss << std::format("    %% Note: state {} has no outgoing transition in case(state)\n", st);
+			}
+		}
+		return oss.str();
+	}
+
+	return std::nullopt;
+}
+
+void verilog_design_vfs::register_vfs_subtree()
+{
+	static std::atomic<bool> registered{false};
+	if (registered.exchange(true)) {
+		return;
+	}
+
+	turbostar::system_vfs_provider::register_extension_registrar([](turbostar::system_vfs_provider &provider) {
+		provider.register_description(
+		    "verilog/design",
+		    "Mirrored RTL design hierarchy holding per-module formal (.formal.md), mutation (.mutation.md), "
+		    "coverage (.coverage.md), and live FSM state diagram (.mermaid) sidecars.");
+
+		turbostar::dynamic_subtree_handler handler;
+
+		handler.exists = [](const std::string &path) -> bool {
+			if (path == "verilog/design" || path == "verilog/design/") {
+				return true;
+			}
+			if (!path.starts_with(kDesignPrefix)) {
+				return false;
+			}
+			std::string untrusted_sub = path.substr(kDesignPrefix.size());
+			while (!untrusted_sub.empty() && untrusted_sub.back() == '/') {
+				untrusted_sub.pop_back();
+			}
+			if (!is_safe_design_subpath(untrusted_sub)) {
+				return false;
+			}
+			const std::string &safe_sub = untrusted_sub;
+			std::error_code ec;
+			fs::path disk_p = design_disk_root() / safe_sub;
+			if (fs::exists(disk_p, ec)) {
+				return true;
+			}
+			ec.clear();
+			fs::path proj_root = current_project_root();
+			if (fs::is_directory(proj_root / safe_sub, ec)) {
+				return true;
+			}
+			ec.clear();
+			if (auto sv_src = resolve_mermaid_source_file(proj_root, safe_sub)) {
+				return extract_fsm_mermaid(read_text_file(*sv_src), safe_sub).has_value();
+			}
+			return false;
+		};
+
+		handler.read_file = [](const std::string &path,
+		                       const std::string & /*query*/) -> std::optional<agentlib::vfs_file_handle> {
+			if (!path.starts_with(kDesignPrefix)) {
+				return std::nullopt;
+			}
+			std::string untrusted_sub = path.substr(kDesignPrefix.size());
+			if (!is_safe_design_subpath(untrusted_sub) || untrusted_sub.empty()) {
+				return std::nullopt;
+			}
+			const std::string &safe_sub = untrusted_sub;
+
+			std::string content;
+			std::error_code ec;
+			fs::path disk_p = design_disk_root() / safe_sub;
+			if (fs::is_regular_file(disk_p, ec)) {
+				content = read_text_file(disk_p);
+			} else if (auto sv_src = resolve_mermaid_source_file(current_project_root(), safe_sub)) {
+				fs::path rel_sv = fs::relative(*sv_src, current_project_root(), ec);
+				std::string lbl = (!ec && !rel_sv.empty()) ? rel_sv.generic_string() : sv_src->filename().string();
+				auto mermaid = extract_fsm_mermaid(read_text_file(*sv_src), lbl);
+				if (!mermaid.has_value()) {
+					return std::nullopt;
+				}
+				content = std::move(*mermaid);
+			} else {
+				return std::nullopt;
+			}
+
+			return std::make_shared<agentlib::string_content_buffer>(std::move(content));
+		};
+
+		handler.get_file_info = [](const std::string &clean_path) -> std::optional<agentlib::vfs_file_info> {
+			if (clean_path == "verilog/design" || clean_path == "verilog/design/") {
+				agentlib::vfs_file_info info;
+				info.uri = "system://verilog/design/";
+				info.type = 'D';
+				info.details = "Mirrored RTL design hierarchy (per-module formal, mutation, coverage, and FSM .mermaid sidecars)";
+				return info;
+			}
+			if (!clean_path.starts_with(kDesignPrefix)) {
+				return std::nullopt;
+			}
+			std::string untrusted_sub = clean_path.substr(kDesignPrefix.size());
+			while (!untrusted_sub.empty() && untrusted_sub.back() == '/') {
+				untrusted_sub.pop_back();
+			}
+			if (!is_safe_design_subpath(untrusted_sub)) {
+				return std::nullopt;
+			}
+			const std::string &safe_sub = untrusted_sub;
+
+			std::error_code ec;
+			fs::path disk_p = design_disk_root() / safe_sub;
+			if (fs::is_regular_file(disk_p, ec)) {
+				std::string content = read_text_file(disk_p);
+				agentlib::vfs_file_info info;
+				info.uri = "system://" + std::string(kDesignPrefix) + safe_sub;
+				info.type = 'F';
+				info.size = content.size();
+				info.size_in_lines = static_cast<size_t>(std::count(content.begin(), content.end(), '\n')) + 1;
+				info.details = "Persisted per-module Verilog verification report";
+				return info;
+			}
+			ec.clear();
+			fs::path proj_root = current_project_root();
+			if (fs::is_directory(disk_p, ec) || fs::is_directory(proj_root / safe_sub, ec)) {
+				agentlib::vfs_file_info info;
+				info.uri = "system://" + std::string(kDesignPrefix) + safe_sub + "/";
+				info.type = 'D';
+				info.details = "RTL design sidecar directory";
+				return info;
+			}
+			ec.clear();
+			if (auto sv_src = resolve_mermaid_source_file(proj_root, safe_sub)) {
+				auto mermaid = extract_fsm_mermaid(read_text_file(*sv_src), safe_sub);
+				if (mermaid.has_value()) {
+					agentlib::vfs_file_info info;
+					info.uri = "system://" + std::string(kDesignPrefix) + safe_sub;
+					info.type = 'F';
+					info.size = mermaid->size();
+					info.size_in_lines = static_cast<size_t>(std::count(mermaid->begin(), mermaid->end(), '\n')) + 1;
+					info.details = "Live FSM stateDiagram-v2 extracted from RTL";
+					return info;
+				}
+			}
+			return std::nullopt;
+		};
+
+		handler.list_directory = [](const std::string &norm_prefix) -> std::vector<agentlib::vfs_file_info> {
+			std::vector<agentlib::vfs_file_info> results;
+			if (!norm_prefix.starts_with(kDesignPrefix)) {
+				return results;
+			}
+			std::string untrusted_sub = norm_prefix.substr(kDesignPrefix.size());
+			while (!untrusted_sub.empty() && untrusted_sub.back() == '/') {
+				untrusted_sub.pop_back();
+			}
+			if (!is_safe_design_subpath(untrusted_sub)) {
+				return results;
+			}
+			const std::string &safe_sub = untrusted_sub;
+			std::map<std::string, agentlib::vfs_file_info> entries;
+
+			auto add_rel_entry = [&](const std::string &rel_path, char type, size_t size, size_t lines,
+			                         std::string details) {
+				std::string_view rem = rel_path;
+				if (!safe_sub.empty()) {
+					std::string pfx = safe_sub + "/";
+					if (!rem.starts_with(pfx)) {
+						return;
+					}
+					rem.remove_prefix(pfx.size());
+				}
+				if (rem.empty()) {
+					return;
+				}
+				size_t slash = rem.find('/');
+				if (slash != std::string_view::npos) {
+					std::string dir_name(rem.substr(0, slash));
+					std::string uri = safe_sub.empty()
+					                      ? std::format("system://{}{}/", kDesignPrefix, dir_name)
+					                      : std::format("system://{}{}/{}/", kDesignPrefix, safe_sub, dir_name);
+					if (!entries.contains(uri)) {
+						agentlib::vfs_file_info info;
+						info.uri = uri;
+						info.type = 'D';
+						info.details = "RTL design sidecar directory";
+						entries[uri] = std::move(info);
+					}
+				} else {
+					std::string uri = std::format("system://{}{}", kDesignPrefix, rel_path);
+					if (!entries.contains(uri)) {
+						agentlib::vfs_file_info info;
+						info.uri = uri;
+						info.type = type;
+						info.size = size;
+						info.size_in_lines = lines;
+						info.details = std::move(details);
+						entries[uri] = std::move(info);
+					}
+				}
+			};
+
+			// 1. Persisted sidecar reports under <project_tmp>/verilog_design/
+			std::error_code ec;
+			fs::path disk_root = design_disk_root();
+			if (fs::is_directory(disk_root, ec)) {
+				for (const auto &it : fs::recursive_directory_iterator(
+				         disk_root, fs::directory_options::skip_permission_denied, ec)) {
+					if (it.is_regular_file(ec)) {
+						fs::path rel = fs::relative(it.path(), disk_root, ec);
+						if (!ec && !rel.empty()) {
+							std::string rel_s = rel.generic_string();
+							std::string content = read_text_file(it.path());
+							size_t lines = static_cast<size_t>(std::count(content.begin(), content.end(), '\n')) + 1;
+							std::string desc = "Persisted per-module Verilog verification report";
+							if (rel_s.ends_with(".formal.md")) desc = "Per-module SymbiYosys formal verification report";
+							else if (rel_s.ends_with(".mutation.md")) desc = "Per-module formal/sim mutation coverage report";
+							else if (rel_s.ends_with(".coverage.md")) desc = "Per-module Verilator line/port coverage report";
+							add_rel_entry(rel_s, 'F', content.size(), lines, std::move(desc));
+						}
+					}
+					ec.clear();
+				}
+			}
+
+			// 2. Live FSM .mermaid entries for synthesizable RTL files containing a detected FSM
+			fs::path proj_root = current_project_root();
+			auto rtl_files = verilog_module_scanner::find_synthesizable_files(proj_root.string());
+			for (const auto &f : rtl_files) {
+				std::string stem = relative_design_stem(proj_root.string(), f);
+				if (stem.empty()) {
+					continue;
+				}
+				std::string m_rel = stem + ".mermaid";
+				if (!safe_sub.empty() && !m_rel.starts_with(safe_sub + "/")) {
+					continue;
+				}
+				auto mermaid = extract_fsm_mermaid(read_text_file(f), stem + ".sv");
+				if (mermaid.has_value()) {
+					size_t lines = static_cast<size_t>(std::count(mermaid->begin(), mermaid->end(), '\n')) + 1;
+					add_rel_entry(m_rel, 'F', mermaid->size(), lines,
+					              "Live FSM stateDiagram-v2 extracted from RTL");
+				}
+			}
+
+			results.reserve(entries.size());
+			for (auto &[_, info] : entries) {
+				results.push_back(std::move(info));
+			}
+			return results;
+		};
+
+		provider.register_subtree_handler(std::string(kDesignPrefix), std::move(handler));
+	});
+}
+
+} // namespace verilog

@@ -19,6 +19,7 @@
 #include "mapped_file.h"
 #include "plugins/verilog/fpga_project_settings.h"
 #include "plugins/verilog/vcd_parser_cache.h"
+#include "plugins/verilog/verilog_design_vfs.h"
 #include "plugins/verilog/verilog_formal_mutator.h"
 #include "plugins/verilog/verilog_module_scanner.h"
 
@@ -1476,6 +1477,8 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 		    verilog::verilog_formal_mutator::run_modules(mut_configs, handle);
 
 		// Persist full report to <project_tmp>/verilog_formal_mutation.md for system://verilog/formal_mutation.md
+		// and per-module sidecars under system://verilog/design/<rel_dir>/<stem>.mutation.md so concurrent
+		// or single-module runs never clobber other modules' reports.
 		std::string full_vfs = verilog::verilog_formal_mutator::format_full_vfs_report(reports, root_path.string());
 		{
 			fs::path vfs_out = fs::path(fs_utils::get_project_tmp_dir()) / "verilog_formal_mutation.md";
@@ -1484,6 +1487,19 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 			if (ofs) {
 				ofs << full_vfs;
 			}
+		}
+		std::vector<std::string> mut_sidecar_uris;
+		mut_sidecar_uris.reserve(reports.size());
+		for (const auto &r : reports) {
+			std::string src_f = r.module_name;
+			if (auto it = mod_to_file_mut.find(r.module_name); it != mod_to_file_mut.end()) {
+				src_f = it->second;
+			}
+			std::vector<verilog::module_mutation_report> single_vec{r};
+			std::string per_mod_md =
+			    verilog::verilog_formal_mutator::format_full_vfs_report(single_vec, root_path.string());
+			mut_sidecar_uris.push_back(
+			    verilog::verilog_design_vfs::write_sidecar(root_path.string(), src_f, "mutation.md", per_mod_md));
 		}
 
 		std::ostringstream inline_out;
@@ -1499,6 +1515,11 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 			                  reports.front(), root_path.string(), static_cast<size_t>(args_.max_findings));
 		} else {
 			inline_out << verilog::verilog_formal_mutator::format_overview_markdown(reports);
+		}
+		if (mut_sidecar_uris.size() == 1) {
+			inline_out << std::format("\n*Per-module mutation report persisted to `{}`.*\n", mut_sidecar_uris.front());
+		} else if (mut_sidecar_uris.size() > 1) {
+			inline_out << "\n*Per-module mutation reports persisted under `system://verilog/design/<dir>/<module>.mutation.md`.*\n";
 		}
 
 		out_ok = true;
@@ -1967,8 +1988,11 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 	full_report << header.str();
 
 	size_t collapsed_cover_tables = 0;
+	std::vector<std::string> formal_sidecar_uris;
+	formal_sidecar_uris.reserve(outcomes.size());
 	// Detailed per-module diagnostics (failures, coverpoint tables, vacuity warnings)
 	for (const auto &mo : outcomes) {
+		const size_t mod_full_start = static_cast<size_t>(full_report.tellp());
 		bool proof_passed = false;
 		size_t unreached_covers = 0;
 		for (const auto &t : mo.tasks) {
@@ -2105,6 +2129,19 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 			report << err_sec;
 			full_report << err_sec;
 		}
+
+		// Persist per-module formal report to system://verilog/design/<rel_dir>/<stem>.formal.md
+		std::string mod_src = mo.module_name;
+		if (auto it = mod_to_file.find(mo.module_name); it != mod_to_file.end()) {
+			mod_src = it->second;
+		}
+		std::string full_so_far = full_report.str();
+		std::string mod_detail = (mod_full_start <= full_so_far.size()) ? full_so_far.substr(mod_full_start) : "";
+		std::string per_mod_doc = std::format("## Formal Verification Report: `{}` (`smtbmc {}`, depth={})\n",
+		                                      mo.module_name, solver, mo.effective_depth) +
+		                          mod_detail;
+		formal_sidecar_uris.push_back(
+		    verilog::verilog_design_vfs::write_sidecar(root_path.string(), mod_src, "formal.md", per_mod_doc));
 	}
 
 	// Persist full report to <project_tmp>/verilog_formal.md for system://verilog/formal.md
@@ -2122,10 +2159,13 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 			                      "Re-run with `--verbose` to print all coverpoints inline.\n",
 			                      collapsed_cover_tables);
 		} else {
+			std::string sidecar_hint =
+			    (formal_sidecar_uris.size() == 1)
+			        ? std::format("`{}` (or `system://verilog/formal.md`)", formal_sidecar_uris.front())
+			        : std::string("`system://verilog/formal.md` and per-module files under `system://verilog/design/`");
 			report << std::format("\n> [!TIP] {} passing coverpoint table(s) collapsed for brevity. "
-			                      "Full per-coverpoint breakdown is available at `system://verilog/formal.md` "
-			                      "(read with `fs_read_lines(path=\"system://verilog/formal.md\")` or filter with `?search=<module>`).\n",
-			                      collapsed_cover_tables);
+			                      "Full per-coverpoint breakdown is available at {}.\n",
+			                      collapsed_cover_tables, sidecar_hint);
 		}
 	}
 

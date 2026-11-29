@@ -207,6 +207,12 @@ static std::vector<system_vfs_provider::extension_registrar_fn> &extension_regis
 	return registrars;
 }
 
+static std::set<system_vfs_provider *> &active_providers()
+{
+	static std::set<system_vfs_provider *> instances;
+	return instances;
+}
+
 static std::string generate_toolcalls_summary(const std::string &query)
 {
 	auto stats = agentlib::tool_registry::get_instance().get_timing_stats();
@@ -963,10 +969,11 @@ bind <module> <module>_props #(
 		return generate_tool_family_detail("base");
 	});
 
-	// Invoke optional extension registrars (e.g. system_vfs_agent_extensions.cpp)
+	// Invoke optional extension registrars (e.g. system_vfs_agent_extensions.cpp, verilog_design_vfs)
 	std::vector<extension_registrar_fn> registrars_copy;
 	{
 		std::lock_guard<std::mutex> lock(extension_registrars_mutex());
+		active_providers().insert(this);
 		registrars_copy = extension_registrars();
 	}
 	for (const auto &fn : registrars_copy) {
@@ -974,6 +981,12 @@ bind <module> <module>_props #(
 			fn(*this);
 		}
 	}
+}
+
+system_vfs_provider::~system_vfs_provider()
+{
+	std::lock_guard<std::mutex> lock(extension_registrars_mutex());
+	active_providers().erase(this);
 }
 
 std::string system_vfs_provider::resolve_path(const std::string &uri, std::string *out_query) const
@@ -1155,8 +1168,17 @@ void system_vfs_provider::register_subtree_handler(const std::string &prefix, dy
 
 void system_vfs_provider::register_extension_registrar(extension_registrar_fn registrar)
 {
-	std::lock_guard<std::mutex> lock(extension_registrars_mutex());
-	extension_registrars().push_back(std::move(registrar));
+	std::vector<system_vfs_provider *> live_copy;
+	{
+		std::lock_guard<std::mutex> lock(extension_registrars_mutex());
+		extension_registrars().push_back(registrar);
+		live_copy.assign(active_providers().begin(), active_providers().end());
+	}
+	if (registrar) {
+		for (system_vfs_provider *inst : live_copy) {
+			registrar(*inst);
+		}
+	}
 }
 
 bool system_vfs_provider::exists(const std::string &uri) const
@@ -1708,6 +1730,11 @@ std::vector<agentlib::vfs_file_info> system_vfs_provider::list_directory(const s
 			lines = std::count(gen_content.begin(), gen_content.end(), '\n') + 1;
 		}
 		process_path(p, size, lines);
+	}
+
+	// 1b. Surface registered dynamic subtree directories (e.g. `verilog/design/` under `verilog/`)
+	for (const auto &[prefix, _] : subtree_handlers_) {
+		process_path(prefix, 0, 0);
 	}
 
 	// 2. Process embedded static docs URIs

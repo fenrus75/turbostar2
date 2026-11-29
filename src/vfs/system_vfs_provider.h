@@ -36,7 +36,7 @@ class system_vfs_provider : public agentlib::vfs_provider
 	using extension_registrar_fn = std::function<void(system_vfs_provider &)>;
 
 	system_vfs_provider();
-	~system_vfs_provider() override = default;
+	~system_vfs_provider() override;
 
 	bool exists(const std::string &uri) const override;
 	std::optional<agentlib::vfs_file_handle> read_file(const std::string &uri) override;

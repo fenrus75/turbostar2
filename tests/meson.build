@@ -222,6 +222,12 @@ test_verilog_formal_mutator = executable('test_verilog_formal_mutator',
   include_directories: inc)
 test('unit_verilog_formal_mutator', test_verilog_formal_mutator, suite: 'plugins', workdir: meson.project_source_root())
 
+test_verilog_design_vfs = executable('test_verilog_design_vfs',
+  ['unit/test_verilog_design_vfs.cpp'],
+  dependencies : [verilog_core_dep],
+  include_directories: inc)
+test('unit_verilog_design_vfs', test_verilog_design_vfs, suite: 'plugins', workdir: meson.project_source_root())
+
 test_verilog_sim_build_cache = executable('test_verilog_sim_build_cache',
   ['unit/test_verilog_sim_build_cache.cpp'],
   dependencies : [verilog_core_dep],

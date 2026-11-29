@@ -3,6 +3,7 @@
 #include <string>
 #include "agentlib/tool_registry.h"
 #include "fs_utils.h"
+#include "plugins/verilog/verilog_design_vfs.h"
 
 extern "C" {
 void register_vcd_file_info(void);
@@ -92,7 +93,7 @@ Timing closure works best when combining the structural view with the post-routi
 - **Tracking, Waiting & Cancelling (`manage_task`)**:
   Use `manage_task()` (list active/recent tasks with live progress), `manage_task(action="wait_any")` (return as soon as any running task completes — ideal after parallel `wait_sec=0` launches), `manage_task(task_id="...", wait_sec=90)` (wait for a specific task), or `manage_task(action="cancel", task_id="...")` to stop a running job early.
 - **Virtual Filesystem Reports & Templates (`system://`, `tmp://`)**:
-  Full logs, formal/coverage reports, task outputs, and SystemVerilog templates live under `system://` and `tmp://` (e.g. `system://tasks/index.md`, `system://tasks/<id>.md`, `system://verilog/formal.md`, `system://verilog/formal_mutation.md`, `system://verilog/coverage.md`, `system://verilog/bram_template.sv`, `system://verilog/formal_template_props.sv`, `system://verilog/formal_comb_template_props.sv`, `tmp://synthesis.log`) — read them with `fs_read_lines` / `fs_batch_read`, search them with `fs_grep_files`, or browse them with `fs_list_dir`.
+  Full logs, formal/coverage reports, task outputs, and SystemVerilog templates live under `system://` and `tmp://` (e.g. `system://tasks/index.md`, `system://tasks/<id>.md`, `system://verilog/formal.md`, `system://verilog/formal_mutation.md`, `system://verilog/coverage.md`, `system://verilog/design/<dir>/<module>.{formal.md,mutation.md,coverage.md,mermaid}` for non-clobbering per-module reports and live FSM state diagrams, `system://verilog/bram_template.sv`, `system://verilog/formal_template_props.sv`, `system://verilog/formal_comb_template_props.sv`, `tmp://synthesis.log`) — read them with `fs_read_lines` / `fs_batch_read`, search them with `fs_grep_files`, or browse them with `fs_list_dir`.
 )";
 
 inline std::string get_verilog_mcp_instructions()
@@ -117,6 +118,7 @@ inline void register_all_verilog_tools()
 	register_verilog_configure_testbench();
 	register_verilog_compile();
 	register_verilog_formal();
+	verilog_design_vfs::register_vfs_subtree();
 
 	if (!fs_utils::find_executable("yosys").empty()) {
 		register_vcd_signal_to_code();
