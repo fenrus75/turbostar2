@@ -291,12 +291,24 @@ std::vector<std::string> verilog_module_scanner::stage_readmem_files(std::span<c
 				continue;
 			}
 
-			// Look for the referenced file next to the RTL source file first, then recursively in work_dir
+			// Look for the referenced file next to the RTL/TB source file first, then up to 2 parent
+			// directories (e.g. `tb/tb_foo.sv` or `src/ram.sv` referencing `ram/init.hex` relative to
+			// project root), then recursively in work_dir for bare filenames.
 			std::filesystem::path src_dir = std::filesystem::path(fpath).parent_path();
 			std::filesystem::path found_p;
 			if (std::filesystem::is_regular_file(src_dir / ref_p, ec)) {
 				found_p = src_dir / ref_p;
-			} else if (ref_p.filename() == ref_p) {
+			} else {
+				ec.clear();
+				std::filesystem::path anc = src_dir.parent_path();
+				for (int up = 0; up < 2 && !anc.empty() && found_p.empty(); ++up, anc = anc.parent_path()) {
+					if (std::filesystem::is_regular_file(anc / ref_p, ec)) {
+						found_p = anc / ref_p;
+					}
+					ec.clear();
+				}
+			}
+			if (found_p.empty() && ref_p.filename() == ref_p) {
 				std::filesystem::recursive_directory_iterator it(
 				    work_dir, std::filesystem::directory_options::skip_permission_denied, ec);
 				std::filesystem::recursive_directory_iterator end;
