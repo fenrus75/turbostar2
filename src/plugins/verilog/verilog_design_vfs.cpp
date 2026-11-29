@@ -814,6 +814,7 @@ void verilog_design_vfs::register_vfs_subtree()
 							if (rel_s.ends_with(".formal.md")) desc = "Per-module SymbiYosys formal verification report";
 							else if (rel_s.ends_with(".mutation.md")) desc = "Per-module formal/sim mutation coverage report";
 							else if (rel_s.ends_with(".coverage.md")) desc = "Per-module Verilator line/port coverage report";
+							else if (rel_s.ends_with(".synthesis.log")) desc = "Per-module Verilator/Yosys/nextpnr synthesis log";
 							add_rel_entry(rel_s, 'F', content.size(), lines, std::move(desc));
 						}
 					}

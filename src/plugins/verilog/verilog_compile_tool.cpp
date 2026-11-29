@@ -14,6 +14,7 @@
 #include "fs_utils.h"
 #include "mapped_file.h"
 #include "plugins/verilog/fpga_project_settings.h"
+#include "plugins/verilog/verilog_design_vfs.h"
 #include "plugins/verilog/verilog_module_scanner.h"
 
 namespace tools
@@ -532,6 +533,22 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 		                            target_mod, active_sources.size(), sources.size());
 	}
 
+	std::string target_mod_src = args_.safe_file.empty() ? target_mod : args_.safe_file;
+	for (const auto &dm : all_mods) {
+		if (dm.module_name == target_mod) {
+			target_mod_src = dm.source_file;
+			break;
+		}
+	}
+	const std::string display_log_uri =
+	    (args_.requested_output_file == "tmp://synthesis.log")
+	        ? std::string("system://verilog/synthesis.log")
+	        : args_.requested_output_file;
+	auto persist_compile_logs = [&](const std::string &content, std::string &log_err) -> std::string {
+		write_compile_log(ctx, args_.safe_output_file, content, log_err);
+		return verilog::verilog_design_vfs::write_sidecar(project_root, target_mod_src, "synthesis.log", content);
+	};
+
 	std::string verilator_bin = fs_utils::find_executable("verilator");
 	std::string yosys_bin = fs_utils::find_executable("yosys");
 
@@ -571,21 +588,21 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 
 		if (!v_diag.errors.empty()) {
 			std::string log_err;
-			write_compile_log(ctx, args_.safe_output_file, combined_raw_log, log_err);
+			std::string sidecar_uri = persist_compile_logs(combined_raw_log, log_err);
 			size_t total_lines = count_log_lines(combined_raw_log);
 
 			std::string out = std::format("# Verilog Compile Report: `{}`\n\n", target_mod);
 			out += "- **Status**: **FAILED** (Verilator Syntax / Elaboration Error)\n";
 			out += std::format("- **Target Scope**: {}\n", scope_summary);
-			out += std::format("- **Full Log**: `{}` ({} lines, {} bytes)\n\n",
-			                   args_.requested_output_file, total_lines, combined_raw_log.size());
+			out += std::format("- **Full Log**: `{}` (per-module: `{}`, {} lines, {} bytes)\n\n",
+			                   display_log_uri, sidecar_uri, total_lines, combined_raw_log.size());
 			out += "## Errors\n\n";
 			for (const auto &e : v_diag.errors) {
 				out += std::format("- `{}`\n", e);
 			}
-			out += format_categorized_warnings(v_diag, {}, {}, args_.requested_output_file);
+			out += format_categorized_warnings(v_diag, {}, {}, display_log_uri);
 			out += std::format("\n> **Tip**: Inspect full context in `{}` using `fs_read_lines(path=\"{}\", start_line=1, end_line=100)`.\n",
-			                   args_.requested_output_file, args_.requested_output_file);
+			                   sidecar_uri, sidecar_uri);
 			set_failure(ctx, "Verilator compilation failed");
 			return out;
 		}
@@ -595,7 +612,7 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 		auto t_total_end = std::chrono::steady_clock::now();
 		double elapsed_s = std::chrono::duration<double>(t_total_end - t_total_start).count();
 		std::string log_err;
-		write_compile_log(ctx, args_.safe_output_file, combined_raw_log, log_err);
+		std::string sidecar_uri = persist_compile_logs(combined_raw_log, log_err);
 		size_t total_lines = count_log_lines(combined_raw_log);
 
 		std::string out = std::format("# Verilog Lint Report: `{}`\n\n", target_mod);
@@ -603,11 +620,11 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 		out += std::format("- **Target Scope**: {}\n", scope_summary);
 		out += std::format("- **Diagnostics Summary**: {} correctness warning(s), {} style/unused note(s)\n",
 		                   v_diag.correctness_warnings.size(), v_diag.style_warnings.size());
-		out += std::format("- **Full Log**: `{}` ({} lines, {} bytes)\n",
-		                   args_.requested_output_file, total_lines, combined_raw_log.size());
+		out += std::format("- **Full Log**: `{}` (per-module: `{}`, {} lines, {} bytes)\n",
+		                   display_log_uri, sidecar_uri, total_lines, combined_raw_log.size());
 
 		if (!v_diag.correctness_warnings.empty() || !v_diag.style_warnings.empty()) {
-			out += format_categorized_warnings(v_diag, {}, {}, args_.requested_output_file);
+			out += format_categorized_warnings(v_diag, {}, {}, display_log_uri);
 		} else {
 			out += "\n*No lint warnings or errors reported.*\n";
 		}
@@ -661,13 +678,13 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 
 	if (!yosys_ok) {
 		std::string log_err;
-		write_compile_log(ctx, args_.safe_output_file, combined_raw_log, log_err);
+		std::string sidecar_uri = persist_compile_logs(combined_raw_log, log_err);
 		size_t total_lines = count_log_lines(combined_raw_log);
 
 		std::string out = std::format("# Verilog Compile Report: `{}`\n\n", target_mod);
 		out += "- **Status**: **FAILED** (Yosys Synthesis Error)\n";
-		out += std::format("- **Full Log**: `{}` ({} lines, {} bytes)\n\n",
-		                   args_.requested_output_file, total_lines, combined_raw_log.size());
+		out += std::format("- **Full Log**: `{}` (per-module: `{}`, {} lines, {} bytes)\n\n",
+		                   display_log_uri, sidecar_uri, total_lines, combined_raw_log.size());
 		if (!y_diag.errors.empty()) {
 			out += "## Synthesis Errors\n\n";
 			for (const auto &e : y_diag.errors) {
@@ -682,7 +699,7 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 			}
 		}
 		out += std::format("\n> **Tip**: Inspect `{}` with `fs_grep_files(path=\"{}\", query=\"ERROR|Warning\")` or `fs_read_lines`.\n",
-		                   args_.requested_output_file, args_.requested_output_file);
+		                   sidecar_uri, sidecar_uri);
 		set_failure(ctx, "Yosys synthesis failed");
 		return out;
 	}
@@ -802,7 +819,7 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 	double elapsed_s = std::chrono::duration<double>(t_total_end - t_total_start).count();
 
 	std::string log_err;
-	write_compile_log(ctx, args_.safe_output_file, combined_raw_log, log_err);
+	std::string sidecar_uri = persist_compile_logs(combined_raw_log, log_err);
 	size_t total_lines = count_log_lines(combined_raw_log);
 
 	std::string stages_str;
@@ -820,8 +837,8 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 	std::string out = std::format("# Verilog Compile Report: `{}`\n\n", target_mod);
 	out += std::format("- **Status**: **{}** ({}, {:.2f}s)\n", pnr_ok ? "PASSED" : "FAILED (nextpnr Place-and-Route)", stages_str, elapsed_s);
 	out += std::format("- **Target Scope**: {}\n", scope_summary);
-	out += std::format("- **Full Log**: `{}` ({} lines, {} bytes — inspect with `fs_read_lines` or `fs_grep_files`)\n",
-	                   args_.requested_output_file, total_lines, combined_raw_log.size());
+	out += std::format("- **Full Log**: `{}` (per-module: `{}`, {} lines, {} bytes — inspect with `fs_read_lines` or `fs_grep_files`)\n",
+	                   display_log_uri, sidecar_uri, total_lines, combined_raw_log.size());
 
 	// Design Health & Diagnostics
 	size_t corr_warnings = v_diag.correctness_warnings.size() + y_diag.warnings.size() + p_diag.warnings.size();

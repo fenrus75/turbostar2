@@ -619,6 +619,7 @@ system_vfs_provider::system_vfs_provider()
 	register_description("project/build_output.log", "Read for full raw build log output from the last compilation.");
 	register_description("verilog", "Directory containing Verilog simulation and RTL coverage reports.");
 	register_description("verilog/coverage.md", "Read for detailed per-module uncovered RTL line ranges, source snippets, and untoggled ports from the last verilog_simulate(coverage=true) run (supports ?search=<module>).");
+	register_description("verilog/synthesis.log", "Read for the full raw Verilator lint, Yosys synthesis, and nextpnr place-and-route output log from the last verilog_compile run.");
 
 	// 9. Dynamic Generator: system://project/build_output.log
 	register_generator("project/build_output.log", [](const std::string &) -> std::string {
@@ -627,6 +628,18 @@ system_vfs_provider::system_vfs_provider()
 			return "(No compilation output recorded yet.)\n";
 		}
 		return raw;
+	});
+
+	// Dynamic Generator: system://verilog/synthesis.log
+	register_generator("verilog/synthesis.log", [](const std::string &) -> std::string {
+		std::filesystem::path syn_path = std::filesystem::path(fs_utils::get_project_tmp_dir()) / "synthesis.log";
+		std::ifstream in(syn_path, std::ios::binary);
+		if (!in.is_open()) {
+			return "(No Verilog synthesis log recorded yet. Run verilog_compile.)\n";
+		}
+		std::ostringstream ss;
+		ss << in.rdbuf();
+		return ss.str();
 	});
 
 	// Dynamic Generator: system://verilog/coverage.md
