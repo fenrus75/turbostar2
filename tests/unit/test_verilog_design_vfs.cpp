@@ -100,6 +100,64 @@ static void test_extract_fsm_mermaid_synthetic_and_non_fsm()
 	assert(m->find("ST_RUN --> ST_DONE : done") != std::string::npos);
 	assert(m->find("ST_RUN --> ST_RUN : !done") != std::string::npos);
 	assert(m->find("ST_DONE --> ST_IDLE") != std::string::npos);
+	assert(m->find("WARNING (partial extraction)") == std::string::npos);
+
+	// Dynamic/unparsed RHS expression must explicitly flag partial extraction uncertainty
+	const std::string dyn_fsm_sv =
+	    "module dyn_fsm(input logic clk, input logic rst);\n"
+	    "  typedef enum logic [1:0] { ST_A = 2'd0, ST_B = 2'd1 } st_t;\n"
+	    "  st_t state, next_state;\n"
+	    "  always_comb begin\n"
+	    "    case (state)\n"
+	    "      ST_A: next_state = ST_B;\n"
+	    "      ST_B: next_state = compute_next(state);\n"
+	    "    endcase\n"
+	    "  end\n"
+	    "endmodule\n";
+	auto dm = verilog::verilog_design_vfs::extract_fsm_mermaid(dyn_fsm_sv, "src/dyn_fsm.sv");
+	assert(dm.has_value());
+	assert(dm->find("WARNING (partial extraction)") != std::string::npos);
+	assert(dm->find("compute_next") != std::string::npos);
+
+	// Nested case assigning state inside a state branch must flag partial extraction
+	const std::string nested_case_sv =
+	    "module nested_fsm(input logic clk, input logic [1:0] op);\n"
+	    "  typedef enum logic [1:0] { ST_A = 2'd0, ST_B = 2'd1, ST_C = 2'd2 } st_t;\n"
+	    "  st_t state, next_state;\n"
+	    "  always_comb begin\n"
+	    "    case (state)\n"
+	    "      ST_A: begin\n"
+	    "        case (op)\n"
+	    "          2'd0: next_state = ST_B;\n"
+	    "          default: next_state = ST_C;\n"
+	    "        endcase\n"
+	    "      end\n"
+	    "      ST_B: next_state = ST_A;\n"
+	    "      default: next_state = ST_A;\n"
+	    "    endcase\n"
+	    "  end\n"
+	    "endmodule\n";
+	auto nm = verilog::verilog_design_vfs::extract_fsm_mermaid(nested_case_sv, "src/nested_fsm.sv");
+	assert(nm.has_value());
+	assert(nm->find("WARNING (partial extraction)") != std::string::npos);
+	assert(nm->find("nested case") != std::string::npos);
+
+	// Unattributed post-endcase state override without a state == <STATE> guard must flag partial extraction
+	const std::string post_override_sv =
+	    "module post_fsm(input logic clk, input logic abort);\n"
+	    "  typedef enum logic [1:0] { ST_A = 2'd0, ST_B = 2'd1 } st_t;\n"
+	    "  st_t state, next_state;\n"
+	    "  always_comb begin\n"
+	    "    case (state)\n"
+	    "      ST_A: next_state = ST_B;\n"
+	    "      ST_B: next_state = ST_A;\n"
+	    "    endcase\n"
+	    "    if (abort) next_state = ST_A;\n"
+	    "  end\n"
+	    "endmodule\n";
+	auto pm = verilog::verilog_design_vfs::extract_fsm_mermaid(post_override_sv, "src/post_fsm.sv");
+	assert(pm.has_value());
+	assert(pm->find("WARNING (partial extraction)") != std::string::npos);
 }
 
 static void test_extract_fsm_mermaid_real_sequencer()
@@ -122,6 +180,7 @@ static void test_extract_fsm_mermaid_real_sequencer()
 	assert(m->find("ST_LOAD16_2 --> ST_LOAD32_3 : need_load32") != std::string::npos);
 	assert(m->find("ST_LOAD16_2 --> ST_LOAD_CAP : !need_load32") != std::string::npos);
 	assert(m->find("ST_RETIRE --> ST_EXEC : xchg_more") != std::string::npos);
+	assert(m->find("WARNING (partial extraction)") == std::string::npos);
 
 	// Also verify div_mod.sv: nested parenthesized ternary + post-endcase next_state override
 	fs::path div_path = "examples/vibe8086/src/div_mod.sv";
@@ -136,6 +195,7 @@ static void test_extract_fsm_mermaid_real_sequencer()
 		assert(dm->find("ST_RUN --> ST_PACK") != std::string::npos);
 		assert(dm->find("ST_CHECK --> ST_RUN") != std::string::npos);
 		assert(dm->find("ST_CHECK --> ST_DONE") != std::string::npos);
+		assert(dm->find("WARNING (partial extraction)") == std::string::npos);
 	}
 }
 

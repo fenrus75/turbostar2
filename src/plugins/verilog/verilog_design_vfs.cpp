@@ -372,9 +372,11 @@ void extract_rhs_state_transitions(const std::vector<sv_token> &toks,
                                    size_t end,
                                    std::string_view src,
                                    const std::string &from_state,
+                                   const std::set<std::string> &state_vars,
                                    const std::set<std::string> &enum_states,
                                    const std::string &guard_label,
-                                   std::vector<fsm_transition> &out_edges)
+                                   std::vector<fsm_transition> &out_edges,
+                                   std::vector<std::string> &out_warnings)
 {
 	// Strip matching outer parentheses: `(...)`
 	while (start + 1 < end && toks[start].text == "(" && toks[end - 1].text == ")") {
@@ -432,14 +434,31 @@ void extract_rhs_state_transitions(const std::vector<sv_token> &toks,
 		                      : std::format("!({})", t_cond);
 		std::string true_guard = guard_label.empty() ? t_cond : std::format("{} && {}", guard_label, t_cond);
 		std::string false_guard = guard_label.empty() ? neg : std::format("{} && {}", guard_label, neg);
-		extract_rhs_state_transitions(toks, qmark + 1, colon, src, from_state, enum_states, true_guard, out_edges);
-		extract_rhs_state_transitions(toks, colon + 1, end, src, from_state, enum_states, false_guard, out_edges);
+		extract_rhs_state_transitions(toks, qmark + 1, colon, src, from_state, state_vars, enum_states, true_guard,
+		                              out_edges, out_warnings);
+		extract_rhs_state_transitions(toks, colon + 1, end, src, from_state, state_vars, enum_states, false_guard,
+		                              out_edges, out_warnings);
 		return;
 	}
 
 	if (start + 1 == end && enum_states.contains(toks[start].text)) {
 		out_edges.push_back({from_state, toks[start].text, guard_label});
+		return;
 	}
+	// Self-hold (`next_state = state;`) is a known no-op transition
+	if (start + 1 == end && state_vars.contains(toks[start].text)) {
+		out_edges.push_back({from_state, from_state, guard_label});
+		return;
+	}
+	// Otherwise we encountered a dynamic/complex RHS expression (e.g. function call, saved state variable,
+	// or bit-cast) that our static extractor cannot resolve — flag uncertainty explicitly!
+	size_t expr_end = (end > start) ? (toks[end - 1].pos + toks[end - 1].text.size()) : toks[start].pos;
+	std::string raw_rhs = collapse_ws(src.substr(toks[start].pos, expr_end - toks[start].pos));
+	if (raw_rhs.size() > 60) {
+		raw_rhs.resize(57);
+		raw_rhs += "...";
+	}
+	out_warnings.push_back(std::format("unparsed next-state expression `{}` in {}", raw_rhs, from_state));
 }
 
 // Recursively parse a statement or `begin ... end` block inside a `case (state)` branch,
@@ -452,7 +471,8 @@ void parse_branch_stmt(const std::vector<sv_token> &toks,
                        const std::set<std::string> &state_vars,
                        const std::set<std::string> &enum_states,
                        const std::string &guard_label,
-                       std::vector<fsm_transition> &out_edges)
+                       std::vector<fsm_transition> &out_edges,
+                       std::vector<std::string> &out_warnings)
 {
 	if (idx >= limit) {
 		return;
@@ -465,7 +485,8 @@ void parse_branch_stmt(const std::vector<sv_token> &toks,
 			idx += 2;
 		}
 		while (idx < limit && toks[idx].text != "end") {
-			parse_branch_stmt(toks, idx, limit, src, from_state, state_vars, enum_states, guard_label, out_edges);
+			parse_branch_stmt(toks, idx, limit, src, from_state, state_vars, enum_states, guard_label,
+			                  out_edges, out_warnings);
 		}
 		if (idx < limit && toks[idx].text == "end") {
 			++idx;
@@ -477,16 +498,41 @@ void parse_branch_stmt(const std::vector<sv_token> &toks,
 		++idx;
 		std::string cond = parse_paren_expr(toks, idx, src);
 		std::string then_guard = guard_label.empty() ? cond : std::format("{} && {}", guard_label, cond);
-		parse_branch_stmt(toks, idx, limit, src, from_state, state_vars, enum_states, then_guard, out_edges);
+		parse_branch_stmt(toks, idx, limit, src, from_state, state_vars, enum_states, then_guard,
+		                  out_edges, out_warnings);
 		if (idx < limit && toks[idx].text == "else") {
 			++idx;
 			if (idx < limit && toks[idx].text == "if") {
 				// `else if` keeps its own crisp condition label rather than accumulating long negated chains
-				parse_branch_stmt(toks, idx, limit, src, from_state, state_vars, enum_states, guard_label, out_edges);
+				parse_branch_stmt(toks, idx, limit, src, from_state, state_vars, enum_states, guard_label,
+				                  out_edges, out_warnings);
 			} else {
 				std::string else_guard = guard_label.empty() ? "else" : std::format("{} / else", guard_label);
-				parse_branch_stmt(toks, idx, limit, src, from_state, state_vars, enum_states, else_guard, out_edges);
+				parse_branch_stmt(toks, idx, limit, src, from_state, state_vars, enum_states, else_guard,
+				                  out_edges, out_warnings);
 			}
+		}
+		return;
+	}
+
+	// Nested `case`/`casez`/`casex` inside a state branch: flag uncertainty if it assigns any state var
+	if (toks[idx].text == "case" || toks[idx].text == "casez" || toks[idx].text == "casex") {
+		int cdepth = 1;
+		bool assigns_state = false;
+		++idx;
+		while (idx < limit && cdepth > 0) {
+			if (toks[idx].text == "case" || toks[idx].text == "casez" || toks[idx].text == "casex") {
+				++cdepth;
+			} else if (toks[idx].text == "endcase") {
+				--cdepth;
+			} else if (state_vars.contains(toks[idx].text) && idx + 1 < limit &&
+			           (toks[idx + 1].text == "=" || toks[idx + 1].text == "<=")) {
+				assigns_state = true;
+			}
+			++idx;
+		}
+		if (assigns_state) {
+			out_warnings.push_back(std::format("nested case(...) assigns state inside {} (transitions may be omitted)", from_state));
 		}
 		return;
 	}
@@ -501,7 +547,8 @@ void parse_branch_stmt(const std::vector<sv_token> &toks,
 			++semi;
 		}
 		// Recursively extract transitions from RHS (plain state or nested/parenthesized ternaries)
-		extract_rhs_state_transitions(toks, rhs_start, semi, src, from_state, enum_states, guard_label, out_edges);
+		extract_rhs_state_transitions(toks, rhs_start, semi, src, from_state, state_vars, enum_states, guard_label,
+		                              out_edges, out_warnings);
 		idx = (semi < limit) ? (semi + 1) : limit;
 		return;
 	}
@@ -712,6 +759,7 @@ std::optional<std::string> verilog_design_vfs::extract_fsm_mermaid(std::string_v
 
 		// Find `case (<state_var>)` ... `endcase` blocks
 		std::vector<fsm_transition> edges;
+		std::vector<std::string> warnings;
 		for (size_t i = 0; i + 3 < toks.size(); ++i) {
 			if (toks[i].text != "case" && toks[i].text != "casez" && toks[i].text != "casex") {
 				continue;
@@ -740,7 +788,8 @@ std::optional<std::string> verilog_design_vfs::extract_fsm_mermaid(std::string_v
 				if (ed.state_set.contains(toks[k].text) && k + 1 < endcase_idx && toks[k + 1].text == ":") {
 					std::string from_st = toks[k].text;
 					k += 2;
-					parse_branch_stmt(toks, k, endcase_idx, clean, from_st, state_vars, ed.state_set, "", edges);
+					parse_branch_stmt(toks, k, endcase_idx, clean, from_st, state_vars, ed.state_set, "",
+					                  edges, warnings);
 				} else {
 					++k;
 				}
@@ -777,9 +826,15 @@ std::optional<std::string> verilog_design_vfs::extract_fsm_mermaid(std::string_v
 					if (!matched_from.empty()) {
 						post = after_cond;
 						parse_branch_stmt(toks, post, toks.size(), clean, matched_from, state_vars,
-						                  ed.state_set, cond_str, edges);
+						                  ed.state_set, cond_str, edges, warnings);
 						continue;
 					}
+				}
+				// Unattributed post-endcase state assignment (no `state == ST_X` guard)
+				if (state_vars.contains(toks[post].text) && post + 1 < toks.size() &&
+				    (toks[post + 1].text == "=" || toks[post + 1].text == "<=")) {
+					warnings.push_back(std::format("post-endcase override assigns `{}` without an explicit `state == <STATE>` guard",
+					                               toks[post].text));
 				}
 				++post;
 			}
@@ -811,6 +866,14 @@ std::optional<std::string> verilog_design_vfs::extract_fsm_mermaid(std::string_v
 		oss << std::format("%% FSM extracted from {} ({}: {} states, {} transitions)\n",
 		                   source_label.empty() ? "RTL" : source_label,
 		                   ed.type_name, ed.state_order.size(), unique_edges.size());
+		if (!warnings.empty()) {
+			std::set<std::string> seen_w;
+			for (const auto &w : warnings) {
+				if (seen_w.insert(w).second) {
+					oss << std::format("%% WARNING (partial extraction): {}\n", w);
+				}
+			}
+		}
 		oss << "stateDiagram-v2\n";
 		if (!reset_state.empty()) {
 			oss << std::format("    [*] --> {} : {}\n", reset_state, sanitize_mermaid_label(reset_cond));
