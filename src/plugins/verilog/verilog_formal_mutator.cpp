@@ -563,6 +563,83 @@ fs::path find_first_vcd_in_dir(const fs::path &dir)
 	return {};
 }
 
+// Reconstruct unpacked array aliases (`wire [W-1:0] gpr [0:7]; assign gpr[0] = \gpr[0] ; ...`)
+// inside each module block after Yosys `memory_map` flattens unpacked arrays into escaped scalar
+// registers (`reg [15:0] \gpr[0] ;`), so hierarchical testbench probes like `dut.u_regfile.gpr[i]`
+// keep compiling cleanly when a submodule containing unpacked arrays is mutated.
+void synthesize_unpacked_array_aliases(std::string &verilog_src)
+{
+	struct array_info {
+		std::string width_spec; // e.g. "[15:0] " or ""
+		std::set<int> indices;
+	};
+
+	size_t mod_pos = 0;
+	while ((mod_pos = verilog_src.find("module ", mod_pos)) != std::string::npos) {
+		if (mod_pos > 0 && verilog_src[mod_pos - 1] != '\n') {
+			mod_pos += 7;
+			continue;
+		}
+		size_t end_pos = verilog_src.find("\nendmodule", mod_pos);
+		if (end_pos == std::string::npos) {
+			break;
+		}
+		std::string_view block = std::string_view(verilog_src).substr(mod_pos, end_pos - mod_pos);
+		std::map<std::string, array_info> arrays;
+
+		size_t lp = 0;
+		while (lp < block.size()) {
+			size_t nl = block.find('\n', lp);
+			std::string_view line = (nl == std::string_view::npos) ? block.substr(lp) : block.substr(lp, nl - lp);
+			lp = (nl == std::string_view::npos) ? block.size() : (nl + 1);
+			if (auto m = ctre::match<R"(\s*(?:reg|wire)\s+(\[\d+:\d+\]\s+)?\\([A-Za-z_][A-Za-z0-9_]*)\[(\d+)\]\s*;\s*)">(line)) {
+				std::string name = m.get<2>().to_string();
+				int idx = 0;
+				try {
+					idx = std::stoi(m.get<3>().to_string());
+				} catch (...) {
+					continue;
+				}
+				if (idx < 0 || idx > 1024) {
+					continue;
+				}
+				auto &info = arrays[name];
+				if (info.width_spec.empty() && m.get<1>()) {
+					info.width_spec = m.get<1>().to_string();
+				}
+				info.indices.insert(idx);
+			}
+		}
+
+		std::ostringstream aliases;
+		for (const auto &[name, info] : arrays) {
+			if (info.indices.empty()) {
+				continue;
+			}
+			// Skip if the module already declares a plain signal/port with the same name
+			if (block.find(std::format(" {} ;", name)) != std::string_view::npos ||
+			    block.find(std::format(" {};", name)) != std::string_view::npos ||
+			    block.find(std::format(" {} [", name)) != std::string_view::npos) {
+				continue;
+			}
+			const int min_idx = *info.indices.begin();
+			const int max_idx = *info.indices.rbegin();
+			aliases << std::format("  wire {}{} [{}:{}];\n", info.width_spec, name, min_idx, max_idx);
+			for (int idx : info.indices) {
+				aliases << std::format("  assign {}[{}] = \\{}[{}] ;\n", name, idx, name, idx);
+			}
+		}
+
+		std::string alias_str = aliases.str();
+		if (!alias_str.empty()) {
+			verilog_src.insert(end_pos + 1, alias_str);
+			mod_pos = end_pos + 1 + alias_str.size() + 9;
+		} else {
+			mod_pos = end_pos + 10;
+		}
+	}
+}
+
 // Stage 3: Compile-once Verilator simulation screening for a batch of formal survivors.
 void run_sim_screening_on_survivors(const mutation_run_config &cfg,
                                     const std::vector<size_t> &survivor_indices,
@@ -727,6 +804,8 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 		}
 	}
 
+	synthesize_unpacked_array_aliases(patched_v);
+
 	{
 		std::ofstream ofs(mut_v, std::ios::binary | std::ios::trunc);
 		ofs << patched_v;
@@ -844,6 +923,8 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 		// Run golden (+MUTSEL=0) and verify baseline passes before trusting mutant failures
 		fs::path gold_run_dir = tb_dir / "run_0";
 		fs::create_directories(gold_run_dir / "wave", lec);
+		std::vector<std::string> tb_readmem_src{tb_resolved.string()};
+		verilog_module_scanner::stage_readmem_files(tb_readmem_src, gold_run_dir);
 		fs::path sim_bin_abs = fs::absolute(sim_bin, lec);
 		lec.clear();
 		std::string gold_cmd = std::format("cd {} && {} +MUTSEL=0 2>&1",
@@ -891,6 +972,7 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 			fs::path rdir = tb_dir / std::format("run_{}", k + 1);
 			std::error_code rec;
 			fs::create_directories(rdir / "wave", rec);
+			verilog_module_scanner::stage_readmem_files(tb_readmem_src, rdir);
 			std::string rcmd = std::format("cd {} && {} +MUTSEL={} 2>&1",
 			                               fs_utils::escape_shell_arg(rdir.string()),
 			                               fs_utils::escape_shell_arg(sim_bin_abs.string()),
