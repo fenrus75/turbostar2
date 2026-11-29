@@ -1147,7 +1147,18 @@ void run_equivalence_check_on_survivor(const mutation_run_config &cfg,
 		sf << std::format("smtbmc {}\n", cfg.solver);
 		sf << "\n[script]\n";
 		sf << "read_rtlil prepped.il\n";
-		sf << "chformal -remove\n";
+		// Strip assert/cover/live/fair cells but preserve $assume cells (cycle-0 reset and
+		// legal input environment assumptions from formal/<mod>_props.sv) so mutants that only
+		// diverge on unreachable states (e.g. unused enum default: branches) or assume-excluded
+		// input combinations are accurately filtered as equivalent.
+		sf << "chformal -assert -remove\n";
+		sf << "chformal -cover -remove\n";
+		sf << "chformal -live -remove\n";
+		sf << "chformal -fair -remove\n";
+		// Tie uninitialized FF initial states to 0 before copying so gold and mutated copies
+		// start in identical power-on state at step 0 (otherwise smtbmc assigns different
+		// arbitrary step-0 register values to gold vs. gate and fails even on identical modules).
+		sf << "setundef -init -zero\n";
 		sf << std::format("copy {} {}_gold\n", cfg.module_name, cfg.module_name);
 		sf << outcome.candidate.raw_command << "\n";
 		sf << std::format("miter -equiv -flatten -make_assert -make_outputs {}_gold {} miter\n",
