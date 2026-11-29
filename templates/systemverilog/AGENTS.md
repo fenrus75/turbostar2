@@ -94,6 +94,7 @@ end
   2. **Reset assumption**: constrain cycle 0 on the clock edge (`always_ff @(posedge clk) if (!f_past_valid) assume (rst);`, matching the design's reset polarity) — avoid `always_comb` for this, as Verilator evaluates `always_comb` at `t=0` before `initial` blocks drive `rst`.
   3. **Invariants (`assert`)**: check safety properties that must hold on every active cycle (e.g., `!(full && empty)`).
   4. **Reachability (`cover`)**: add `cover(...)` for every major transaction, state transition, and corner case (e.g., FIFO full/empty, back-to-back ops, reset recovery) to prove `assume(...)` statements are not accidentally over-constraining the design and making assertions pass vacuously.
+
 ```systemverilog
 // formal/fifo_props.sv
 module fifo_props #(parameter WIDTH = 8, parameter DEPTH = 16) (
@@ -122,6 +123,7 @@ endmodule
 
 bind fifo fifo_props #(.WIDTH(WIDTH), .DEPTH(DEPTH)) u_fifo_props (.*);
 ```
+
 - **FSMs — full next-state transition table**: Add a `cover (state == <STATE>)` for every valid enum state to prove all states are reachable, and `assert` that invalid/unused state encodings can never be reached. Don't stop at a few hand-picked edge assertions (which leave branching states open to mutations): compute `f_exp_next_state` for every enum state in a single `case ($past(state))` block and verify it with one `assert (state == f_exp_next_state);` (Verilator `--assert` portable and fast for SMT), paired with exact equations for combinational output strobes.
 - **Mutually exclusive signals (at-most-one / one-hot)**: Whenever two or more **inputs** are assumed mutually exclusive (at most one high at a time), constrain them with `assume` (e.g., `assume (!(a && b));` or `assume ($countones({a, b, c}) <= 1);` — which Verilator also checks as a live assertion during simulation). Whenever two or more **outputs** are explicitly or implicitly mutually exclusive, verify them with `assert` (e.g., `assert (!(full && empty));` or `assert ($countones({p0, p1, p2}) <= 1);`).
 - **Assume-guarantee pairing**: Whenever you add an `assume` on a module's inputs (e.g., protocol sequencing, state ordering, or mutual exclusion), add a matching `assert` in the **producing** module's `formal/<producer>_props.sv` (or the parent module connecting them) to prove the upstream RTL actually guarantees that condition. Unpaired assumptions leave a hole between unit proofs and real integration behavior.
