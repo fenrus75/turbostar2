@@ -250,6 +250,17 @@ static void test_stale_sidecar_warning_and_age()
 	fs::remove_all(tmp_proj, ec);
 }
 
+static void test_system_verilog_agents_md()
+{
+	turbostar::system_vfs_provider provider;
+	auto handle = provider.read_file("system://verilog/AGENTS.md");
+	assert(handle.has_value());
+	std::string_view content = handle->get()->view();
+	assert(content.find("Development Guidelines") != std::string_view::npos);
+	assert(content.find("@@PROJECT_NAME@@") == std::string_view::npos);
+	assert(content.find("verilog_compile") != std::string_view::npos);
+}
+
 int main()
 {
 	test_watchdog::setup_watchdog();
@@ -258,6 +269,7 @@ int main()
 	test_extract_fsm_mermaid_synthetic_and_non_fsm();
 	test_extract_fsm_mermaid_real_sequencer();
 	test_stale_sidecar_warning_and_age();
+	test_system_verilog_agents_md();
 
 	std::cout << "test_verilog_design_vfs passed!" << std::endl;
 	return 0;

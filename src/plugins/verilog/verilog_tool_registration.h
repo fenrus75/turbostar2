@@ -48,6 +48,8 @@ inline constexpr const char *kVerilogWorkflowGuide =
 
 Tools in this family assist in SystemVerilog/Verilog RTL development, FPGA synthesis & place-and-route, simulation & SymbiYosys formal verification, timing closure, and waveform analysis.
 
+> **SystemVerilog Playbook (`AGENTS.md`)**: If this project does not already have a SystemVerilog `AGENTS.md`, read the built-in RTL, simulation, and formal verification guidelines first: `fs_read_lines(path="system://verilog/AGENTS.md")`.
+
 #### 1. Standard Edit – Compile – Test – Commit Workflow
 - **Get Started (`verilog_project_map`)**:
   Call `verilog_project_map()` first on an unfamiliar project to see the module instantiation tree, RTL/testbench subdirectories, and testbench coverage so you know which files to inspect with `fs_read_lines()` / `fs_batch_read()`.
@@ -93,7 +95,7 @@ Timing closure works best when combining the structural view with the post-routi
 - **Tracking, Waiting & Cancelling (`manage_task`)**:
   Use `manage_task()` (list active/recent tasks with live progress), `manage_task(action="wait_any")` (return as soon as any running task completes — ideal after parallel `wait_sec=0` launches), `manage_task(task_id="...", wait_sec=90)` (wait for a specific task), or `manage_task(action="cancel", task_id="...")` to stop a running job early.
 - **Virtual Filesystem Reports & Templates (`system://`)**:
-  Full logs, formal/coverage reports, task outputs, and SystemVerilog templates live under `system://` (e.g. `system://tasks/index.md`, `system://tasks/<id>.md`, `system://verilog/synthesis.log`, `system://verilog/formal.md`, `system://verilog/formal_mutation.md`, `system://verilog/coverage.md`, `system://verilog/design/<dir>/<module>.{formal.md,mutation.md,coverage.md,synthesis.log,mermaid}` for non-clobbering per-module reports and live FSM state diagrams, `system://verilog/bram_template.sv`, `system://verilog/formal_template_props.sv`, `system://verilog/formal_comb_template_props.sv`) — read them with `fs_read_lines` / `fs_batch_read`, search them with `fs_grep_files`, or browse them with `fs_list_dir`.
+  Full logs, formal/coverage reports, task outputs, and SystemVerilog templates live under `system://` (e.g. `system://tasks/index.md`, `system://tasks/<id>.md`, `system://verilog/AGENTS.md`, `system://verilog/synthesis.log`, `system://verilog/formal.md`, `system://verilog/formal_mutation.md`, `system://verilog/coverage.md`, `system://verilog/design/<dir>/<module>.{formal.md,mutation.md,coverage.md,synthesis.log,mermaid}` for non-clobbering per-module reports and live FSM state diagrams, `system://verilog/bram_template.sv`, `system://verilog/formal_template_props.sv`, `system://verilog/formal_comb_template_props.sv`) — read them with `fs_read_lines` / `fs_batch_read`, search them with `fs_grep_files`, or browse them with `fs_list_dir`.
 )";
 
 inline std::string get_verilog_mcp_instructions()

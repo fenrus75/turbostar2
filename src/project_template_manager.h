@@ -1,7 +1,9 @@
 #pragma once
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace turbostar
@@ -60,6 +62,12 @@ class project_template_manager
 
 	// Returns true if directory is empty or contains only hidden files/system entries
 	static bool is_directory_empty(const std::filesystem::path &dir);
+
+	// Returns raw contents of an embedded template file (e.g. "systemverilog/AGENTS.md"), or std::nullopt if not found
+	static std::optional<std::string_view> get_embedded_template_file(std::string_view rel_path) noexcept;
+
+	// Renders the embedded SystemVerilog AGENTS.md guide with @@PROJECT_NAME@@ substituted
+	static std::string render_systemverilog_agents_md(std::string_view project_name = "");
 
       private:
 	project_template_manager() = default;

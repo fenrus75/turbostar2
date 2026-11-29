@@ -25,6 +25,7 @@
 #include "mcp/mcp_stdio_server.h"
 #include "plugins/verilog/verilog_tool_registration.h"
 #include "project_manager.h"
+#include "project_template_manager.h"
 
 #include <CLI11.hpp>
 #include <chrono>
@@ -568,6 +569,7 @@ int main(int argc, char **argv)
 	bool cfg_tb_remove = false;
 	bool cfg_tb_list = false;
 	bool cfg_tb_scan = false;
+	bool cfg_init_agents_md = false;
 	sub_config->add_option("--target", cfg_target, "Target FPGA architecture (e.g. 'ice40', 'ecp5', 'generic')");
 	sub_config->add_option("--device", cfg_device, "FPGA device part (e.g. 'hx8k', 'lp8k')");
 	sub_config->add_option("--package", cfg_package, "FPGA package (e.g. 'cb132', 'sg48')");
@@ -586,6 +588,8 @@ int main(int argc, char **argv)
 	sub_config->add_flag("-s,--scan", cfg_tb_scan, "Scan workspace for all testbenches and save auto-discovered RTL bindings to turbostar.json");
 	sub_config->add_flag("--remove-tb", cfg_tb_remove, "Remove testbench association specified by --tb");
 	sub_config->add_flag("--list-tb", cfg_tb_list, "List configured and auto-discovered testbenches");
+	sub_config->add_flag("--init-agents-md", cfg_init_agents_md,
+	                     "Install the SystemVerilog AGENTS.md playbook in the project root if not already present");
 
 	// Subcommand: map / project-map (verilog_project_map)
 	auto *sub_map = app.add_subcommand("map", "Map RTL module instantiation hierarchy, subdirectories, and testbench coverage");
@@ -845,6 +849,10 @@ int main(int argc, char **argv)
 			 "systemverilog-guidelines",
 			 "SystemVerilog RTL design, synthesis, and coding guidelines",
 			 "text/markdown"},
+			{"system://verilog/AGENTS.md",
+			 "systemverilog-agents-md",
+			 "SystemVerilog RTL design, synthesis, verification, and mutation-coverage playbook (AGENTS.md)",
+			 "text/markdown"},
 			{"system://verilog/bram_template.sv",
 			 "bram-template",
 			 "Proven synchronous-read simple dual-port Block RAM (BRAM) starter template for Yosys/FPGA",
@@ -897,7 +905,7 @@ int main(int argc, char **argv)
 		                   cfg_tb_hier || cfg_tb_no_hier || cfg_tb_remove || cfg_tb_list || cfg_tb_scan;
 
 		int rc = 0;
-		if (has_fpga_opts || !has_tb_opts) {
+		if (has_fpga_opts || (!has_tb_opts && !cfg_init_agents_md)) {
 			nlohmann::json j = nlohmann::json::object();
 			j["action"] = has_fpga_opts ? "set" : "get";
 			if (!cfg_target.empty()) j["target"] = cfg_target;
@@ -924,6 +932,30 @@ int main(int argc, char **argv)
 			if (cfg_tb_remove) j["remove"] = true;
 			int tb_rc = run_validator_tool<tools::verilog_configure_testbench_validator>(j, cwd_str, framed_tables);
 			if (tb_rc != 0) rc = tb_rc;
+		}
+		fs::path agents_md_path = fs::path(cwd_str) / "AGENTS.md";
+		std::error_code agents_ec;
+		bool agents_exists = fs::exists(agents_md_path, agents_ec);
+		if (cfg_init_agents_md) {
+			if (agents_exists) {
+				std::cout << std::format("AGENTS.md already exists at {}; leaving it untouched.\n",
+				                         agents_md_path.string());
+			} else {
+				std::string proj_name = fs::path(cwd_str).filename().string();
+				std::string content =
+				    turbostar::project_template_manager::render_systemverilog_agents_md(proj_name);
+				std::ofstream ofs(agents_md_path);
+				if (!ofs) {
+					std::cerr << std::format("Error: Failed to write {}.\n", agents_md_path.string());
+					return 1;
+				}
+				ofs << content;
+				std::cout << std::format("Created {} from built-in SystemVerilog template.\n",
+				                         agents_md_path.string());
+			}
+		} else if (rc == 0 && (has_fpga_opts || has_tb_opts) && !agents_exists) {
+			std::cout << "Tip: No AGENTS.md found in this project. Run 'turbostar-verilog config --init-agents-md' "
+			             "to install the SystemVerilog agent guide.\n";
 		}
 		return rc;
 	}

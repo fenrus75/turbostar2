@@ -254,4 +254,25 @@ bool project_template_manager::create_project(const project_create_options &opts
 	return true;
 }
 
+std::optional<std::string_view> project_template_manager::get_embedded_template_file(std::string_view rel_path) noexcept
+{
+	for (size_t i = 0; i < EMBEDDED_TEMPLATES_COUNT; ++i) {
+		if (rel_path == EMBEDDED_TEMPLATES[i].relative_path) {
+			return std::string_view(EMBEDDED_TEMPLATES[i].content, EMBEDDED_TEMPLATES[i].size);
+		}
+	}
+	return std::nullopt;
+}
+
+std::string project_template_manager::render_systemverilog_agents_md(std::string_view project_name)
+{
+	auto raw = get_embedded_template_file("systemverilog/AGENTS.md");
+	if (!raw.has_value()) {
+		return "(Embedded SystemVerilog AGENTS.md template not available.)\n";
+	}
+	std::string rendered(*raw);
+	std::string effective_name = project_name.empty() ? "SystemVerilog" : std::string(project_name);
+	return replace_all(std::move(rendered), "@@PROJECT_NAME@@", effective_name);
+}
+
 } // namespace turbostar

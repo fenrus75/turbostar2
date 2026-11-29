@@ -11,6 +11,7 @@
 #include "build_error_manager.h"
 #include "git_manager.h"
 #include "project_manager.h"
+#include "project_template_manager.h"
 #include "system_docs_embedded.h"
 #include "fs_utils.h"
 #include "mapped_file.h"
@@ -677,6 +678,18 @@ system_vfs_provider::system_vfs_provider()
 		std::ostringstream ss;
 		ss << in.rdbuf();
 		return ss.str();
+	});
+
+	// Embedded Playbook: system://verilog/AGENTS.md (single source of truth from templates/systemverilog/AGENTS.md)
+	register_description("verilog/AGENTS.md",
+	                     "SystemVerilog RTL design, synthesis, verification, and mutation-coverage playbook (AGENTS.md).");
+	register_generator("verilog/AGENTS.md", [](const std::string &) -> std::string {
+		std::string proj_name;
+		std::string proj_root = project_manager::get_instance().get_project_root();
+		if (!proj_root.empty()) {
+			proj_name = fs::path(proj_root).filename().string();
+		}
+		return project_template_manager::render_systemverilog_agents_md(proj_name);
 	});
 
 	// Static Template: system://verilog/bram_template.sv
