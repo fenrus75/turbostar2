@@ -191,6 +191,20 @@ static void test_adaptive_budget_and_timing_cache()
 	auto c2 = verilog::verilog_formal_mutator::get_cached_sec_per_mutant("/tmp/proj_a", "alu8");
 	assert(c2.has_value() && std::abs(*c2 - 3.2) < 0.01);
 
+	// Testbench catch-history prioritization (cold -> warm -> tie stability)
+	const std::vector<std::string> tbs = {"tb/tb_a.sv", "tb/tb_b.sv", "tb/tb_c.sv"};
+	bool has_top = true;
+	auto cold = verilog::verilog_formal_mutator::prioritize_testbenches("/tmp/proj_a", "cpu", tbs, has_top);
+	assert(!has_top);
+	assert(cold == tbs);
+
+	verilog::verilog_formal_mutator::record_testbench_catches("/tmp/proj_a", "cpu", {{"tb_c.sv", 5}, {"tb_b.sv", 2}});
+	auto warm = verilog::verilog_formal_mutator::prioritize_testbenches("/tmp/proj_a", "cpu", tbs, has_top);
+	assert(has_top);
+	assert(warm[0] == "tb/tb_c.sv");
+	assert(warm[1] == "tb/tb_b.sv");
+	assert(warm[2] == "tb/tb_a.sv");
+
 	verilog::verilog_formal_mutator::clear_timing_cache_for_test();
 }
 

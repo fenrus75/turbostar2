@@ -213,6 +213,18 @@ class verilog_formal_mutator
 	static void record_sec_per_mutant(std::string_view project_root,
 	                                  std::string_view module_name,
 	                                  double observed_sec_per_mutant);
+	// Prioritize testbenches for Stage 3 by descending historical mutant catch count (persisted in
+	// <project_tmp>/verilog_mutation_timing.json). Sets out_has_historical_top=true when the #1
+	// testbench has prior catches so Stage 3 can run it first (non-parallel across TBs) before
+	// fanning out remaining testbenches in parallel.
+	[[nodiscard]] static std::vector<std::string> prioritize_testbenches(
+	    std::string_view project_root,
+	    std::string_view module_name,
+	    std::span<const std::string> testbench_files,
+	    bool &out_has_historical_top);
+	static void record_testbench_catches(std::string_view project_root,
+	                                     std::string_view module_name,
+	                                     const std::map<std::string, int> &tb_catch_counts);
 	static void clear_timing_cache_for_test();
 };
 

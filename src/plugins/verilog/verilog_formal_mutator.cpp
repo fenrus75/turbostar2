@@ -733,15 +733,20 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 	}
 
 	// 3. Compile & screen configured testbenches against remaining survivors.
-	//    When multiple testbenches exist (e.g. a top-level CPU with dozens of instruction TBs),
-	//    compile and screen testbenches in parallel across `sim_budget` workers with early-exit
-	//    as soon as all survivors are caught.
+	//    Order testbenches by historical mutant catch count; when a historical top-killer TB exists,
+	//    run it first (fanning out mutants across workers) so we often kill most/all survivors with
+	//    a single Verilator compile before fanning out remaining testbenches in parallel.
+	bool has_historical_top = false;
+	const std::vector<std::string> ordered_tbs = verilog_formal_mutator::prioritize_testbenches(
+	    cfg.project_root, cfg.module_name, cfg.testbench_files, has_historical_top);
+
 	const size_t sim_budget = std::max<size_t>(
 	    1, (cfg.max_inner_workers > 0)
 	           ? static_cast<size_t>(cfg.max_inner_workers)
 	           : static_cast<size_t>(handle.allocated_workers()));
 
 	std::mutex outcome_mu;
+	std::map<std::string, int> run_tb_catches;
 	std::atomic<size_t> remaining_uncaught{0};
 	for (size_t idx : survivor_indices) {
 		if (outcomes[idx].verdict == mutation_verdict::pending) {
@@ -769,8 +774,8 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 			compile_files += " " + fs_utils::escape_shell_arg(canon.string());
 		}
 		compile_files += " " + fs_utils::escape_shell_arg(mut_v.string());
-		fs::path tb_canon = fs::weakly_canonical(cfg.testbench_files[tb_idx], lec);
-		const fs::path tb_resolved = lec ? fs::path(cfg.testbench_files[tb_idx]) : tb_canon;
+		fs::path tb_canon = fs::weakly_canonical(ordered_tbs[tb_idx], lec);
+		const fs::path tb_resolved = lec ? fs::path(ordered_tbs[tb_idx]) : tb_canon;
 		lec.clear();
 		compile_files += " " + fs_utils::escape_shell_arg(tb_resolved.string());
 
@@ -825,11 +830,11 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 				}
 				if (!first_err.empty()) {
 					out_skip_reason = std::format("Verilator compile skipped for '{}' ({})",
-					                              fs::path(cfg.testbench_files[tb_idx]).filename().string(),
+					                              fs::path(ordered_tbs[tb_idx]).filename().string(),
 					                              first_err);
 				} else {
 					out_skip_reason = std::format("Verilator compile skipped for '{}' (port/parameter mismatch with write_verilog)",
-					                              fs::path(cfg.testbench_files[tb_idx]).filename().string());
+					                              fs::path(ordered_tbs[tb_idx]).filename().string());
 				}
 			}
 			fs::remove_all(tb_dir, lec);
@@ -864,7 +869,7 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 					first_err.resize(120);
 				}
 				out_skip_reason = std::format("Golden +MUTSEL=0 failed for '{}' ({}) — skipping TB screening",
-				                              fs::path(cfg.testbench_files[tb_idx]).filename().string(),
+				                              fs::path(ordered_tbs[tb_idx]).filename().string(),
 				                              first_err);
 			}
 			fs::remove_all(tb_dir, lec);
@@ -873,7 +878,7 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 		std::string gold_norm = verilog_formal_mutator::normalize_sim_stdout(gold_raw);
 		fs::path gold_vcd_path = find_first_vcd_in_dir(gold_run_dir);
 		std::string gold_vcd_bytes = gold_vcd_path.empty() ? "" : read_normalized_vcd_bytes(gold_vcd_path);
-		std::string tb_name = fs::path(cfg.testbench_files[tb_idx]).filename().string();
+		std::string tb_name = fs::path(ordered_tbs[tb_idx]).filename().string();
 
 		auto run_one_mutant = [&](size_t k) {
 			size_t out_idx = survivor_indices[k];
@@ -943,6 +948,7 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 				    outcomes[out_idx].verdict == mutation_verdict::pending) {
 					outcomes[out_idx].verdict = new_verdict;
 					outcomes[out_idx].detail = std::move(new_detail);
+					++run_tb_catches[tb_name];
 					if (remaining_uncaught.load() > 0) {
 						remaining_uncaught.fetch_sub(1);
 					}
@@ -983,41 +989,55 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 
 		fs::remove_all(tb_dir, lec);
 		size_t done = tbs_done.fetch_add(1) + 1;
-		if (!cfg.quiet_progress && cfg.testbench_files.size() > 1) {
+		if (!cfg.quiet_progress && ordered_tbs.size() > 1) {
 			handle.set_stage(std::format("Sim screening {} (TB {}/{}, {} left)",
-			                             cfg.module_name, done, cfg.testbench_files.size(),
+			                             cfg.module_name, done, ordered_tbs.size(),
 			                             remaining_uncaught.load()));
 		}
 	};
 
-	if (cfg.testbench_files.size() <= 1 || sim_budget <= 1) {
-		for (size_t tb_idx = 0; tb_idx < cfg.testbench_files.size(); ++tb_idx) {
+	if (ordered_tbs.size() <= 1 || sim_budget <= 1) {
+		for (size_t tb_idx = 0; tb_idx < ordered_tbs.size(); ++tb_idx) {
 			if (handle.is_cancelled() || remaining_uncaught.load() == 0) {
 				break;
 			}
 			screen_one_tb(tb_idx, /*fanout_inner=*/true);
 		}
 	} else {
-		std::atomic<size_t> next_tb{0};
-		const size_t tb_threads = std::min(cfg.testbench_files.size(), sim_budget);
-		std::vector<std::thread> tb_pool;
-		tb_pool.reserve(tb_threads);
-		for (size_t w = 0; w < tb_threads; ++w) {
-			tb_pool.emplace_back([&]() {
-				while (!handle.is_cancelled() && remaining_uncaught.load() > 0) {
-					size_t tb_idx = next_tb.fetch_add(1);
-					if (tb_idx >= cfg.testbench_files.size()) {
-						break;
-					}
-					screen_one_tb(tb_idx, /*fanout_inner=*/false);
-				}
-			});
+		size_t start_tb_idx = 0;
+		// Run the #1 historical killer testbench first (non-parallel across TBs, fanning out its
+		// mutant runs across workers) so we avoid compiling dozens of other TBs when it catches all.
+		if (has_historical_top && !handle.is_cancelled() && remaining_uncaught.load() > 0) {
+			screen_one_tb(0, /*fanout_inner=*/true);
+			start_tb_idx = 1;
 		}
-		for (auto &t : tb_pool) {
-			if (t.joinable()) {
-				t.join();
+		if (start_tb_idx < ordered_tbs.size() && !handle.is_cancelled() && remaining_uncaught.load() > 0) {
+			std::atomic<size_t> next_tb{start_tb_idx};
+			const size_t rem_tbs = ordered_tbs.size() - start_tb_idx;
+			const size_t tb_threads = std::min(rem_tbs, sim_budget);
+			std::vector<std::thread> tb_pool;
+			tb_pool.reserve(tb_threads);
+			for (size_t w = 0; w < tb_threads; ++w) {
+				tb_pool.emplace_back([&]() {
+					while (!handle.is_cancelled() && remaining_uncaught.load() > 0) {
+						size_t tb_idx = next_tb.fetch_add(1);
+						if (tb_idx >= ordered_tbs.size()) {
+							break;
+						}
+						screen_one_tb(tb_idx, /*fanout_inner=*/false);
+					}
+				});
+			}
+			for (auto &t : tb_pool) {
+				if (t.joinable()) {
+					t.join();
+				}
 			}
 		}
+	}
+
+	if (!run_tb_catches.empty()) {
+		verilog_formal_mutator::record_testbench_catches(cfg.project_root, cfg.module_name, run_tb_catches);
 	}
 
 	fs::remove_all(sim_dir, ec);
@@ -1122,6 +1142,12 @@ std::unordered_map<std::string, double> &timing_cache_map()
 	return cache;
 }
 
+std::unordered_map<std::string, std::map<std::string, int>> &tb_catch_cache_map()
+{
+	static std::unordered_map<std::string, std::map<std::string, int>> cache;
+	return cache;
+}
+
 std::string make_timing_key(std::string_view project_root, std::string_view module_name)
 {
 	return std::format("{}::{}", project_root, module_name);
@@ -1149,8 +1175,22 @@ void load_timing_store_locked(std::string_view project_root)
 			return;
 		}
 		auto &cache = timing_cache_map();
+		auto &tb_cache = tb_catch_cache_map();
 		for (const auto &[k, v] : j.items()) {
-			if (v.is_number() && v.get<double>() > 0.0) {
+			if (k == "__tb_catches" && v.is_object()) {
+				for (const auto &[mod_k, mod_v] : v.items()) {
+					if (!mod_v.is_object()) {
+						continue;
+					}
+					std::string full_key = make_timing_key(project_root, mod_k);
+					auto &mod_map = tb_cache[full_key];
+					for (const auto &[tb_name, cnt_v] : mod_v.items()) {
+						if (cnt_v.is_number_integer() && cnt_v.get<int>() > 0 && !mod_map.contains(tb_name)) {
+							mod_map[tb_name] = cnt_v.get<int>();
+						}
+					}
+				}
+			} else if (v.is_number() && v.get<double>() > 0.0) {
 				std::string full_key = make_timing_key(project_root, k);
 				if (!cache.contains(full_key)) {
 					cache[full_key] = v.get<double>();
@@ -1183,6 +1223,24 @@ void save_timing_store_locked(std::string_view project_root)
 	for (const auto &[k, v] : timing_cache_map()) {
 		if (k.starts_with(prefix) && v > 0.0) {
 			j[k.substr(prefix.size())] = v;
+		}
+	}
+	nlohmann::json &tb_root = j["__tb_catches"];
+	if (!tb_root.is_object()) {
+		tb_root = nlohmann::json::object();
+	}
+	for (const auto &[k, mod_map] : tb_catch_cache_map()) {
+		if (k.starts_with(prefix) && !mod_map.empty()) {
+			std::string mod_name = k.substr(prefix.size());
+			nlohmann::json &mod_obj = tb_root[mod_name];
+			if (!mod_obj.is_object()) {
+				mod_obj = nlohmann::json::object();
+			}
+			for (const auto &[tb_name, cnt] : mod_map) {
+				if (cnt > 0) {
+					mod_obj[tb_name] = cnt;
+				}
+			}
 		}
 	}
 	std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
@@ -1515,10 +1573,66 @@ void verilog_formal_mutator::record_sec_per_mutant(std::string_view project_root
 	save_timing_store_locked(project_root);
 }
 
+std::vector<std::string> verilog_formal_mutator::prioritize_testbenches(
+    std::string_view project_root,
+    std::string_view module_name,
+    std::span<const std::string> testbench_files,
+    bool &out_has_historical_top)
+{
+	out_has_historical_top = false;
+	std::vector<std::string> ordered(testbench_files.begin(), testbench_files.end());
+	if (ordered.size() <= 1) {
+		return ordered;
+	}
+
+	std::map<std::string, int> counts;
+	{
+		std::lock_guard<std::mutex> lock(timing_cache_mutex());
+		load_timing_store_locked(project_root);
+		auto &tb_cache = tb_catch_cache_map();
+		if (auto it = tb_cache.find(make_timing_key(project_root, module_name)); it != tb_cache.end()) {
+			counts = it->second;
+		}
+	}
+	if (counts.empty()) {
+		return ordered;
+	}
+
+	auto score_of = [&](const std::string &tb_path) -> int {
+		std::string base = fs::path(tb_path).filename().string();
+		auto it = counts.find(base);
+		return (it != counts.end()) ? it->second : 0;
+	};
+	std::stable_sort(ordered.begin(), ordered.end(), [&](const std::string &a, const std::string &b) {
+		return score_of(a) > score_of(b);
+	});
+	out_has_historical_top = (score_of(ordered.front()) > 0);
+	return ordered;
+}
+
+void verilog_formal_mutator::record_testbench_catches(std::string_view project_root,
+                                                      std::string_view module_name,
+                                                      const std::map<std::string, int> &tb_catch_counts)
+{
+	if (tb_catch_counts.empty()) {
+		return;
+	}
+	std::lock_guard<std::mutex> lock(timing_cache_mutex());
+	load_timing_store_locked(project_root);
+	auto &mod_map = tb_catch_cache_map()[make_timing_key(project_root, module_name)];
+	for (const auto &[tb_name, cnt] : tb_catch_counts) {
+		if (cnt > 0) {
+			mod_map[tb_name] += cnt;
+		}
+	}
+	save_timing_store_locked(project_root);
+}
+
 void verilog_formal_mutator::clear_timing_cache_for_test()
 {
 	std::lock_guard<std::mutex> lock(timing_cache_mutex());
 	timing_cache_map().clear();
+	tb_catch_cache_map().clear();
 	std::error_code ec;
 	fs::remove(timing_store_path(), ec);
 }
