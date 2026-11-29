@@ -329,6 +329,8 @@ std::vector<mutation_candidate> generate_mutations(const mutation_run_config &cf
 
 	std::string file_args;
 	auto base_to_rel = stage_files_by_basename(all_sources, cfg.project_root, stage_dir, file_args);
+	// Stage any $readmemh/$readmemb data files referenced by RTL (e.g. ROM/RAM init files)
+	verilog_module_scanner::stage_readmem_files(all_sources, stage_dir);
 
 	out_prepped_il = work_dir / "prepped.il";
 	fs::path mut_list_file = work_dir / "mutations.txt";
@@ -614,14 +616,17 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 			}
 			sf << cmd_with_ctrl << "\n";
 		}
+		// Scope memory_map, techmap, and opt_clean to `select_mods` ONLY so large unmutated
+		// child memories (e.g. 64KB RAMs) are never expanded into flip-flops.
+		std::string select_line = "select";
+		for (const auto &sm : select_mods) {
+			select_line += " " + sm;
+		}
+		sf << select_line << "\n";
 		sf << "memory_map\n";
 		sf << "techmap t:$bwmux t:$bmux t:$demux t:$lut t:$sop t:$alu t:$fa t:$lcu t:$macc\n";
+		sf << select_line << "\n";
 		sf << "opt_clean\n";
-		sf << "select";
-		for (const auto &sm : select_mods) {
-			sf << " " << sm;
-		}
-		sf << "\n";
 		sf << std::format("write_verilog -noattr -selected {}\n", mut_v.string());
 	}
 
@@ -640,7 +645,16 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 		ys_out = fs_utils::execute_command_sync(ys_cmd, 60, [&handle]() { return handle.is_cancelled(); });
 	}
 	if (!fs::is_regular_file(mut_v, ec)) {
-		out_skip_reason = "Yosys write_verilog for multiplexed simulation mutant failed";
+		std::string first_err = extract_first_matching_line(ys_out, "ERROR:");
+		if (first_err.empty()) {
+			first_err = extract_first_matching_line(ys_out, "timed out");
+		}
+		if (first_err.size() > 200) {
+			first_err.resize(200);
+		}
+		out_skip_reason = first_err.empty()
+		                      ? "Yosys write_verilog for multiplexed simulation mutant failed"
+		                      : std::format("Yosys write_verilog for multiplexed simulation mutant failed ({})", first_err);
 		fs::remove_all(sim_dir, ec);
 		return;
 	}
