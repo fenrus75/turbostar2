@@ -364,15 +364,38 @@ struct fsm_transition {
 	std::string label;
 };
 
+// Maps a combinational enum helper variable (e.g. `after_exec`, `after_decode`) defined before
+// `case (state)` in the same `always_comb` block to its resolved (target_state, guard_label) pairs.
+using helper_target_map = std::map<std::string, std::vector<std::pair<std::string, std::string>>>;
+
+std::string combine_guard_labels(std::string_view outer, std::string_view inner)
+{
+	if (outer.empty()) {
+		return std::string(inner);
+	}
+	if (inner.empty()) {
+		return std::string(outer);
+	}
+	if (outer == "else") {
+		return std::string(inner);
+	}
+	if (inner == "else") {
+		return std::format("{} / else", outer);
+	}
+	return std::format("{} && {}", outer, inner);
+}
+
 // Recursively extract target state transitions from an assignment RHS token slice `[start, end)`,
-// handling plain enum states as well as arbitrarily nested/parenthesized ternary expressions such as
+// handling plain enum states, combinational enum helper variables, self-holds (`next_state = state`),
+// as well as arbitrarily nested/parenthesized ternary expressions such as
 // `is_signed_reg ? ST_CHK_SGN : (is_16bit_reg ? ST_DONE : ST_PACK)`.
 void extract_rhs_state_transitions(const std::vector<sv_token> &toks,
                                    size_t start,
                                    size_t end,
                                    std::string_view src,
                                    const std::string &from_state,
-                                   const std::set<std::string> &state_vars,
+                                   std::string_view case_var,
+                                   const helper_target_map &helper_targets,
                                    const std::set<std::string> &enum_states,
                                    const std::string &guard_label,
                                    std::vector<fsm_transition> &out_edges,
@@ -432,12 +455,12 @@ void extract_rhs_state_transitions(const std::vector<sv_token> &toks,
 		std::string neg = (t_cond.find(' ') == std::string::npos && !t_cond.starts_with("!"))
 		                      ? ("!" + t_cond)
 		                      : std::format("!({})", t_cond);
-		std::string true_guard = guard_label.empty() ? t_cond : std::format("{} && {}", guard_label, t_cond);
-		std::string false_guard = guard_label.empty() ? neg : std::format("{} && {}", guard_label, neg);
-		extract_rhs_state_transitions(toks, qmark + 1, colon, src, from_state, state_vars, enum_states, true_guard,
-		                              out_edges, out_warnings);
-		extract_rhs_state_transitions(toks, colon + 1, end, src, from_state, state_vars, enum_states, false_guard,
-		                              out_edges, out_warnings);
+		std::string true_guard = combine_guard_labels(guard_label, t_cond);
+		std::string false_guard = combine_guard_labels(guard_label, neg);
+		extract_rhs_state_transitions(toks, qmark + 1, colon, src, from_state, case_var, helper_targets,
+		                              enum_states, true_guard, out_edges, out_warnings);
+		extract_rhs_state_transitions(toks, colon + 1, end, src, from_state, case_var, helper_targets,
+		                              enum_states, false_guard, out_edges, out_warnings);
 		return;
 	}
 
@@ -445,10 +468,19 @@ void extract_rhs_state_transitions(const std::vector<sv_token> &toks,
 		out_edges.push_back({from_state, toks[start].text, guard_label});
 		return;
 	}
-	// Self-hold (`next_state = state;`) is a known no-op transition
-	if (start + 1 == end && state_vars.contains(toks[start].text)) {
-		out_edges.push_back({from_state, from_state, guard_label});
-		return;
+	// Expand combinational enum helper variables (e.g. `after_decode`, `after_exec`)
+	if (start + 1 == end) {
+		if (auto it = helper_targets.find(toks[start].text); it != helper_targets.end() && !it->second.empty()) {
+			for (const auto &[h_target, h_guard] : it->second) {
+				out_edges.push_back({from_state, h_target, combine_guard_labels(guard_label, h_guard)});
+			}
+			return;
+		}
+		// Self-hold (`next_state = state;`) is a known no-op transition only when RHS is the case state var itself
+		if (toks[start].text == case_var) {
+			out_edges.push_back({from_state, from_state, guard_label});
+			return;
+		}
 	}
 	// Otherwise we encountered a dynamic/complex RHS expression (e.g. function call, saved state variable,
 	// or bit-cast) that our static extractor cannot resolve — flag uncertainty explicitly!
@@ -461,6 +493,101 @@ void extract_rhs_state_transitions(const std::vector<sv_token> &toks,
 	out_warnings.push_back(std::format("unparsed next-state expression `{}` in {}", raw_rhs, from_state));
 }
 
+// Parse pre-`case` statements inside the enclosing `always_comb` block to collect combinational
+// enum helper variable definitions (e.g. `if (need_store8) after_exec = ST_STORE8; else ...`).
+void parse_helper_stmt(const std::vector<sv_token> &toks,
+                       size_t &idx,
+                       size_t limit,
+                       std::string_view src,
+                       std::string_view case_var,
+                       const std::set<std::string> &state_vars,
+                       const std::set<std::string> &enum_states,
+                       const std::string &guard_label,
+                       helper_target_map &helper_targets)
+{
+	if (idx >= limit) {
+		return;
+	}
+	if (toks[idx].text == "begin") {
+		++idx;
+		if (idx + 1 < limit && toks[idx].text == ":") {
+			idx += 2;
+		}
+		while (idx < limit && toks[idx].text != "end") {
+			parse_helper_stmt(toks, idx, limit, src, case_var, state_vars, enum_states, guard_label,
+			                  helper_targets);
+		}
+		if (idx < limit && toks[idx].text == "end") {
+			++idx;
+		}
+		return;
+	}
+	if (toks[idx].text == "if") {
+		++idx;
+		std::string cond = parse_paren_expr(toks, idx, src);
+		std::string then_guard = combine_guard_labels(guard_label, cond);
+		parse_helper_stmt(toks, idx, limit, src, case_var, state_vars, enum_states, then_guard, helper_targets);
+		if (idx < limit && toks[idx].text == "else") {
+			++idx;
+			if (idx < limit && toks[idx].text == "if") {
+				parse_helper_stmt(toks, idx, limit, src, case_var, state_vars, enum_states, guard_label,
+				                  helper_targets);
+			} else {
+				std::string else_guard = combine_guard_labels(guard_label, "else");
+				parse_helper_stmt(toks, idx, limit, src, case_var, state_vars, enum_states, else_guard,
+				                  helper_targets);
+			}
+		}
+		return;
+	}
+	if (toks[idx].text == "case" || toks[idx].text == "casez" || toks[idx].text == "casex") {
+		int cdepth = 1;
+		++idx;
+		while (idx < limit && cdepth > 0) {
+			if (toks[idx].text == "case" || toks[idx].text == "casez" || toks[idx].text == "casex") ++cdepth;
+			else if (toks[idx].text == "endcase") --cdepth;
+			++idx;
+		}
+		return;
+	}
+	if (state_vars.contains(toks[idx].text) && toks[idx].text != case_var && idx + 2 < limit &&
+	    (toks[idx + 1].text == "=" || toks[idx + 1].text == "<=")) {
+		std::string lhs = toks[idx].text;
+		idx += 2;
+		size_t rhs_start = idx;
+		size_t semi = idx;
+		while (semi < limit && toks[semi].text != ";") {
+			++semi;
+		}
+		std::vector<fsm_transition> tmp_edges;
+		std::vector<std::string> ignored_warnings;
+		extract_rhs_state_transitions(toks, rhs_start, semi, src, lhs, case_var, helper_targets, enum_states,
+		                              guard_label, tmp_edges, ignored_warnings);
+		auto &vec = helper_targets[lhs];
+		for (const auto &e : tmp_edges) {
+			vec.emplace_back(e.to, e.label);
+		}
+		idx = (semi < limit) ? (semi + 1) : limit;
+		return;
+	}
+	while (idx < limit && toks[idx].text != ";" && toks[idx].text != "end" && toks[idx].text != "endcase") {
+		if (toks[idx].text == "begin") {
+			int d = 1;
+			++idx;
+			while (idx < limit && d > 0) {
+				if (toks[idx].text == "begin") ++d;
+				else if (toks[idx].text == "end") --d;
+				++idx;
+			}
+			return;
+		}
+		++idx;
+	}
+	if (idx < limit && toks[idx].text == ";") {
+		++idx;
+	}
+}
+
 // Recursively parse a statement or `begin ... end` block inside a `case (state)` branch,
 // recording every transition assigned to one of `state_vars` where the RHS is a known enum state.
 void parse_branch_stmt(const std::vector<sv_token> &toks,
@@ -468,6 +595,8 @@ void parse_branch_stmt(const std::vector<sv_token> &toks,
                        size_t limit,
                        std::string_view src,
                        const std::string &from_state,
+                       std::string_view case_var,
+                       const helper_target_map &helper_targets,
                        const std::set<std::string> &state_vars,
                        const std::set<std::string> &enum_states,
                        const std::string &guard_label,
@@ -485,8 +614,8 @@ void parse_branch_stmt(const std::vector<sv_token> &toks,
 			idx += 2;
 		}
 		while (idx < limit && toks[idx].text != "end") {
-			parse_branch_stmt(toks, idx, limit, src, from_state, state_vars, enum_states, guard_label,
-			                  out_edges, out_warnings);
+			parse_branch_stmt(toks, idx, limit, src, from_state, case_var, helper_targets, state_vars,
+			                  enum_states, guard_label, out_edges, out_warnings);
 		}
 		if (idx < limit && toks[idx].text == "end") {
 			++idx;
@@ -497,19 +626,19 @@ void parse_branch_stmt(const std::vector<sv_token> &toks,
 	if (toks[idx].text == "if") {
 		++idx;
 		std::string cond = parse_paren_expr(toks, idx, src);
-		std::string then_guard = guard_label.empty() ? cond : std::format("{} && {}", guard_label, cond);
-		parse_branch_stmt(toks, idx, limit, src, from_state, state_vars, enum_states, then_guard,
-		                  out_edges, out_warnings);
+		std::string then_guard = combine_guard_labels(guard_label, cond);
+		parse_branch_stmt(toks, idx, limit, src, from_state, case_var, helper_targets, state_vars,
+		                  enum_states, then_guard, out_edges, out_warnings);
 		if (idx < limit && toks[idx].text == "else") {
 			++idx;
 			if (idx < limit && toks[idx].text == "if") {
 				// `else if` keeps its own crisp condition label rather than accumulating long negated chains
-				parse_branch_stmt(toks, idx, limit, src, from_state, state_vars, enum_states, guard_label,
-				                  out_edges, out_warnings);
+				parse_branch_stmt(toks, idx, limit, src, from_state, case_var, helper_targets, state_vars,
+				                  enum_states, guard_label, out_edges, out_warnings);
 			} else {
-				std::string else_guard = guard_label.empty() ? "else" : std::format("{} / else", guard_label);
-				parse_branch_stmt(toks, idx, limit, src, from_state, state_vars, enum_states, else_guard,
-				                  out_edges, out_warnings);
+				std::string else_guard = combine_guard_labels(guard_label, "else");
+				parse_branch_stmt(toks, idx, limit, src, from_state, case_var, helper_targets, state_vars,
+				                  enum_states, else_guard, out_edges, out_warnings);
 			}
 		}
 		return;
@@ -546,9 +675,9 @@ void parse_branch_stmt(const std::vector<sv_token> &toks,
 		while (semi < limit && toks[semi].text != ";") {
 			++semi;
 		}
-		// Recursively extract transitions from RHS (plain state or nested/parenthesized ternaries)
-		extract_rhs_state_transitions(toks, rhs_start, semi, src, from_state, state_vars, enum_states, guard_label,
-		                              out_edges, out_warnings);
+		// Recursively extract transitions from RHS (plain state, helper var, or nested/parenthesized ternaries)
+		extract_rhs_state_transitions(toks, rhs_start, semi, src, from_state, case_var, helper_targets,
+		                              enum_states, guard_label, out_edges, out_warnings);
 		idx = (semi < limit) ? (semi + 1) : limit;
 		return;
 	}
@@ -783,13 +912,53 @@ std::optional<std::string> verilog_design_vfs::extract_fsm_mermaid(std::string_v
 				++endcase_idx;
 			}
 
+			// Collect combinational enum helper variables (e.g. `after_exec`, `after_decode`)
+			// defined earlier in the same enclosing `always_comb`/`always` block before `case (sel)`.
+			helper_target_map helper_targets;
+			size_t case_stmt_start = i;
+			if (case_stmt_start > 0 &&
+			    (toks[case_stmt_start - 1].text == "unique" || toks[case_stmt_start - 1].text == "priority")) {
+				--case_stmt_start;
+			}
+			size_t block_begin = case_stmt_start;
+			int rev_bdepth = 0;
+			bool found_block = false;
+			for (size_t back = case_stmt_start; back > 0; --back) {
+				const std::string &bt = toks[back - 1].text;
+				if (bt == "end" || bt == "endcase") {
+					++rev_bdepth;
+				} else if (bt == "begin" || bt == "case" || bt == "casez" || bt == "casex") {
+					if (rev_bdepth == 0) {
+						if (bt == "begin") {
+							block_begin = back - 1;
+							found_block = true;
+						}
+						break;
+					}
+					--rev_bdepth;
+				} else if (rev_bdepth == 0 &&
+				           (bt == "always_comb" || bt == "always_ff" || bt == "always" || bt == "endmodule")) {
+					break;
+				}
+			}
+			if (found_block) {
+				size_t h_idx = block_begin + 1;
+				if (h_idx + 1 < case_stmt_start && toks[h_idx].text == ":") {
+					h_idx += 2;
+				}
+				while (h_idx < case_stmt_start) {
+					parse_helper_stmt(toks, h_idx, case_stmt_start, clean, sel, state_vars, ed.state_set,
+					                  "", helper_targets);
+				}
+			}
+
 			// Walk each `<ENUM_STATE>:` branch
 			while (k < endcase_idx) {
 				if (ed.state_set.contains(toks[k].text) && k + 1 < endcase_idx && toks[k + 1].text == ":") {
 					std::string from_st = toks[k].text;
 					k += 2;
-					parse_branch_stmt(toks, k, endcase_idx, clean, from_st, state_vars, ed.state_set, "",
-					                  edges, warnings);
+					parse_branch_stmt(toks, k, endcase_idx, clean, from_st, sel, helper_targets, state_vars,
+					                  ed.state_set, "", edges, warnings);
 				} else {
 					++k;
 				}
@@ -825,8 +994,8 @@ std::optional<std::string> verilog_design_vfs::extract_fsm_mermaid(std::string_v
 					}
 					if (!matched_from.empty()) {
 						post = after_cond;
-						parse_branch_stmt(toks, post, toks.size(), clean, matched_from, state_vars,
-						                  ed.state_set, cond_str, edges, warnings);
+						parse_branch_stmt(toks, post, toks.size(), clean, matched_from, sel, helper_targets,
+						                  state_vars, ed.state_set, cond_str, edges, warnings);
 						continue;
 					}
 				}

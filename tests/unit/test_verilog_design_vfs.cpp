@@ -158,6 +158,42 @@ static void test_extract_fsm_mermaid_synthetic_and_non_fsm()
 	auto pm = verilog::verilog_design_vfs::extract_fsm_mermaid(post_override_sv, "src/post_fsm.sv");
 	assert(pm.has_value());
 	assert(pm->find("WARNING (partial extraction)") != std::string::npos);
+
+	// Combinational enum helper variables (e.g. skip-chain after_exec/after_decode) must expand cleanly
+	const std::string helper_chain_sv =
+	    "module skip_fsm(input logic clk, input logic rst, input logic need_exec, input logic need_store, input logic exec_done);\n"
+	    "  typedef enum logic [2:0] { ST_RESET = 3'd0, ST_DECODE = 3'd1, ST_EXEC = 3'd2, ST_STORE = 3'd3, ST_RETIRE = 3'd4 } st_t;\n"
+	    "  st_t state, next_state, after_exec, after_decode;\n"
+	    "  always_comb begin\n"
+	    "    if (need_store) after_exec = ST_STORE;\n"
+	    "    else            after_exec = ST_RETIRE;\n"
+	    "    if (need_exec)  after_decode = ST_EXEC;\n"
+	    "    else            after_decode = after_exec;\n"
+	    "    next_state = ST_DECODE;\n"
+	    "    unique case (state)\n"
+	    "      ST_RESET:  next_state = ST_DECODE;\n"
+	    "      ST_DECODE: next_state = after_decode;\n"
+	    "      ST_EXEC:   next_state = exec_done ? after_exec : ST_EXEC;\n"
+	    "      ST_STORE:  next_state = ST_RETIRE;\n"
+	    "      ST_RETIRE: next_state = ST_DECODE;\n"
+	    "      default:   next_state = ST_RESET;\n"
+	    "    endcase\n"
+	    "  end\n"
+	    "  always_ff @(posedge clk) begin\n"
+	    "    if (rst) state <= ST_RESET;\n"
+	    "    else state <= next_state;\n"
+	    "  end\n"
+	    "endmodule\n";
+	auto hm = verilog::verilog_design_vfs::extract_fsm_mermaid(helper_chain_sv, "src/skip_fsm.sv");
+	assert(hm.has_value());
+	assert(hm->find("ST_DECODE --> ST_EXEC : need_exec") != std::string::npos);
+	assert(hm->find("ST_DECODE --> ST_STORE : need_store") != std::string::npos);
+	assert(hm->find("ST_DECODE --> ST_RETIRE : else") != std::string::npos);
+	assert(hm->find("ST_DECODE --> ST_DECODE") == std::string::npos);
+	assert(hm->find("ST_EXEC --> ST_STORE : exec_done && need_store") != std::string::npos);
+	assert(hm->find("ST_EXEC --> ST_RETIRE : exec_done / else") != std::string::npos);
+	assert(hm->find("ST_EXEC --> ST_EXEC : !exec_done") != std::string::npos);
+	assert(hm->find("WARNING (partial extraction)") == std::string::npos);
 }
 
 static void test_extract_fsm_mermaid_real_sequencer()
