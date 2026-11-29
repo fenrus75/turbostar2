@@ -281,19 +281,30 @@ std::string vcd_label_manager::normalize_hex_key(std::string_view val)
 		return "b" + s;
 	}
 
-	bool is_bin = !s.empty() && std::ranges::all_of(s, [](char c) { return c == '0' || c == '1'; });
-	if (is_bin) {
+	// Pure decimal digits (e.g. "0", "6", "10", "11", "12", "255") parse as base 10
+	// to match the vcd_signal_labels schema ("hex '0x06', decimal '6', or binary 'b01???01'").
+	bool is_dec = std::ranges::all_of(s, [](unsigned char c) { return std::isdigit(c) != 0; });
+	if (is_dec) {
 		try {
-			uint64_t n = std::stoull(s, nullptr, 2);
-			return std::format("0x{:02x}", n);
+			size_t idx = 0;
+			uint64_t n = std::stoull(s, &idx, 10);
+			if (idx == s.size()) {
+				return std::format("0x{:02x}", n);
+			}
 		} catch (...) {}
 	}
 
-	// Try parsing decimal / hex without prefix
-	try {
-		uint64_t n = std::stoull(s, nullptr, 16);
-		return std::format("0x{:02x}", n);
-	} catch (...) {}
+	// Bare hex strings containing a-f (e.g. "ff", "0a") parse as base 16
+	bool is_hex = std::ranges::all_of(s, [](unsigned char c) { return std::isxdigit(c) != 0; });
+	if (is_hex) {
+		try {
+			size_t idx = 0;
+			uint64_t n = std::stoull(s, &idx, 16);
+			if (idx == s.size()) {
+				return std::format("0x{:02x}", n);
+			}
+		} catch (...) {}
+	}
 
 	return s;
 }

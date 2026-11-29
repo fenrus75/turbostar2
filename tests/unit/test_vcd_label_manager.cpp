@@ -25,6 +25,16 @@ int main()
 	assert(verilog::vcd_label_manager::normalize_hex_key("\"b01???01\"") == "b01???01");
 	assert(verilog::vcd_label_manager::normalize_hex_key("\\\"0x0a\\\"") == "0x0a");
 
+	// Bare numeric strings must parse as decimal (base 10), not binary or hex
+	assert(verilog::vcd_label_manager::normalize_hex_key("0") == "0x00");
+	assert(verilog::vcd_label_manager::normalize_hex_key("6") == "0x06");
+	assert(verilog::vcd_label_manager::normalize_hex_key("10") == "0x0a");
+	assert(verilog::vcd_label_manager::normalize_hex_key("11") == "0x0b");
+	assert(verilog::vcd_label_manager::normalize_hex_key("12") == "0x0c");
+	assert(verilog::vcd_label_manager::normalize_hex_key("255") == "0xff");
+	assert(verilog::vcd_label_manager::normalize_hex_key("ff") == "0xff");
+	assert(verilog::vcd_label_manager::normalize_hex_key("b1010") == "b1010");
+
 	// 2. End-to-end vcd_signal_labels & vcd_signal_qualifier with extra-quoted keys
 	fs::path q_proj = fs::temp_directory_path() / "turbostar_vcd_quoted_keys_unit_test";
 	fs::remove_all(q_proj);
