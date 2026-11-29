@@ -2085,8 +2085,8 @@ std::string verilog_formal_mutator::format_overview_markdown(std::span<const mod
 		                   r.combined_coverage_pct(),
 		                   r.elapsed_sec);
 	}
-	oss << "\n*Full per-mutant details persisted to `system://verilog/formal_mutation.md`. "
-	       "Run `verilog_formal(module=\"<mod>\", mode=\"gaps\")` for actionable blind spots with RTL snippets.*\n";
+	oss << "\n*Run `verilog_formal(module=\"<mod>\", mode=\"gaps\")` for actionable blind spots with RTL snippets, "
+	       "or `fs_read_lines(file_path=\"system://verilog/formal_mutation.md\")` for full per-mutant details.*\n";
 	return oss.str();
 }
 
@@ -2099,8 +2099,9 @@ std::string verilog_formal_mutator::format_gaps_markdown(const module_mutation_r
 
 	if (!report.has_formal_props && report.total_evaluated == 0) {
 		oss << std::format("- **Formal Coverage**: `0.0%` — no bound `formal/{}_props.sv` found.\n", report.module_name);
-		oss << "- **Next Step**: Create `formal/" << report.module_name
-		    << "_props.sv` (see `system://verilog/formal_template_props.sv`) and re-run `verilog_formal`.\n";
+		oss << std::format("- **Next Step**: Read `fs_read_lines(file_path=\"system://verilog/formal_template_props.sv\")`, "
+		                   "create `formal/{}_props.sv`, and re-run `verilog_formal(module=\"{}\")`.\n",
+		                   report.module_name, report.module_name);
 		return oss.str();
 	}
 	if (!report.error_message.empty()) {

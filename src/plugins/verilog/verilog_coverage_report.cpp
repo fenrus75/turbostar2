@@ -566,8 +566,19 @@ std::string verilog_coverage_report::format_summary_markdown(
 	}
 
 	if (include_vfs_pointer) {
-		out << "\n> [!TIP] Detailed uncovered line ranges & RTL snippets are available at `system://verilog/coverage.md` "
-		       "(read with `fs_read_lines(path=\"system://verilog/coverage.md\")` or filter with `?search=<module>`).\n";
+		if (stats.size() == 1 && !stats.front().rel_file.empty()) {
+			std::string stem = stats.front().rel_file;
+			if (size_t dot = stem.rfind('.'); dot != std::string::npos) {
+				stem = stem.substr(0, dot);
+			}
+			out << std::format("\n> [!TIP] Inspect uncovered line ranges & RTL snippets with "
+			                   "`fs_read_lines(file_path=\"system://verilog/design/{}.coverage.md\")`.\n",
+			                   stem);
+		} else {
+			out << "\n> [!TIP] Inspect uncovered line ranges & RTL snippets with "
+			       "`fs_read_lines(file_path=\"system://verilog/coverage.md\")` "
+			       "(or browse per-module reports via `fs_list_dir(path=\"system://verilog/design/\")`).\n";
+		}
 	}
 	return out.str();
 }

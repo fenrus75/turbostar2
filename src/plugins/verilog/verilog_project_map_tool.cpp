@@ -1,5 +1,6 @@
 #include "plugins/verilog/verilog_project_map_tool.h"
 #include "plugins/verilog/fpga_project_settings.h"
+#include "plugins/verilog/verilog_design_vfs.h"
 #include "plugins/verilog/verilog_module_scanner.h"
 #include "mapped_file.h"
 
@@ -369,6 +370,30 @@ std::string verilog_project_map_tool::execute(agentlib::tool_context &ctx)
 			joined += std::format(", *(+{} more)*", unconfigured_tbs.size() - show_n);
 		}
 		ss << std::format("- **Unconfigured Testbenches** ({}): {}\n\n", unconfigured_tbs.size(), joined);
+	}
+
+	// Surface live Mermaid FSM state diagrams for any RTL files containing a detected FSM
+	std::vector<std::pair<std::string, std::string>> fsm_diagrams;
+	for (const auto &f : rtl_files) {
+		std::string mf_err;
+		auto mf = mapped_file::get_cached(f, mf_err, /*populate=*/false);
+		if (!mf || !mf->data() || mf->size() == 0) {
+			continue;
+		}
+		std::string rel = to_rel(f);
+		std::string_view sv_text(reinterpret_cast<const char *>(mf->data()), mf->size());
+		if (verilog::verilog_design_vfs::extract_fsm_mermaid(sv_text, rel).has_value()) {
+			std::string uri = verilog::verilog_design_vfs::sidecar_uri(project_root, f, "mermaid");
+			fsm_diagrams.emplace_back(rel, std::move(uri));
+		}
+	}
+	if (!fsm_diagrams.empty()) {
+		std::sort(fsm_diagrams.begin(), fsm_diagrams.end());
+		ss << "#### FSM State Diagrams (Live)\n";
+		for (const auto &[rel, uri] : fsm_diagrams) {
+			ss << std::format("- `{}`: `fs_read_lines(file_path=\"{}\")`\n", rel, uri);
+		}
+		ss << "\n";
 	}
 
 	set_success(ctx);
