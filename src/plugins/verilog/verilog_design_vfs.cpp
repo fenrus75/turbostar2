@@ -109,27 +109,25 @@ std::string read_text_file(const fs::path &p)
 	return ss.str();
 }
 
-std::string format_relative_age(fs::file_time_type tp)
+std::string format_duration_sec(int64_t diff_sec)
 {
-	auto now = fs::file_time_type::clock::now();
-	auto diff_sec = std::chrono::duration_cast<std::chrono::seconds>(now - tp).count();
 	if (diff_sec < 0) {
 		diff_sec = 0;
 	}
 	if (diff_sec < 60) {
-		return std::format("{}s ago", diff_sec);
+		return std::format("{}s", diff_sec);
 	}
 	if (diff_sec < 3600) {
-		return std::format("{}m {}s ago", diff_sec / 60, diff_sec % 60);
+		return std::format("{}m {}s", diff_sec / 60, diff_sec % 60);
 	}
-	return std::format("{}h {}m ago", diff_sec / 3600, (diff_sec % 3600) / 60);
+	return std::format("{}h {}m", diff_sec / 3600, (diff_sec % 3600) / 60);
 }
 
 struct sidecar_freshness {
 	bool is_stale{false};
-	std::string stale_source_rel;
-	std::string primary_source_rel;
-	std::string age_str;
+	bool has_source{false};
+	std::string ref_source_rel; // Most recently modified matching source file (`.sv` or `*_props.sv`)
+	std::string delta_str;      // Formatted duration between sidecar and ref_source (or wall-clock age if no source)
 };
 
 // Strip known sidecar suffix (`.formal.md`, `.mutation.md`, `.coverage.md`, `.synthesis.log`)
@@ -154,68 +152,99 @@ sidecar_freshness inspect_sidecar_freshness(const fs::path &proj_root,
 	if (ec) {
 		return res;
 	}
-	res.age_str = format_relative_age(sidecar_mtime);
 
 	std::string stem = strip_sidecar_suffix(safe_sub);
-	if (stem.empty()) {
-		return res;
-	}
-
+	fs::file_time_type newest_src_mtime{};
 	auto check_src = [&](const fs::path &cand, const std::string &rel_label) {
 		std::error_code lec;
 		if (!fs::is_regular_file(cand, lec)) {
 			return;
 		}
-		if (res.primary_source_rel.empty()) {
-			res.primary_source_rel = rel_label;
-		}
 		auto src_mtime = fs::last_write_time(cand, lec);
-		if (!lec && src_mtime > sidecar_mtime && !res.is_stale) {
-			res.is_stale = true;
-			res.stale_source_rel = rel_label;
+		if (lec) {
+			return;
+		}
+		if (!res.has_source || src_mtime > newest_src_mtime) {
+			res.has_source = true;
+			newest_src_mtime = src_mtime;
+			res.ref_source_rel = rel_label;
 		}
 	};
 
-	for (const char *ext : {".sv", ".v"}) {
-		std::string rel = stem + ext;
-		check_src(proj_root / rel, rel);
+	if (!stem.empty()) {
+		for (const char *ext : {".sv", ".v"}) {
+			std::string rel = stem + ext;
+			check_src(proj_root / rel, rel);
+		}
+		if (safe_sub.ends_with(".formal.md") || safe_sub.ends_with(".mutation.md")) {
+			std::string mod_name = fs::path(stem).filename().string();
+			std::string props_rel = std::format("formal/{}_props.sv", mod_name);
+			check_src(proj_root / props_rel, props_rel);
+		}
 	}
-	if (safe_sub.ends_with(".formal.md") || safe_sub.ends_with(".mutation.md")) {
-		std::string mod_name = fs::path(stem).filename().string();
-		std::string props_rel = std::format("formal/{}_props.sv", mod_name);
-		check_src(proj_root / props_rel, props_rel);
+
+	if (res.has_source) {
+		if (newest_src_mtime > sidecar_mtime) {
+			res.is_stale = true;
+			auto sec = std::chrono::duration_cast<std::chrono::seconds>(newest_src_mtime - sidecar_mtime).count();
+			res.delta_str = format_duration_sec(sec);
+		} else {
+			res.is_stale = false;
+			auto sec = std::chrono::duration_cast<std::chrono::seconds>(sidecar_mtime - newest_src_mtime).count();
+			res.delta_str = format_duration_sec(sec);
+		}
+	} else {
+		auto sec = std::chrono::duration_cast<std::chrono::seconds>(
+		               fs::file_time_type::clock::now() - sidecar_mtime)
+		               .count();
+		res.delta_str = format_duration_sec(sec);
 	}
 	return res;
+}
+
+std::string format_freshness_tag(const sidecar_freshness &fresh)
+{
+	if (fresh.delta_str.empty()) {
+		return "";
+	}
+	if (!fresh.has_source) {
+		return std::format("generated {} ago", fresh.delta_str);
+	}
+	if (fresh.is_stale) {
+		return std::format("generated {} before {}", fresh.delta_str, fresh.ref_source_rel);
+	}
+	return std::format("generated {} after {}", fresh.delta_str, fresh.ref_source_rel);
 }
 
 std::string decorate_sidecar_content(std::string_view safe_sub,
                                      const sidecar_freshness &fresh,
                                      std::string content)
 {
-	if (fresh.age_str.empty()) {
+	if (fresh.delta_str.empty()) {
 		return content;
 	}
 	const bool is_log = safe_sub.ends_with(".log");
 	std::string banner;
 	if (fresh.is_stale) {
 		if (is_log) {
-			banner = std::format("# WARNING: STALE LOG — {} was modified after this log was generated ({}).\n",
-			                     fresh.stale_source_rel, fresh.age_str);
+			banner = std::format("# WARNING: STALE LOG — generated {} before {} was last modified.\n",
+			                     fresh.delta_str, fresh.ref_source_rel);
 		} else {
-			banner = std::format("> [!WARNING] **STALE REPORT**: `{}` was modified after this report was generated "
-			                     "(generated {}). Re-run the corresponding tool to refresh.\n\n",
-			                     fresh.stale_source_rel, fresh.age_str);
+			banner = std::format("> [!WARNING] **STALE REPORT**: Generated {} before `{}` was last modified. "
+			                     "Re-run the corresponding tool to refresh.\n\n",
+			                     fresh.delta_str, fresh.ref_source_rel);
+		}
+	} else if (fresh.has_source) {
+		if (is_log) {
+			banner = std::format("# Generated {} after {} was last modified.\n",
+			                     fresh.delta_str, fresh.ref_source_rel);
+		} else {
+			banner = std::format("*Generated {} after `{}` was last modified.*\n\n",
+			                     fresh.delta_str, fresh.ref_source_rel);
 		}
 	} else {
-		if (is_log) {
-			banner = fresh.primary_source_rel.empty()
-			             ? std::format("# Generated {}.\n", fresh.age_str)
-			             : std::format("# Generated {} for {}.\n", fresh.age_str, fresh.primary_source_rel);
-		} else {
-			banner = fresh.primary_source_rel.empty()
-			             ? std::format("*Generated {}.*\n\n", fresh.age_str)
-			             : std::format("*Generated {} for `{}`.*\n\n", fresh.age_str, fresh.primary_source_rel);
-		}
+		banner = is_log ? std::format("# Generated {} ago.\n", fresh.delta_str)
+		                : std::format("*Generated {} ago.*\n\n", fresh.delta_str);
 	}
 	return banner + std::move(content);
 }
@@ -829,9 +858,10 @@ void verilog_design_vfs::register_vfs_subtree()
 				info.type = 'F';
 				info.size = content.size();
 				info.size_in_lines = static_cast<size_t>(std::count(content.begin(), content.end(), '\n')) + 1;
+				std::string tag = format_freshness_tag(fresh);
 				info.details = fresh.is_stale
-				                   ? std::format("[STALE — generated {}] Persisted per-module Verilog report", fresh.age_str)
-				                   : std::format("Persisted per-module Verilog report (generated {})", fresh.age_str);
+				                   ? std::format("[STALE — {}] Persisted per-module Verilog report", tag)
+				                   : std::format("Persisted per-module Verilog report ({})", tag);
 				return info;
 			}
 			ec.clear();
@@ -932,10 +962,11 @@ void verilog_design_vfs::register_vfs_subtree()
 							else if (rel_s.ends_with(".mutation.md")) desc = "Per-module formal/sim mutation coverage report";
 							else if (rel_s.ends_with(".coverage.md")) desc = "Per-module Verilator line/port coverage report";
 							else if (rel_s.ends_with(".synthesis.log")) desc = "Per-module Verilator/Yosys/nextpnr synthesis log";
+							std::string tag = format_freshness_tag(fresh);
 							if (fresh.is_stale) {
-								desc = std::format("[STALE — generated {}] {}", fresh.age_str, desc);
-							} else if (!fresh.age_str.empty()) {
-								desc = std::format("{} (generated {})", desc, fresh.age_str);
+								desc = std::format("[STALE — {}] {}", tag, desc);
+							} else if (!tag.empty()) {
+								desc = std::format("{} ({})", desc, tag);
 							}
 							add_rel_entry(rel_s, 'F', content.size(), lines, std::move(desc));
 						}

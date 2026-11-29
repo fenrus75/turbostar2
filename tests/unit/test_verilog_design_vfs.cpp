@@ -147,25 +147,25 @@ static void test_stale_sidecar_warning_and_age()
 	fs::path disk_p = verilog::verilog_design_vfs::sidecar_disk_path(
 	    tmp_proj.string(), rtl_file.string(), "formal.md");
 
-	// Fresh: RTL mtime <= sidecar mtime
+	// Fresh: RTL mtime <= sidecar mtime (sidecar is 5s after src/demo_mod.sv)
 	auto sidecar_t = fs::last_write_time(disk_p);
 	fs::last_write_time(rtl_file, sidecar_t - std::chrono::seconds(5));
 	auto fresh_h = provider.read_file(uri);
 	assert(fresh_h.has_value());
-	assert(fresh_h->get()->view().find("Generated ") != std::string_view::npos);
+	assert(fresh_h->get()->view().find("5s after `src/demo_mod.sv`") != std::string_view::npos);
 	assert(fresh_h->get()->view().find("STALE") == std::string_view::npos);
 
-	// Stale: touch RTL file 5s newer than sidecar
-	fs::last_write_time(rtl_file, sidecar_t + std::chrono::seconds(5));
+	// Stale: touch RTL file 7s newer than sidecar (sidecar is 7s before src/demo_mod.sv)
+	fs::last_write_time(rtl_file, sidecar_t + std::chrono::seconds(7));
 	auto stale_h = provider.read_file(uri);
 	assert(stale_h.has_value());
 	assert(stale_h->get()->view().find("STALE REPORT") != std::string_view::npos);
-	assert(stale_h->get()->view().find("src/demo_mod.sv") != std::string_view::npos);
+	assert(stale_h->get()->view().find("7s before `src/demo_mod.sv`") != std::string_view::npos);
 
 	auto listing = provider.list_directory("system://verilog/design/src/");
 	bool found_stale_tag = false;
 	for (const auto &e : listing) {
-		if (e.uri == uri && e.details.find("[STALE") != std::string::npos) {
+		if (e.uri == uri && e.details.find("[STALE — generated 7s before src/demo_mod.sv]") != std::string::npos) {
 			found_stale_tag = true;
 		}
 	}
