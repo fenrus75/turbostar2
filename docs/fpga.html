@@ -40,7 +40,7 @@
         Software agents thrive on text diffs and stack traces, but digital hardware lives in clock edges, combinational LUT cones, and gigabyte waveform dumps. Turbostar's <code>verilog</code> tool family bridges the divide—giving LLM agents natural, deterministic primitives for SystemVerilog linting, tiered simulation, cycle-accurate VCD inspection, LUT area &amp; logic depth analysis, and physical place-and-route timing closure.
       </p>
       <div class="cta-group" style="justify-content: flex-start; margin-top: 2rem; margin-bottom: 0;">
-        <a href="#tools" class="btn btn-primary" id="cta-fpga-tools">Explore the 14 Tools</a>
+        <a href="#tools" class="btn btn-primary" id="cta-fpga-tools">Explore the 16 Tools</a>
         <a href="#standalone-cli" class="btn btn-secondary" id="cta-fpga-cli">Standalone Human CLI</a>
         <a href="#quickstart" class="btn btn-secondary" id="cta-fpga-quickstart">Toolchain Setup</a>
       </div>
@@ -186,9 +186,9 @@
           Passing assertions don&rsquo;t guarantee your properties actually pin down every bug. <code>verilog_formal</code> includes a native Yosys mutation-testing engine&mdash;zero <code>config.mcy</code> boilerplate and no external <code>mcy</code> dependency&mdash;that measures both <strong>Formal %</strong> and <strong>Combined %</strong> coverage and hands your agent concrete blind spots to fix.
         </p>
         <ul class="detail-list">
-          <li><strong>Statistical Overview (<code>mode=&quot;mutate&quot;</code>):</strong> Injects source-tagged faults via <code>yosys mutate -list</code>, screens them in parallel against <code>sby</code> (<code>assert</code> failures <em>or</em> unreachable <code>cover</code> points both count as formal kills), and auto-scales per-module sample sizes from a persisted timing cache (overridable via <code>// formal: mutations=N</code>).</li>
-          <li><strong>Compile-Once Verilator &amp; Lazy Equivalence Filtering:</strong> Formal survivors are screened by your testbenches compiled <em>once</em> via <code>yosys mutate -ctrl</code> + <code>+MUTSEL=k</code> (catching assertion failures, VCD waveform diffs, and stdout diffs), and only remaining survivors go through a bounded <code>miter -equiv</code> check so dead/equivalent mutants never waste agent turns.</li>
-          <li><strong>Actionable Hit-List (<code>mode=&quot;gaps&quot;</code>):</strong> Early-stops as soon as <code>max_findings</code> (default 5) distinct, confirmed non-equivalent blind spots are found, printing exact <code>file.sv:line</code> RTL snippets inline and persisting full details to <code>system://verilog/formal_mutation.md</code>.</li>
+          <li><strong>Statistical Overview (<code>mode=&quot;mutate&quot;</code>) &amp; Smart Submodule Scoping:</strong> Injects source-tagged faults via <code>yosys mutate -list</code>, screens them in parallel against <code>sby</code> (<code>assert</code> failures <em>or</em> unreachable <code>cover</code> points both count as formal kills), and auto-scales per-module sample sizes from a persisted timing cache (overridable via <code>// formal: mutations=N</code>). By default, verified child submodules are excluded so parent scores measure the parent&rsquo;s own logic and submodule glue without double-counting; pass <code>include_submodules=true</code> (or <code>--include-submodules</code>) for full-hierarchy screening, including sim-only top-level CPUs with no <code>*_props.sv</code>.</li>
+          <li><strong>Compile-Once Verilator &amp; Lazy Equivalence Filtering:</strong> Formal survivors are screened in parallel by your testbenches compiled <em>once</em> via <code>yosys mutate -ctrl</code> + <code>+MUTSEL=k</code> (prioritizing the highest-yield historical killer testbench first, catching assertion failures, VCD waveform diffs, and stdout diffs), and only remaining survivors go through a bounded <code>miter -equiv</code> check so dead/equivalent mutants never waste agent turns.</li>
+          <li><strong>Actionable Hit-List (<code>mode=&quot;gaps&quot;</code>) &amp; Line Coverage Loop:</strong> Early-stops as soon as <code>max_findings</code> (default 5) distinct, confirmed non-equivalent blind spots are found, printing exact <code>file.sv:line</code> RTL snippets inline (full report in <code>system://verilog/formal_mutation.md</code>). Pair with <code>verilog_simulate(coverage=true)</code> (<code>system://verilog/coverage.md</code>) to clear untoggled ports and strengthen unit testbenches first, then tighten <code>formal/*_props.sv</code>.</li>
         </ul>
       </div>
       <div class="detail-visual">
@@ -402,7 +402,7 @@ Max Internal Reg -&gt; Reg Depth: 25
           <h3 class="card-title">Simulation &amp; Formal Verification</h3>
           <p class="card-desc">Automated testbench discovery, coverage, SymbiYosys formal proofs, and regression waveform snapshots.</p>
           <ul class="detail-list" style="margin-bottom: 1rem;">
-            <li><code>verilog_simulate</code>: Run testbenches with <code>hierarchical=true</code>, RTL/formal coverage (<code>system://verilog/coverage.md</code>), and auto-diffing against <code>.lastpass.vcd</code>.</li>
+            <li><code>verilog_simulate</code>: Run testbenches with <code>hierarchical=true</code>, RTL line/port/cover coverage (<code>coverage=true</code> &rarr; <code>system://verilog/coverage.md</code>), and auto-diffing against <code>.lastpass.vcd</code>.</li>
             <li><code>verilog_formal</code>: Run SymbiYosys (<code>prove</code>, <code>bmc</code>, <code>cover</code>) on <code>formal/*_props.sv</code> <code>bind</code> modules with parameter overrides, vacuity warnings, counterexample VCDs (<code>system://verilog/formal.md</code>), and native Yosys mutation coverage (<code>mode=&quot;mutate&quot;</code> / <code>mode=&quot;gaps&quot;</code>, <code>system://verilog/formal_mutation.md</code>).</li>
             <li><code>verilog_configure_testbench</code>: Associate testbenches with modules in <code>turbostar.json</code>, assign levels (<code>quick</code>, <code>comprehensive</code>, <code>extreme</code>), and set defaults.</li>
           </ul>
