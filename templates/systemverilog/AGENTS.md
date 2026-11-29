@@ -77,7 +77,7 @@ end
 - Write at least one testbench per module (split basic vs. comprehensive, or split large test spaces into multiple parallel testbenches with unique `$dumpfile` names).
 - Emit explicit `PASS` on success and `FAIL` / `$error` / `$fatal` on failure so `verilog_simulate()` can verify results (benches without assertions report `INFO`).
 - Use `verilog_configure_testbench()` to bind testbenches in `turbostar.json` (set `hierarchical=true` on integration/top modules).
-- For bugs, write a failing reproducing test first, then fix the RTL and verify it passes.
+- For bugs, first reproduce the failure with a failing unit test **and** a new assertion in `formal/<module>_props.sv` (confirming `verilog_formal` triggers on the bug before editing RTL), then fix the RTL and verify both simulation and formal proofs pass.
 - Run tests with `verilog_simulate()`; passing runs snapshot `.lastpass.vcd` and every run diffs against `.previous.vcd` to isolate the first diverging cycle/signal (use `vcd_compare()` to diff any two VCDs directly). Long simulation, formal, and P&R runs auto-background after `wait_sec` (default 30s TUI / 90s MCP; pass `wait_sec=0` to fan out in parallel) and can be tracked, waited on, or cancelled via `manage_task()` and `system://tasks/<task_id>.md`.
 
 ## Formal verification readiness
