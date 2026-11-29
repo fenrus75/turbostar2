@@ -564,9 +564,37 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 	fs::create_directories(sim_dir, ec);
 
 	// 1. Build a single multiplexed mutated_<mod>.v from prepped.il using `mutate -ctrl mutsel 16 <k>`.
-	//    chformal -remove + deleting bound formal checker instances + opt_clean strips all formal
-	//    checker logic before write_verilog so Verilator never sees dangling `*_props` instances.
+	//    Collect all modules touched by survivors (supports both top-level and submodule mutations),
+	//    strip bound formal checker instances, lower $mem/$bwmux primitives, and emit all touched modules.
 	const auto formal_mods = verilog_module_scanner::discover_modules_in_files(cfg.formal_files);
+	std::set<std::string> mutated_mods;
+	for (size_t idx : survivor_indices) {
+		const auto &mname = outcomes[idx].candidate.module_name;
+		mutated_mods.insert(mname.empty() ? cfg.module_name : mname);
+	}
+	if (mutated_mods.empty()) {
+		mutated_mods.insert(cfg.module_name);
+	}
+
+	// Identify which RTL files define any module in `mutated_mods` so we replace ONLY those files
+	// with `mut_v`, and also select any co-located modules from those same files.
+	auto discovered = verilog_module_scanner::discover_modules_in_files(cfg.rtl_files);
+	std::set<std::string> replaced_def_files;
+	for (const auto &d : discovered) {
+		if (mutated_mods.contains(d.module_name)) {
+			replaced_def_files.insert(fs::weakly_canonical(d.source_file, ec).string());
+			ec.clear();
+		}
+	}
+	std::set<std::string> select_mods = mutated_mods;
+	for (const auto &d : discovered) {
+		std::string canon = fs::weakly_canonical(d.source_file, ec).string();
+		ec.clear();
+		if (replaced_def_files.contains(canon)) {
+			select_mods.insert(d.module_name);
+		}
+	}
+
 	fs::path mut_v = sim_dir / std::format("mutated_{}.v", cfg.module_name);
 	fs::path ys_file = sim_dir / "make_mut_sim.ys";
 	{
@@ -589,7 +617,11 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 		sf << "memory_map\n";
 		sf << "techmap t:$bwmux t:$bmux t:$demux t:$lut t:$sop t:$alu t:$fa t:$lcu t:$macc\n";
 		sf << "opt_clean\n";
-		sf << std::format("select {}\n", cfg.module_name);
+		sf << "select";
+		for (const auto &sm : select_mods) {
+			sf << " " << sm;
+		}
+		sf << "\n";
 		sf << std::format("write_verilog -noattr -selected {}\n", mut_v.string());
 	}
 
@@ -614,31 +646,23 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 	}
 
 	// 2. Rewrite `mutsel` from module port into internal `$value$plusargs("MUTSEL=%d", mutsel)` reg
-	std::string raw_v;
+	//    for every mutated module in `mut_v`.
+	std::string patched_v;
 	{
 		std::ifstream ifs(mut_v, std::ios::binary);
 		if (ifs) {
-			raw_v.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+			patched_v.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
 		}
 	}
-	std::string patched_v = verilog_formal_mutator::rewrite_mutsel_port_to_plusargs(raw_v, cfg.module_name, "mutsel", 16);
+	for (const auto &mname : mutated_mods) {
+		patched_v = verilog_formal_mutator::rewrite_mutsel_port_to_plusargs(patched_v, mname, "mutsel", 16);
+	}
 	{
 		std::ofstream ofs(mut_v, std::ios::binary | std::ios::trunc);
 		ofs << patched_v;
 	}
 
-	// 3. Identify which RTL file defines `cfg.module_name` so we replace ONLY that file with `mut_v`
-	std::string target_def_file;
-	auto discovered = verilog_module_scanner::discover_modules_in_files(cfg.rtl_files);
-	for (const auto &d : discovered) {
-		if (d.module_name == cfg.module_name) {
-			target_def_file = fs::weakly_canonical(d.source_file, ec).string();
-			ec.clear();
-			break;
-		}
-	}
-
-	// 4. For each configured testbench, compile ONCE with Verilator and screen remaining survivors
+	// 3. For each configured testbench, compile ONCE with Verilator and screen remaining survivors
 	for (size_t tb_idx = 0; tb_idx < cfg.testbench_files.size(); ++tb_idx) {
 		if (handle.is_cancelled()) {
 			break;
@@ -663,7 +687,7 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 		for (const auto &src : cfg.rtl_files) {
 			fs::path canon = fs::weakly_canonical(src, ec);
 			ec.clear();
-			if (!target_def_file.empty() && canon.string() == target_def_file) {
+			if (replaced_def_files.contains(canon.string())) {
 				continue; // Replaced by mut_v
 			}
 			compile_files += " " + fs_utils::escape_shell_arg(canon.string());
@@ -1054,7 +1078,7 @@ double module_mutation_report::formal_coverage_pct() const noexcept
 
 double module_mutation_report::combined_coverage_pct() const noexcept
 {
-	if (!has_formal_props) {
+	if (!has_formal_props && total_evaluated == 0) {
 		return 0.0;
 	}
 	const int denom = non_equivalent_count();
@@ -1198,8 +1222,10 @@ std::string verilog_formal_mutator::rewrite_mutsel_port_to_plusargs(std::string_
 	    "  end",
 	    range_str, ctrl_name, ctrl_name, ctrl_name);
 
-	size_t in_pos = out.find(input_decl);
-	if (in_pos != std::string::npos) {
+	size_t search_start = (hdr_pos != std::string::npos) ? hdr_pos : 0;
+	size_t mod_end = out.find("endmodule", search_start);
+	size_t in_pos = out.find(input_decl, search_start);
+	if (in_pos != std::string::npos && (mod_end == std::string::npos || in_pos < mod_end)) {
 		size_t replace_len = input_decl.size();
 		size_t after_in = in_pos + replace_len;
 		if (after_in < out.size() && out[after_in] == '\n') {
@@ -1212,7 +1238,11 @@ std::string verilog_formal_mutator::rewrite_mutsel_port_to_plusargs(std::string_
 	}
 	// Disable Verilator tracing inside the mutated netlist itself so neither `mutsel` nor
 	// Yosys's internal mutation-mux helper wires pollute VCD diffs (testbench signals
-	// connected to DUT ports remain fully traced).
+	// connected to DUT ports remain fully traced). Avoid double-wrapping when called for
+	// multiple modules in the same file.
+	if (out.find("/* verilator tracing_off */") != std::string::npos) {
+		return out;
+	}
 	return std::format("/* verilator tracing_off */\n{}\n/* verilator tracing_on */\n", out);
 }
 
@@ -1332,8 +1362,9 @@ module_mutation_report verilog_formal_mutator::run_module(const mutation_run_con
 	module_mutation_report report;
 	report.module_name = cfg.module_name;
 
-	if (cfg.formal_files.empty()) {
-		report.has_formal_props = false;
+	report.has_formal_props = !cfg.formal_files.empty();
+	const bool can_run_sim = !cfg.skip_sim && !cfg.testbench_files.empty() && !cfg.verilator_bin.empty();
+	if (!report.has_formal_props && !can_run_sim) {
 		report.elapsed_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_tp).count();
 		return report;
 	}
@@ -1407,37 +1438,39 @@ module_mutation_report verilog_formal_mutator::run_module(const mutation_run_con
 			report.outcomes.push_back(std::move(mo));
 		}
 
-		// Stage 2: Parallel formal screening (sby bmc + cover) on this batch
-		std::atomic<size_t> next_i{0};
+		// Stage 2: Parallel formal screening (sby bmc + cover) on this batch (skipped in sim-only mode)
 		const size_t bcount = batch_end - cursor;
-		const size_t n_threads = std::min(workers, bcount);
-		std::atomic<size_t> done_in_batch{0};
-		std::vector<std::thread> pool;
-		pool.reserve(n_threads);
+		if (report.has_formal_props) {
+			std::atomic<size_t> next_i{0};
+			const size_t n_threads = std::min(workers, bcount);
+			std::atomic<size_t> done_in_batch{0};
+			std::vector<std::thread> pool;
+			pool.reserve(n_threads);
 
-		for (size_t w = 0; w < n_threads; ++w) {
-			pool.emplace_back([&]() {
-				while (!handle.is_cancelled()) {
-					size_t local_i = next_i.fetch_add(1);
-					if (local_i >= bcount) {
-						break;
+			for (size_t w = 0; w < n_threads; ++w) {
+				pool.emplace_back([&]() {
+					while (!handle.is_cancelled()) {
+						size_t local_i = next_i.fetch_add(1);
+						if (local_i >= bcount) {
+							break;
+						}
+						size_t idx = batch_offset + local_i;
+						run_formal_on_mutant(effective_cfg, report.outcomes[idx].candidate, prepped_il, work_guard.path,
+						                     path_prefix, handle, report.outcomes[idx]);
+						size_t done = done_in_batch.fetch_add(1) + 1;
+						if (!cfg.quiet_progress) {
+							handle.set_progress(static_cast<int64_t>(cursor + done),
+							                    static_cast<int64_t>(target_eval_count),
+							                    std::format("Formal screening {} ({}/{})",
+							                                cfg.module_name, cursor + done, target_eval_count));
+						}
 					}
-					size_t idx = batch_offset + local_i;
-					run_formal_on_mutant(effective_cfg, report.outcomes[idx].candidate, prepped_il, work_guard.path,
-					                     path_prefix, handle, report.outcomes[idx]);
-					size_t done = done_in_batch.fetch_add(1) + 1;
-					if (!cfg.quiet_progress) {
-						handle.set_progress(static_cast<int64_t>(cursor + done),
-						                    static_cast<int64_t>(target_eval_count),
-						                    std::format("Formal screening {} ({}/{})",
-						                                cfg.module_name, cursor + done, target_eval_count));
-					}
+				});
+			}
+			for (auto &t : pool) {
+				if (t.joinable()) {
+					t.join();
 				}
-			});
-		}
-		for (auto &t : pool) {
-			if (t.joinable()) {
-				t.join();
 			}
 		}
 
@@ -1467,32 +1500,40 @@ module_mutation_report verilog_formal_mutator::run_module(const mutation_run_con
 			}
 		}
 
-		// Stage 4: Lazy equivalence check on remaining survivors ONLY
+		// Stage 4: Lazy equivalence check on remaining survivors ONLY (skip in sim-only mode to avoid
+		// BMC timeouts on large top-level modules without formal harnesses)
 		if (!eq_survivors.empty() && !handle.is_cancelled()) {
-			if (!cfg.quiet_progress) {
-				handle.set_stage(std::format("Equivalence filtering {} survivors for {}",
-				                             eq_survivors.size(), cfg.module_name));
-			}
-			std::atomic<size_t> next_eq{0};
-			const size_t eq_threads = std::min(workers, eq_survivors.size());
-			std::vector<std::thread> eq_pool;
-			eq_pool.reserve(eq_threads);
-			for (size_t w = 0; w < eq_threads; ++w) {
-				eq_pool.emplace_back([&]() {
-					while (!handle.is_cancelled()) {
-						size_t k = next_eq.fetch_add(1);
-						if (k >= eq_survivors.size()) {
-							break;
+			if (!report.has_formal_props) {
+				for (size_t idx : eq_survivors) {
+					report.outcomes[idx].verdict = mutation_verdict::uncovered_inconclusive;
+					report.outcomes[idx].detail = "Survived all testbenches (sim-only run; no formal *_props.sv)";
+				}
+			} else {
+				if (!cfg.quiet_progress) {
+					handle.set_stage(std::format("Equivalence filtering {} survivors for {}",
+					                             eq_survivors.size(), cfg.module_name));
+				}
+				std::atomic<size_t> next_eq{0};
+				const size_t eq_threads = std::min(workers, eq_survivors.size());
+				std::vector<std::thread> eq_pool;
+				eq_pool.reserve(eq_threads);
+				for (size_t w = 0; w < eq_threads; ++w) {
+					eq_pool.emplace_back([&]() {
+						while (!handle.is_cancelled()) {
+							size_t k = next_eq.fetch_add(1);
+							if (k >= eq_survivors.size()) {
+								break;
+							}
+							run_equivalence_check_on_survivor(effective_cfg, prepped_il, work_guard.path,
+							                                  path_prefix, handle,
+							                                  report.outcomes[eq_survivors[k]]);
 						}
-						run_equivalence_check_on_survivor(effective_cfg, prepped_il, work_guard.path,
-						                                  path_prefix, handle,
-						                                  report.outcomes[eq_survivors[k]]);
+					});
+				}
+				for (auto &t : eq_pool) {
+					if (t.joinable()) {
+						t.join();
 					}
-				});
-			}
-			for (auto &t : eq_pool) {
-				if (t.joinable()) {
-					t.join();
 				}
 			}
 		}
@@ -1656,7 +1697,7 @@ std::string verilog_formal_mutator::format_overview_markdown(std::span<const mod
 	oss << "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |\n";
 
 	for (const auto &r : reports) {
-		if (!r.has_formal_props) {
+		if (!r.has_formal_props && r.total_evaluated == 0 && r.error_message.empty()) {
 			oss << std::format("| `{}` | 0 | 0 | 0 | - | - | **0.0%** *(no `*_props.sv`)* | 0.0% | {:.1f}s |\n",
 			                   r.module_name, r.elapsed_sec);
 			continue;
@@ -1666,14 +1707,17 @@ std::string verilog_formal_mutator::format_overview_markdown(std::span<const mod
 			                   r.module_name, r.elapsed_sec);
 			continue;
 		}
-		oss << std::format("| `{}` | {} | {} | {} | {} | {} | **{:.1f}%** | {:.1f}% | {:.1f}s |\n",
+		std::string formal_col = r.has_formal_props
+		                             ? std::format("**{:.1f}%**", r.formal_coverage_pct())
+		                             : std::string("**0.0%** *(no `*_props.sv`)*");
+		oss << std::format("| `{}` | {} | {} | {} | {} | {} | {} | {:.1f}% | {:.1f}s |\n",
 		                   r.module_name,
 		                   r.total_evaluated,
 		                   r.formal_caught_count(),
 		                   r.sim_caught_count(),
 		                   r.uncovered_count(),
 		                   r.equivalent,
-		                   r.formal_coverage_pct(),
+		                   formal_col,
 		                   r.combined_coverage_pct(),
 		                   r.elapsed_sec);
 	}
@@ -1689,7 +1733,7 @@ std::string verilog_formal_mutator::format_gaps_markdown(const module_mutation_r
 	std::ostringstream oss;
 	oss << std::format("## Formal Mutation Gaps: `{}`\n\n", report.module_name);
 
-	if (!report.has_formal_props) {
+	if (!report.has_formal_props && report.total_evaluated == 0) {
 		oss << std::format("- **Formal Coverage**: `0.0%` — no bound `formal/{}_props.sv` found.\n", report.module_name);
 		oss << "- **Next Step**: Create `formal/" << report.module_name
 		    << "_props.sv` (see `system://verilog/formal_template_props.sv`) and re-run `verilog_formal`.\n";

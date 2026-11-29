@@ -1400,9 +1400,11 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 			    verilog::verilog_module_scanner::discover_submodule_hierarchy(mod, rtl_files);
 			std::set<std::string> needed_mods(hier.begin(), hier.end());
 			needed_mods.insert(mod);
-			for (const auto &sub : hier) {
-				if (sub != mod && verified_submodules.contains(sub)) {
-					mcfg.skip_submodules.insert(sub);
+			if (!args_.include_submodules) {
+				for (const auto &sub : hier) {
+					if (sub != mod && verified_submodules.contains(sub)) {
+						mcfg.skip_submodules.insert(sub);
+					}
 				}
 			}
 			std::vector<std::string> mod_rtl;

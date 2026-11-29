@@ -213,6 +213,56 @@ static void test_parallel_run_modules_preserves_order()
 	}
 }
 
+static void test_multi_module_mutsel_rewrite_and_sim_only_report()
+{
+	// Two modules in one file, both with `mutsel` ports: rewriting each must scope to its own module
+	// and avoid double-wrapping `/* verilator tracing_off */`.
+	const std::string multi_v =
+	    "module top_cpu(clk, a, y, mutsel);\n"
+	    "  input clk;\n"
+	    "  input [15:0] mutsel;\n"
+	    "  wire [15:0] mutsel;\n"
+	    "endmodule\n"
+	    "module child_alu(a, b, mutsel);\n"
+	    "  input [15:0] mutsel;\n"
+	    "  wire [15:0] mutsel;\n"
+	    "endmodule\n";
+	std::string patched = verilog::verilog_formal_mutator::rewrite_mutsel_port_to_plusargs(multi_v, "child_alu", "mutsel", 16);
+	patched = verilog::verilog_formal_mutator::rewrite_mutsel_port_to_plusargs(patched, "top_cpu", "mutsel", 16);
+	assert(patched.find("module top_cpu(clk, a, y);") != std::string::npos);
+	assert(patched.find("module child_alu(a, b);") != std::string::npos);
+	assert(patched.find("input [15:0] mutsel;") == std::string::npos);
+	size_t first_toff = patched.find("/* verilator tracing_off */");
+	assert(first_toff != std::string::npos);
+	assert(patched.find("/* verilator tracing_off */", first_toff + 1) == std::string::npos);
+
+	// Sim-only report (!has_formal_props, total_evaluated > 0) reports real Combined % and gaps
+	verilog::module_mutation_report sim_only;
+	sim_only.module_name = "cpu8086_top";
+	sim_only.has_formal_props = false;
+	sim_only.total_generated = 10;
+	sim_only.total_evaluated = 10;
+	sim_only.sim_caught_assert = 8;
+	sim_only.uncovered_inconclusive = 2;
+	verilog::mutation_outcome unc;
+	unc.candidate.id = 1;
+	unc.candidate.mode = "inv";
+	unc.candidate.wire_name = "decode_en";
+	unc.candidate.source_file = "src/cpu8086_top.sv";
+	unc.candidate.source_line = 42;
+	unc.verdict = verilog::mutation_verdict::uncovered_inconclusive;
+	unc.detail = "Survived all testbenches (sim-only run; no formal *_props.sv)";
+	sim_only.outcomes.push_back(unc);
+
+	std::vector<verilog::module_mutation_report> reps = {sim_only};
+	std::string ov = verilog::verilog_formal_mutator::format_overview_markdown(reps);
+	assert(ov.find("`cpu8086_top`") != std::string::npos);
+	assert(ov.find("80.0%") != std::string::npos);
+	assert(ov.find("no `*_props.sv`") != std::string::npos);
+	std::string gaps = verilog::verilog_formal_mutator::format_gaps_markdown(sim_only, "", 5);
+	assert(gaps.find("src/cpu8086_top.sv:42") != std::string::npos);
+}
+
 int main()
 {
 	test_watchdog::setup_watchdog();
@@ -224,6 +274,7 @@ int main()
 	test_no_formal_props_run_module();
 	test_adaptive_budget_and_timing_cache();
 	test_parallel_run_modules_preserves_order();
+	test_multi_module_mutsel_rewrite_and_sim_only_report();
 
 	std::cout << "test_verilog_formal_mutator passed!" << std::endl;
 	return 0;

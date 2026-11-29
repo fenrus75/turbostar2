@@ -653,6 +653,7 @@ int main(int argc, char **argv)
 	int frm_seed = 1;
 	bool frm_seed_set = false;
 	bool frm_skip_sim = false;
+	bool frm_include_submodules = false;
 	std::vector<std::string> frm_params;
 	bool frm_verbose = false;
 	sub_formal->add_option("target", frm_pos1, "Optional shorthand mode ('mutate' or 'gaps') or target RTL module name");
@@ -665,6 +666,7 @@ int main(int argc, char **argv)
 	sub_formal->add_option("--max-findings", frm_max_findings, "Target distinct gaps before early-stopping in gaps mode (default: 5)");
 	auto *opt_frm_seed = sub_formal->add_option("--seed", frm_seed, "PRNG seed for yosys mutate -list (default: 1)");
 	sub_formal->add_flag("--skip-sim", frm_skip_sim, "Skip Verilator testbench screening in mutate/gaps mode (formal-only audit)");
+	sub_formal->add_flag("--include-submodules", frm_include_submodules, "Also mutate child submodules that have their own *_props.sv or unit testbenches");
 	sub_formal->add_option("-P,--param", frm_params, "Override top-module Verilog parameter(s) as KEY=VAL (repeatable or comma-separated)");
 	sub_formal->add_flag("-v,--verbose", frm_verbose, "Print all passing coverpoint tables inline (default collapses passing coverpoints)");
 
@@ -1118,6 +1120,7 @@ int main(int argc, char **argv)
 		frm_seed_set = (opt_frm_seed->count() > 0);
 		if (frm_seed_set) j["seed"] = frm_seed;
 		if (frm_skip_sim) j["skip_sim"] = true;
+		if (frm_include_submodules) j["include_submodules"] = true;
 		if (!frm_params.empty()) {
 			nlohmann::json kv = nlohmann::json::object();
 			std::string kv_err;

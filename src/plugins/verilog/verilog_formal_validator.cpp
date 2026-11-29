@@ -76,6 +76,10 @@ nlohmann::json verilog_formal_validator::get_parameters_schema() const
 			{"skip_sim", {
 				{"type", "boolean"},
 				{"description", "When true, skip Verilator testbench screening in mode='mutate'/'gaps' and audit formal properties only (default: false)."}
+			}},
+			{"include_submodules", {
+				{"type", "boolean"},
+				{"description", "When true, also mutate child submodules that already have their own *_props.sv or unit testbenches (default: false, which scopes mutations to the target module's own logic, submodule glue/muxes, and unverified helpers)."}
 			}}
 		}},
 		{"required", nlohmann::json::array()}
@@ -201,6 +205,10 @@ bool verilog_formal_validator::validate_args_impl(const nlohmann::json &untruste
 
 	if (untrusted_args.contains("skip_sim") && untrusted_args["skip_sim"].is_boolean()) {
 		args_.skip_sim = untrusted_args["skip_sim"].get<bool>();
+	}
+
+	if (untrusted_args.contains("include_submodules") && untrusted_args["include_submodules"].is_boolean()) {
+		args_.include_submodules = untrusted_args["include_submodules"].get<bool>();
 	}
 
 	return true;

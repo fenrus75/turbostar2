@@ -30,6 +30,7 @@ struct verilog_formal_args {
 	int max_findings{5};                        // Target distinct non-equivalent gaps before early-stopping in mode="gaps" (1..50)
 	int seed{1};                                // Deterministic PRNG seed for `yosys mutate -list`
 	bool skip_sim{false};                       // When true, skip Verilator testbench screening in mode="mutate"/"gaps"
+	bool include_submodules{false};             // When true, also mutate child submodules that have their own *_props.sv or unit TBs
 };
 
 // Optional per-module overrides parsed from `// formal: key=value ...` comment pragmas in formal/*_props.sv.
