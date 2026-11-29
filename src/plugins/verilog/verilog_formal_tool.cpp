@@ -1953,6 +1953,7 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 
 	size_t pass_tasks = 0;
 	size_t fail_tasks = 0;
+	std::map<std::string, std::string> mod_summary_rows;
 	for (const auto &mo : outcomes) {
 		std::string props_str;
 		for (size_t i = 0; i < mo.formal_files_rel.size(); ++i) {
@@ -1980,8 +1981,10 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 			}
 			std::string time_str = (ti == 0) ? std::format("{:.1f}s", mo.elapsed_sec) : "-";
 			std::string vcd_str = t.counterexample_vcd_rel.empty() ? "-" : std::format("`{}`", t.counterexample_vcd_rel);
-			header << std::format("| `{}` | {} | `{}` | {} | **{}** | {} | {} | {} |\n",
-			                      mo.module_name, props_str, t.task, depth_str, t.status, cov_str, time_str, vcd_str);
+			std::string row = std::format("| `{}` | {} | `{}` | {} | **{}** | {} | {} | {} |\n",
+			                              mo.module_name, props_str, t.task, depth_str, t.status, cov_str, time_str, vcd_str);
+			header << row;
+			mod_summary_rows[mo.module_name] += row;
 		}
 	}
 
@@ -2140,9 +2143,12 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 		}
 		std::string full_so_far = full_report.str();
 		std::string mod_detail = (mod_full_start <= full_so_far.size()) ? full_so_far.substr(mod_full_start) : "";
-		std::string per_mod_doc = std::format("## Formal Verification Report: `{}` (`smtbmc {}`, depth={})\n",
-		                                      mo.module_name, solver, mo.effective_depth) +
-		                          mod_detail;
+		std::string per_mod_doc =
+		    std::format("## Formal Verification Report: `{}` (`smtbmc {}`, depth={})\n\n"
+		                "| Module | Property File(s) | Task | Depth | Status | Coverpoints | Time | Counterexample VCD |\n"
+		                "|--------|------------------|------|-------|--------|-------------|------|--------------------|\n",
+		                mo.module_name, solver, mo.effective_depth) +
+		    mod_summary_rows[mo.module_name] + mod_detail;
 		formal_sidecar_uris.push_back(
 		    verilog::verilog_design_vfs::write_sidecar(root_path.string(), mod_src, "formal.md", per_mod_doc));
 	}
