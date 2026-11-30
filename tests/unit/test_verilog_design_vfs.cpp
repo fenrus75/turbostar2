@@ -249,7 +249,18 @@ static void test_stale_sidecar_warning_and_age()
 	fs::path rtl_file = tmp_proj / "src" / "demo_mod.sv";
 	{
 		std::ofstream ofs(rtl_file);
-		ofs << "module demo_mod(input logic a, output logic y); assign y = a; endmodule\n";
+		ofs << "module demo_mod(input logic clk, input logic rst, output logic y);\n"
+		    << "  typedef enum logic [1:0] { ST_IDLE = 2'd0, ST_RUN = 2'd1 } st_t;\n"
+		    << "  st_t state, next_state;\n"
+		    << "  always_comb begin\n"
+		    << "    case (state)\n"
+		    << "      ST_IDLE: next_state = ST_RUN;\n"
+		    << "      default: next_state = ST_IDLE;\n"
+		    << "    endcase\n"
+		    << "  end\n"
+		    << "  always_ff @(posedge clk) if (rst) state <= ST_IDLE; else state <= next_state;\n"
+		    << "  assign y = (state == ST_RUN);\n"
+		    << "endmodule\n";
 	}
 
 	fs::current_path(tmp_proj);
@@ -275,12 +286,24 @@ static void test_stale_sidecar_warning_and_age()
 
 	auto listing = provider.list_directory("system://verilog/design/src/");
 	bool found_stale_tag = false;
+	bool found_mermaid_template = false;
 	for (const auto &e : listing) {
 		if (e.uri == uri && e.details.find("[STALE — generated 7s before src/demo_mod.sv]") != std::string::npos) {
 			found_stale_tag = true;
 		}
+		if (e.uri == "system://verilog/design/src/demo_mod.mermaid.template") {
+			found_mermaid_template = true;
+		}
 	}
 	assert(found_stale_tag);
+	assert(found_mermaid_template);
+
+	// Verify .mermaid.template is readable as a starter template and bare .mermaid is no longer served in VFS
+	auto tmpl_h = provider.read_file("system://verilog/design/src/demo_mod.mermaid.template");
+	assert(tmpl_h.has_value());
+	assert(tmpl_h->get()->view().find("FSM TEMPLATE") != std::string_view::npos);
+	assert(tmpl_h->get()->view().find("stateDiagram-v2") != std::string_view::npos);
+	assert(!provider.exists("system://verilog/design/src/demo_mod.mermaid"));
 
 	fs::current_path(orig_cwd);
 	fs::remove_all(tmp_proj, ec);

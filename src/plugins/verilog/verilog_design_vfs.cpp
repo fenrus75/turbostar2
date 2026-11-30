@@ -249,10 +249,10 @@ std::string decorate_sidecar_content(std::string_view safe_sub,
 	return banner + std::move(content);
 }
 
-// Resolve a `<rel_stem>.mermaid` subpath under `verilog/design/` to its underlying `.sv` or `.v` source file.
+// Resolve a `<rel_stem>.mermaid.template` subpath under `verilog/design/` to its underlying `.sv` or `.v` source file.
 std::optional<fs::path> resolve_mermaid_source_file(const fs::path &proj_root, std::string_view safe_subpath)
 {
-	constexpr std::string_view kExt = ".mermaid";
+	constexpr std::string_view kExt = ".mermaid.template";
 	if (!safe_subpath.ends_with(kExt) || safe_subpath.size() <= kExt.size()) {
 		return std::nullopt;
 	}
@@ -1032,9 +1032,10 @@ std::optional<std::string> verilog_design_vfs::extract_fsm_mermaid(std::string_v
 		}
 
 		std::ostringstream oss;
-		oss << std::format("%% FSM extracted from {} ({}: {} states, {} transitions)\n",
+		oss << std::format("%% FSM TEMPLATE (best-effort draft extracted from {} — {}: {} states, {} transitions)\n",
 		                   source_label.empty() ? "RTL" : source_label,
 		                   ed.type_name, ed.state_order.size(), unique_edges.size());
+		oss << "%% Starting point for retrofitting a sibling .mermaid specification file; review and refine against RTL.\n";
 		if (!warnings.empty()) {
 			std::set<std::string> seen_w;
 			for (const auto &w : warnings) {
@@ -1081,7 +1082,7 @@ void verilog_design_vfs::register_vfs_subtree()
 		provider.register_description(
 		    "verilog/design",
 		    "Mirrored RTL design hierarchy holding per-module formal (.formal.md), mutation (.mutation.md), "
-		    "coverage (.coverage.md), and live FSM state diagram (.mermaid) sidecars.");
+		    "coverage (.coverage.md), synthesis log (.synthesis.log), and FSM starter template (.mermaid.template) sidecars.");
 
 		turbostar::dynamic_subtree_handler handler;
 
@@ -1154,7 +1155,7 @@ void verilog_design_vfs::register_vfs_subtree()
 				agentlib::vfs_file_info info;
 				info.uri = "system://verilog/design/";
 				info.type = 'D';
-				info.details = "Mirrored RTL design hierarchy (per-module formal, mutation, coverage, and FSM .mermaid sidecars)";
+				info.details = "Mirrored RTL design hierarchy (per-module formal, mutation, coverage, synthesis, and .mermaid.template sidecars)";
 				return info;
 			}
 			if (!clean_path.starts_with(kDesignPrefix)) {
@@ -1296,7 +1297,7 @@ void verilog_design_vfs::register_vfs_subtree()
 				}
 			}
 
-			// 2. Live FSM .mermaid entries for synthesizable RTL files containing a detected FSM
+			// 2. Best-effort FSM .mermaid.template starter entries for synthesizable RTL files containing a detected FSM
 			fs::path proj_root = current_project_root();
 			auto rtl_files = verilog_module_scanner::find_synthesizable_files(proj_root.string());
 			for (const auto &f : rtl_files) {
@@ -1304,7 +1305,7 @@ void verilog_design_vfs::register_vfs_subtree()
 				if (stem.empty()) {
 					continue;
 				}
-				std::string m_rel = stem + ".mermaid";
+				std::string m_rel = stem + ".mermaid.template";
 				if (!safe_sub.empty() && !m_rel.starts_with(safe_sub + "/")) {
 					continue;
 				}
@@ -1312,7 +1313,7 @@ void verilog_design_vfs::register_vfs_subtree()
 				if (mermaid.has_value()) {
 					size_t lines = static_cast<size_t>(std::count(mermaid->begin(), mermaid->end(), '\n')) + 1;
 					add_rel_entry(m_rel, 'F', mermaid->size(), lines,
-					              "Live FSM stateDiagram-v2 extracted from RTL");
+					              "Best-effort FSM stateDiagram-v2 starter template for retrofitting .mermaid");
 				}
 			}
 
