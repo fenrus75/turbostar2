@@ -88,6 +88,7 @@ end
 - Run tests with `verilog_simulate()`; passing runs snapshot `.lastpass.vcd` and every run diffs against `.previous.vcd` to isolate the first diverging cycle/signal (use `vcd_compare()` to diff any two VCDs directly).
 
 ## Formal verification readiness
+- **Verify the contract, not the implementation (avoid "RTL == RTL")**: Good formal properties specify *what* the module must guarantee at its interface and behavioral contract (protocol rules, invariants, ordering, conservation laws, and the `.mermaid` state spec), not *how* the RTL happens to compute it. Transcribing RTL expressions line-for-line into `*_props.sv` merely proves the implementation equals itself (copying any bugs along with it) and provides zero verification value.
 - Keep `src/` strictly synthesizable RTL — place formal properties in separate `formal/<module>_props.sv` checker modules instead of `` `ifdef FORMAL `` blocks inside RTL files (avoids macro collisions with Verilator lint/sim and keeps Yosys/SBY clean). Starter templates: `fs_read_lines(path="system://verilog/formal_template_props.sv")` (sequential/FSM/handshake) or `fs_read_lines(path="system://verilog/formal_comb_template_props.sv")` (combinational, `depth=1`).
 - Attach property modules at elaboration time with SystemVerilog `bind` (supported by both `yosys` and `verilator`), which can also bind directly to internal signals.
 - Structure each property module around four basics:
