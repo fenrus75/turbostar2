@@ -72,6 +72,9 @@ end
 
 ## Guidelines for power optimization (non-normative)
 - Secondary to meeting timing constraints; avoid async resets where possible.
+- **Measure before & after (Dual-View Switching-Activity Loop)**:
+  - **Action (`coverage=true`)**: `verilog_simulate(coverage=true)` (or `toggle_info="always"` in `turbostar.json`) automatically records zero-delay RTL switching activity (`Share` + `Avg α` + cached Yosys fanout weights) in `system://verilog/toggles.md` and per-module `system://verilog/design/<dir>/<module>.toggles.md` (with inline RTL snippets and bit profiles) to pinpoint hot buses, shift registers, and operand-isolation candidates.
+  - **Judgment (`gate_toggles=true`)**: Run `verilog_simulate(testbench="<benchmark>", gate_toggles=true)` to synthesize the DUT to LUT4/DFFs (keeping large BRAMs behavioral) and get an ungameable post-synthesis `weighted tog/cyc` score (`Comb` vs. `FF` split + hot RTL lines in `system://verilog/gate_toggles.md`) for apples-to-apples before/after verification.
 - **Valid-bit gating:** When a registered output has a valid bit and timing allows, clock `'0` when invalid to reduce dynamic power ($C_{\mathrm{dyn}}$):
 ```verilog
 always_ff @(posedge clk) begin

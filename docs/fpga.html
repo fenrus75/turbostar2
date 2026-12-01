@@ -312,8 +312,39 @@ Max Internal Reg -&gt; Reg Depth: 25
       </div>
     </section>
 
+    <!-- Feature 5b: Dual-View Switching-Activity & Power Optimization -->
+    <section class="detail-split reverse" id="power-toggles">
+      <div class="detail-info">
+        <h2 class="detail-subtitle">Dual-View Switching-Activity &amp; Power Optimization</h2>
+        <p class="detail-text">
+          Just as timing closure needs both structural depth and physical P&amp;R, power optimization needs both <strong>Action</strong> (which named RTL signals to gate or redesign) and <strong>Judgment</strong> (an ungameable post-synthesis switching score). Together, <code>verilog_simulate(coverage=true)</code> and <code>verilog_simulate(gate_toggles=true)</code> close the loop—guiding an agent on a 469k-cycle 8086 C prime-sieve workload to replace a shift-register prefetch FIFO with a circular ring buffer for <strong>-9.9% chip-wide gate-level switching</strong> (<strong>-34.9%</strong> FF toggling, <strong>-43 LUT4s</strong>) with zero F<sub>max</sub> or formal regression.
+        </p>
+        <ul class="detail-list">
+          <li><strong>Action Loop (<code>coverage=true</code> &rarr; <code>system://verilog/toggles.md</code>):</strong> Piggybacks on Verilator <code>--coverage-toggle</code> at zero extra compile/sim cost (configurable via <code>toggle_info</code>: <code>"coverage"</code> / <code>"always"</code> / <code>"never"</code>), ranking modules by fanout-weighted Power Share alongside Avg Activity (&alpha;), bit-skew profiles (<code>uniform</code> vs. <code>LSB-heavy</code>), and inline RTL lines.</li>
+          <li><strong>Judgment Score (<code>gate_toggles=true</code> &rarr; <code>system://verilog/gate_toggles.md</code>):</strong> Synthesizes the DUT via Yosys to LUT4/DFFs (or standard gates for ASIC targets) while keeping large <code>$mem_v2</code> BRAMs behavioral, measuring exact post-synthesis Comb vs. FF <code>weighted tog/cyc</code> and attributing hot LUTs back to original RTL lines.</li>
+          <li><strong>Graceful Multi-TB Handling:</strong> Testbenches that probe internal RTL signals are cleanly marked <code>SKIPPED (internal probe)</code> in gate-level mode while boundary-only benchmarks complete and report side-by-side without clobbering <code>.toggles.md</code>.</li>
+        </ul>
+      </div>
+      <div class="detail-visual">
+        <pre><code><span class="comment"># Tool call: verilog_simulate(testbench="tb/tb_demo_nth_prime.sv", gate_toggles=true)</span>
+<span class="keyword">## Gate-Level Switching Activity / Power Judgment (LUT4/DFF, 469,096 cycles)</span>
+- <span class="keyword">Total Gate-Level Score</span>: <span class="literal">188.95 weighted tog/cyc</span> (<span class="type">-9.9%</span> vs. 209.79 before)
+  <span class="comment">fetch_mod: 120.83 -&gt; 98.69 (-18.3%) | FF: -34.9% | -43 LUT4s | Fmax 52.55 MHz MET</span>
+
+| Module        | Share | Weighted Tog/cyc | Comb   | FF     | Cells (Comb/FF) |
+| :---          | ---:  | ---:             | ---:   | ---:   | ---:            |
+| `fetch_mod`   | <span class="literal">52.2%</span> | 98.69            | 18.69  | 8.94   | 514 / 115       |
+| `sequencer`   | 14.2% | 26.82            | 3.21   | 3.65   | 103 / 6         |
+| `decode_mod`  | 8.7%  | 16.38            | 2.89   | 6.10   | 398 / 135       |
+| `lsu_mod`     | 8.0%  | 15.09            | 8.65   | 0.33   | 300 / 32        |
+| `alu_mod`     | 7.5%  | 14.15            | 5.19   | 0.97   | 813 / 34        |
+
+<span class="comment"># Full hot RTL lines: fs_read_lines(path="system://verilog/design/src/fetch_mod.gate_toggles.md")</span></code></pre>
+      </div>
+    </section>
+
     <!-- Feature 6: Standalone Unified Human CLI (turbostar-verilog) -->
-    <section class="detail-split reverse" id="standalone-cli">
+    <section class="detail-split" id="standalone-cli">
       <div class="detail-info">
         <h2 class="detail-subtitle">Standalone Unified CLI for Human Engineers</h2>
         <p class="detail-text">
@@ -358,7 +389,7 @@ Max Internal Reg -&gt; Reg Depth: 25
     </section>
 
     <!-- Feature 7: Interactive Schematic & Waveform Replay (GridCad) -->
-    <section class="detail-split" id="gridcad-visualization">
+    <section class="detail-split reverse" id="gridcad-visualization">
       <div class="detail-info">
         <h2 class="detail-subtitle">Interactive Schematic &amp; Live Waveform Replay</h2>
         <p class="detail-text">
