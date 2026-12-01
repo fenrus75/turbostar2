@@ -54,6 +54,26 @@ def embed_templates(templates_dir: str, output_file: str) -> None:
         out.write('};\n\n')
         out.write(f'static const size_t EMBEDDED_TEMPLATES_COUNT = {len(var_names)};\n')
 
+    # Keep docs/systemverilog-agents.md automatically synced with templates/systemverilog/AGENTS.md
+    # so the GitHub Pages website serves a same-origin copy (no-op when already identical).
+    sv_agents_src = os.path.join(templates_dir, 'systemverilog', 'AGENTS.md')
+    docs_dir = os.path.normpath(os.path.join(templates_dir, '..', 'docs'))
+    sv_agents_dst = os.path.join(docs_dir, 'systemverilog-agents.md')
+    if os.path.isfile(sv_agents_src) and os.path.isdir(docs_dir):
+        try:
+            with open(sv_agents_src, 'rb') as sf:
+                src_bytes = sf.read()
+            dst_bytes = None
+            if os.path.isfile(sv_agents_dst):
+                with open(sv_agents_dst, 'rb') as df:
+                    dst_bytes = df.read()
+            if dst_bytes != src_bytes:
+                with open(sv_agents_dst, 'wb') as df:
+                    df.write(src_bytes)
+        except OSError:
+            # Ignore read-only source trees (e.g. packaged distro builds)
+            pass
+
 
 if __name__ == '__main__':
     if len(sys.argv) != 3:

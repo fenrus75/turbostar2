@@ -2257,4 +2257,13 @@ if tidy_prog.found()
       suite: 'website'
     )
   endforeach
+  test('website_sync_systemverilog_agents_md', embed_prog,
+    args: [
+      '-c',
+      'import sys; a=open(sys.argv[1],"rb").read(); b=open(sys.argv[2],"rb").read(); sys.exit(0 if a==b else 1)',
+      join_paths(meson.project_source_root(), 'templates/systemverilog/AGENTS.md'),
+      join_paths(meson.project_source_root(), 'docs/systemverilog-agents.md')
+    ],
+    suite: 'website'
+  )
 endif
