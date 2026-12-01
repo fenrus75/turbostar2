@@ -7,6 +7,7 @@ Important: When using full `turbostar` / `turbomcp`, activate the "verilog" tool
 - Target Device: <device> (FPGA or ASIC)
 - Target Frequency: <target> MHz
 - Target Reg-Reg max logic levels: <levels>
+- If any placeholder above is still unset (`<device>`, `<target>`, `<levels>`), call `verilog_project_settings()` first (or ask the user) before making timing/architecture assumptions.
 
 
 ## Fundamental FPGA external tools
@@ -33,6 +34,7 @@ Limit the use of SystemVerilog language constructs to those supported by both `y
   - use `unique case` for state machines as much as possible; mandatory for the FSM case
   - always define a `default:` case in case statements.
   - use sized literals (`1'b0`, `8'd1`), fill literals (`'0`, `'1`), or explicit width casts (`WIDTH'(expr)`) instead of unsized `0`/`1` to avoid Verilator `WIDTHTRUNC`/`WIDTHEXPAND` warnings.
+  - never add blanket `/* verilator lint_off */` waivers to silence warnings; fix width/sign mismatches with explicit casts or scope a waiver to a single line with a comment explaining why.
   - avoid Yosys-hostile SV constructs (`inside` ranges, streaming operators `{<<{}}`, unpacked struct ports, and `interface` modports in top-level/bound modules).
   - never use `initial` blocks or declaration initializers for register resets in `src/` (`initial` with `$readmemh`/`$readmemb` is for ROM/RAM init only).
 - For larger designs where the top levels are exclusively modules connected by wires, avoid adding direct logic
@@ -57,7 +59,7 @@ end
 ## Guidelines for high frequency designs (non-normative)
 - **Goal & budget:** Set a frequency target from the start (ask if missing) and document the `Reg -> Reg` logic-level budget in `Project Specific Targets`.
 - **Design for speed upfront:** Avoid leaving non-critical paths sloppy—synthesis tools optimize better with fewer near-critical paths, and retrofitting timing in large designs is costly.
-- **Resets:** Avoid resetting internal registers unless required for correctness, **except** keep one uniform reset strategy per module (see *Control-Set Homogeneity* below). Never mix sync and async resets, and **strongly** avoid non-zero reset values.
+- **Resets:** Keep one uniform synchronous reset-to-zero strategy across all registers in a module (see *Control-Set Homogeneity* below) rather than selectively stripping resets from subsets of registers. Never mix sync and async resets, and **strongly** avoid non-zero reset values.
 - **Structure:** Prefer `case` statements over long `if-else` chains. Register module outputs whenever possible (exception: registering a RAM output directly, even on a downstream module's input, overrides this).
 - **High fanout:** Duplicate output registers/signals (`_dup1`, `_dup2`, ...) when fanout limits timing.
 - **Load-enable register** (prefer synchronous reset on FPGA targets):
