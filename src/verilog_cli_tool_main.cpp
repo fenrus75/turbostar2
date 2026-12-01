@@ -635,6 +635,7 @@ int main(int argc, char **argv)
 	bool sim_quiet = false;
 	bool sim_verbose = false;
 	bool sim_coverage = false;
+	bool sim_gate_toggles = false;
 	bool sim_no_formal = false;
 	sub_sim->add_option("module,-m,--module", sim_module, "Target RTL module name or source file");
 	sub_sim->add_option("-b,--tb,--testbench", sim_tb, "Specific testbench file to run");
@@ -645,6 +646,7 @@ int main(int argc, char **argv)
 	sub_sim->add_flag("-q,--quiet,--summary-only", sim_quiet, "Show summary table only for passing testbenches");
 	sub_sim->add_flag("-v,--verbose", sim_verbose, "Include full stdout and VCD details for all passing testbenches");
 	sub_sim->add_flag("--coverage,--cov", sim_coverage, "Collect and merge Verilator RTL line, port toggle, and formal user coverage across testbenches");
+	sub_sim->add_flag("--gate-toggles,--gate-level", sim_gate_toggles, "Synthesize DUT with Yosys to LUT4/DFF netlist and measure post-synthesis gate-level switching activity");
 	sub_sim->add_flag("--no-formal", sim_no_formal, "Exclude formal/*.sv property bind files from Verilator simulation");
 
 	// Subcommand: formal (verilog_formal)
@@ -1135,6 +1137,7 @@ int main(int argc, char **argv)
 		if (sim_quiet) j["summary_only"] = true;
 		if (sim_verbose) j["verbose"] = true;
 		if (sim_coverage) j["coverage"] = true;
+		if (sim_gate_toggles) j["gate_toggles"] = true;
 		if (sim_no_formal) j["include_formal"] = false;
 		return run_validator_tool<tools::verilog_simulate_validator>(j, cwd_str, framed_tables);
 	}

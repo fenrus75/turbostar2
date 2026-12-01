@@ -22,6 +22,7 @@ struct verilog_simulate_args {
 	bool summary_only{false};
 	bool verbose{false};
 	bool coverage{false};
+	bool gate_toggles{false};
 	bool include_formal{true};
 };
 

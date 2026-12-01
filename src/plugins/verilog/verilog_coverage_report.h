@@ -70,6 +70,31 @@ struct module_toggle_stats {
 	std::vector<signal_toggle_stats> signals; // Sorted by weighted_tog_per_cyc desc
 };
 
+struct gate_hot_line_stats {
+	std::string rel_file;
+	int line{0};
+	size_t comb_cells{0};
+	size_t ff_cells{0};
+	double tog_per_cyc{0.0};
+	double weighted_tog_per_cyc{0.0};
+	std::string rtl_snippet;
+};
+
+struct gate_module_toggle_stats {
+	std::string module_name;
+	std::string rel_file;
+	double cycles{0.0};
+	size_t comb_cells{0};
+	size_t ff_cells{0};
+	double comb_tog_per_cyc{0.0};
+	double ff_tog_per_cyc{0.0};
+	double weighted_tog_per_cyc{0.0};
+	double power_share_pct{0.0};
+	double avg_cell_alpha{0.0};
+	bool is_behavioral_mem{false};
+	std::vector<gate_hot_line_stats> hot_lines; // Sorted by weighted_tog_per_cyc desc
+};
+
 /**
  * @brief Parses and merges Verilator coverage.dat files across multiple testbenches,
  * filters to RTL files only, computes per-module line coverage and port toggle gaps,
@@ -131,6 +156,31 @@ public:
 	static std::string format_toggle_detailed_markdown(
 		std::span<const module_toggle_stats> stats,
 		size_t merged_tb_count);
+
+	// Parse post-synthesis gate-level Verilator .dat files against Yosys gate_synth.json,
+	// attributing LUT/gate and DFF output toggles to canonical RTL modules and original RTL src lines.
+	static std::vector<gate_module_toggle_stats> parse_and_merge_gate_toggles(
+		const std::filesystem::path &project_root,
+		const std::filesystem::path &gate_netlist_path,
+		const std::filesystem::path &gate_synth_json_path,
+		std::span<const std::filesystem::path> dat_files);
+
+	// Format compact gate-level power judgment summary table for inline verilog_simulate(gate_toggles=true) output.
+	static std::string format_gate_toggle_summary_markdown(
+		std::span<const gate_module_toggle_stats> stats,
+		size_t passed_tb_count,
+		size_t total_tb_count,
+		size_t skipped_tb_count,
+		std::string_view synth_model_label,
+		bool include_vfs_pointer);
+
+	// Format detailed gate-level switching report with per-module hot RTL lines and stripped RTL snippets.
+	static std::string format_gate_toggle_detailed_markdown(
+		std::span<const gate_module_toggle_stats> stats,
+		size_t passed_tb_count,
+		size_t total_tb_count,
+		size_t skipped_tb_count,
+		std::string_view synth_model_label);
 };
 
 } // namespace verilog

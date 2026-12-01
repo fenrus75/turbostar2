@@ -260,6 +260,80 @@ int main()
 		assert(tdet.find("4/4 LSB-heavy") != std::string::npos);
 	}
 
+	// 7. Gate-level toggle parsing (Yosys gate_synth.json + Verilator coverage.dat) & hot RTL line attribution
+	{
+		fs::path gate_v = tmp_root / "gate_netlist.v";
+		fs::path gate_json = tmp_root / "gate_synth.json";
+		fs::path gate_dat = tmp_root / "gate_cov.dat";
+		{
+			std::ofstream out(gate_json);
+			out << R"JSON({
+  "modules": {
+    "tog_alu$top.u_alu": {
+      "attributes": { "src": "src/tog_alu.sv:1.1-7.10" },
+      "netnames": {
+        "_00_": { "bits": [20] },
+        "_01_": { "bits": [21] }
+      },
+      "cells": {
+        "lut0": {
+          "type": "$lut",
+          "attributes": { "src": "src/tog_alu.sv:4.3-4.24" },
+          "port_directions": { "A": "input", "Y": "output" },
+          "connections": { "A": [10], "Y": [20] }
+        },
+        "dff0": {
+          "type": "$_SDFF_PP0_",
+          "attributes": { "src": "src/tog_alu.sv:5.3-5.25" },
+          "port_directions": { "C": "input", "D": "input", "Q": "output" },
+          "connections": { "C": [1], "D": [20], "Q": [21] }
+        },
+        "sink1": {
+          "type": "$lut",
+          "attributes": { "src": "src/tog_alu.sv:4.3-4.24" },
+          "port_directions": { "A": "input", "Y": "output" },
+          "connections": { "A": [20], "Y": [22] }
+        }
+      }
+    }
+  }
+})JSON";
+		}
+		{
+			std::ofstream out(gate_dat, std::ios::binary);
+			out << "# SystemC::Coverage-3\n";
+			// clk: 200 toggles -> 100 cycles
+			out << "C '\x01" "f\x02" "gate_netlist.v\x01" "l\x02" "5\x01" "t\x02" "toggle\x01" "page\x02" "v_toggle/tog_alu__024top__02eu_alu\x01" "o\x02" "clk:0->1' 100\n";
+			out << "C '\x01" "f\x02" "gate_netlist.v\x01" "l\x02" "5\x01" "t\x02" "toggle\x01" "page\x02" "v_toggle/tog_alu__024top__02eu_alu\x01" "o\x02" "clk:1->0' 100\n";
+			// _00_ (comb LUT output, fanout=2): 80 toggles -> 0.80 tog/cyc, weighted 1.60
+			out << "C '\x01" "f\x02" "gate_netlist.v\x01" "l\x02" "10\x01" "t\x02" "toggle\x01" "page\x02" "v_toggle/tog_alu__024top__02eu_alu\x01" "o\x02" "_00_:0->1' 40\n";
+			out << "C '\x01" "f\x02" "gate_netlist.v\x01" "l\x02" "10\x01" "t\x02" "toggle\x01" "page\x02" "v_toggle/tog_alu__024top__02eu_alu\x01" "o\x02" "_00_:1->0' 40\n";
+			// _01_ (FF output, fanout=1): 20 toggles -> 0.20 tog/cyc, weighted 0.20
+			out << "C '\x01" "f\x02" "gate_netlist.v\x01" "l\x02" "11\x01" "t\x02" "toggle\x01" "page\x02" "v_toggle/tog_alu__024top__02eu_alu\x01" "o\x02" "_01_:0->1' 10\n";
+			out << "C '\x01" "f\x02" "gate_netlist.v\x01" "l\x02" "11\x01" "t\x02" "toggle\x01" "page\x02" "v_toggle/tog_alu__024top__02eu_alu\x01" "o\x02" "_01_:1->0' 10\n";
+		}
+
+		std::vector<fs::path> gdats = {gate_dat};
+		auto gstats = verilog::verilog_coverage_report::parse_and_merge_gate_toggles(tmp_root, gate_v, gate_json, gdats);
+		assert(gstats.size() == 1);
+		assert(gstats[0].module_name == "tog_alu");
+		assert(gstats[0].comb_cells == 2 && gstats[0].ff_cells == 1);
+		assert(std::abs(gstats[0].comb_tog_per_cyc - 0.80) < 1e-6);
+		assert(std::abs(gstats[0].ff_tog_per_cyc - 0.20) < 1e-6);
+		assert(std::abs(gstats[0].weighted_tog_per_cyc - 1.80) < 1e-6);
+		assert(!gstats[0].hot_lines.empty());
+		assert(gstats[0].hot_lines[0].line == 4);
+		assert(gstats[0].hot_lines[0].rtl_snippet == "input logic [3:0] in1,");
+
+		std::string gsum = verilog::verilog_coverage_report::format_gate_toggle_summary_markdown(gstats, 1, 2, 1, "LUT4/DFF", true);
+		assert(gsum.find("Gate-Level Switching Activity / Power Judgment (LUT4/DFF, 1/2 testbenches, 1 skipped due to internal probes)") != std::string::npos);
+		assert(gsum.find("1.80 weighted tog/cyc") != std::string::npos);
+
+		std::string gdet = verilog::verilog_coverage_report::format_gate_toggle_detailed_markdown(gstats, 1, 2, 1, "LUT4/DFF");
+		assert(gdet.find("`src/tog_alu.sv:4`") != std::string::npos);
+		assert(gdet.find("`input logic [3:0] in1,`") != std::string::npos);
+	}
+
 	fs::remove_all(tmp_root);
 	std::cout << "test_verilog_coverage_report passed!\n";
 	return 0;

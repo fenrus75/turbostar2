@@ -68,6 +68,10 @@ nlohmann::json verilog_simulate_validator::get_parameters_schema() const
 				{"type", "boolean"},
 				{"description", "When true, instrument with Verilator --coverage-line, --coverage-toggle, and --coverage-user, merge per-testbench .dat files, return a per-module RTL coverage summary table (plus formal coverpoint hits), and write detailed uncovered line ranges & untoggled ports to system://verilog/coverage.md (default: false)."}
 			}},
+			{"gate_toggles", {
+				{"type", "boolean"},
+				{"description", "When true, synthesize the DUT with Yosys to a gate-level LUT4/DFF netlist (keeping large RAMs behavioral), simulate with Verilator --coverage-toggle, and report post-synthesis gate/LUT/DFF switching activity (power judgment score) per module and per hot RTL line. Testbenches that probe internal RTL signals are marked SKIPPED rather than failing the run (default: false). Aliases: 'gate_toggle', 'gate_level'."}
+			}},
 			{"include_formal", {
 				{"type", "boolean"},
 				{"description", "When true (default), also compile bind-based formal property files from formal/*.sv so their assert/assume/cover statements run live during Verilator simulation."}
@@ -92,6 +96,8 @@ std::unordered_map<std::string, std::string> verilog_simulate_validator::get_cus
 		{"max_cycles", "timeout_ms"},
 		{"quiet", "summary_only"},
 		{"cov", "coverage"},
+		{"gate_toggle", "gate_toggles"},
+		{"gate_level", "gate_toggles"},
 		{"formal", "include_formal"}
 	};
 }
@@ -195,6 +201,9 @@ bool verilog_simulate_validator::validate_args_impl(const nlohmann::json &untrus
 
 	if (untrusted_args.contains("coverage") && untrusted_args["coverage"].is_boolean()) {
 		args_.coverage = untrusted_args["coverage"].get<bool>();
+	}
+	if (untrusted_args.contains("gate_toggles") && untrusted_args["gate_toggles"].is_boolean()) {
+		args_.gate_toggles = untrusted_args["gate_toggles"].get<bool>();
 	}
 
 	if (untrusted_args.contains("include_formal") && untrusted_args["include_formal"].is_boolean()) {

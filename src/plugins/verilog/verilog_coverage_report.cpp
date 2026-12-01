@@ -1209,4 +1209,488 @@ std::string verilog_coverage_report::format_toggle_detailed_markdown(
 	return out.str();
 }
 
+namespace
+{
+
+// Strip Yosys `--keep-hierarchy` instance suffix (`foo$top.u_foo` or Verilator-mangled `foo__024top__02eu_foo`)
+// to recover the canonical RTL module name `foo`.
+std::string canonical_gate_module_name(std::string_view raw)
+{
+	if (!raw.empty() && raw.front() == '\\') {
+		raw.remove_prefix(1);
+	}
+	if (size_t pos = raw.find('$'); pos != std::string_view::npos) {
+		raw = raw.substr(0, pos);
+	}
+	if (size_t pos = raw.find("__024"); pos != std::string_view::npos) {
+		raw = raw.substr(0, pos);
+	}
+	return std::string(raw);
+}
+
+// Parse first `file:line` from a Yosys `src` attribute (e.g. `/abs/src/alu.sv:42.5-42.20|...`).
+bool parse_yosys_src_anchor(std::string_view src_attr,
+                            const fs::path &canon_root,
+                            std::string &out_rel_file,
+                            int &out_line)
+{
+	if (src_attr.empty()) {
+		return false;
+	}
+	// Yosys may concatenate multiple origins with '|'; iterate to find the first project RTL source
+	size_t pos = 0;
+	while (pos < src_attr.size()) {
+		size_t bar = src_attr.find('|', pos);
+		std::string_view part = (bar == std::string_view::npos) ? src_attr.substr(pos) : src_attr.substr(pos, bar - pos);
+		pos = (bar == std::string_view::npos) ? src_attr.size() : (bar + 1);
+		size_t colon = part.rfind(':');
+		if (colon == std::string_view::npos || colon == 0 || colon + 1 >= part.size()) {
+			continue;
+		}
+		std::string_view file_sv = part.substr(0, colon);
+		std::string_view line_sv = part.substr(colon + 1);
+		// Skip Yosys internal techmap/share paths
+		if (file_sv.find("/share/yosys/") != std::string_view::npos || file_sv.ends_with("cells_map.v")) {
+			continue;
+		}
+		// Extract leading integer line number before '.' or '-'
+		size_t digits = 0;
+		while (digits < line_sv.size() && line_sv[digits] >= '0' && line_sv[digits] <= '9') {
+			++digits;
+		}
+		if (digits == 0) {
+			continue;
+		}
+		int ln = 0;
+		try {
+			ln = std::stoi(std::string(line_sv.substr(0, digits)));
+		} catch (...) {
+			continue;
+		}
+		if (ln <= 0) {
+			continue;
+		}
+		std::error_code ec;
+		fs::path p(file_sv);
+		fs::path cp = fs::weakly_canonical(p.is_absolute() ? p : (canon_root / p), ec);
+		ec.clear();
+		fs::path rel = fs::relative(cp, canon_root, ec);
+		ec.clear();
+		std::string rel_s = (!rel.empty() && !rel.generic_string().starts_with("..")) ? rel.generic_string() : p.generic_string();
+		out_rel_file = std::move(rel_s);
+		out_line = ln;
+		return true;
+	}
+	return false;
+}
+
+bool is_ff_cell_type(std::string_view cell_type)
+{
+	return cell_type.find("DFF") != std::string_view::npos ||
+	       cell_type.find("dff") != std::string_view::npos ||
+	       cell_type.find("LATCH") != std::string_view::npos ||
+	       cell_type.find("latch") != std::string_view::npos;
+}
+
+} // namespace
+
+std::vector<gate_module_toggle_stats> verilog_coverage_report::parse_and_merge_gate_toggles(
+	const fs::path &project_root,
+	const fs::path &gate_netlist_path,
+	const fs::path &gate_synth_json_path,
+	std::span<const fs::path> dat_files)
+{
+	std::error_code ec;
+	fs::path canon_root = fs::weakly_canonical(project_root, ec);
+	if (ec) {
+		canon_root = project_root;
+	}
+
+	// 1. Parse Yosys gate_synth.json: map (canonical_mod, net_name, bit_idx) -> {is_ff, fanout, rel_file, line}
+	struct wire_cell_info {
+		bool is_ff{false};
+		size_t fanout{1};
+		std::string rel_file;
+		int line{0};
+	};
+	struct mod_synth_meta {
+		std::string rel_file;
+		size_t comb_cells{0};
+		size_t ff_cells{0};
+		bool has_mem_v2{false};
+		// (net_name, bit_offset) -> wire_cell_info
+		std::map<std::pair<std::string, int>, wire_cell_info> net_bits;
+	};
+	std::map<std::string, mod_synth_meta> synth_by_mod;
+
+	{
+		std::ifstream in(gate_synth_json_path, std::ios::binary);
+		nlohmann::json j;
+		if (in.is_open()) {
+			try {
+				in >> j;
+			} catch (...) {}
+		}
+		if (j.is_object() && j.contains("modules") && j["modules"].is_object()) {
+			for (const auto &[raw_mod, mod_obj] : j["modules"].items()) {
+				if (!mod_obj.is_object()) continue;
+				std::string cmod = canonical_gate_module_name(raw_mod);
+				auto &meta = synth_by_mod[cmod];
+				if (meta.rel_file.empty() && mod_obj.contains("attributes") && mod_obj["attributes"].is_object() &&
+				    mod_obj["attributes"].contains("src") && mod_obj["attributes"]["src"].is_string()) {
+					int dummy_ln = 0;
+					parse_yosys_src_anchor(mod_obj["attributes"]["src"].get<std::string>(), canon_root, meta.rel_file, dummy_ln);
+				}
+
+				// Count input sinks per bit ID and record cell driver info per output bit ID
+				std::map<int, size_t> bit_sinks;
+				std::map<int, wire_cell_info> bit_driver;
+				if (mod_obj.contains("cells") && mod_obj["cells"].is_object()) {
+					for (const auto &[_, cell_obj] : mod_obj["cells"].items()) {
+						if (!cell_obj.is_object()) continue;
+						std::string ctype = cell_obj.value("type", "");
+						if (ctype == "$mem_v2") {
+							meta.has_mem_v2 = true;
+							continue;
+						}
+						// Skip hierarchical submodule instances when counting leaf gates
+						if (!ctype.starts_with('$') && !ctype.starts_with('_')) {
+							continue;
+						}
+						bool is_ff = is_ff_cell_type(ctype);
+						if (is_ff) ++meta.ff_cells;
+						else ++meta.comb_cells;
+
+						std::string c_file;
+						int c_line = 0;
+						if (cell_obj.contains("attributes") && cell_obj["attributes"].is_object() &&
+						    cell_obj["attributes"].contains("src") && cell_obj["attributes"]["src"].is_string()) {
+							parse_yosys_src_anchor(cell_obj["attributes"]["src"].get<std::string>(), canon_root, c_file, c_line);
+							if (meta.rel_file.empty() && !c_file.empty()) {
+								meta.rel_file = c_file;
+							}
+						}
+
+						if (!cell_obj.contains("connections") || !cell_obj["connections"].is_object()) continue;
+						const auto *dirs = (cell_obj.contains("port_directions") && cell_obj["port_directions"].is_object())
+						                       ? &cell_obj["port_directions"]
+						                       : nullptr;
+						for (const auto &[pname, bits_arr] : cell_obj["connections"].items()) {
+							if (!bits_arr.is_array()) continue;
+							std::string dir = (dirs != nullptr && dirs->contains(pname) && (*dirs)[pname].is_string())
+							                      ? (*dirs)[pname].get<std::string>()
+							                      : "input";
+							for (const auto &b : bits_arr) {
+								if (!b.is_number_integer()) continue;
+								int bid = b.get<int>();
+								if (dir == "output") {
+									bit_driver[bid] = {is_ff, 1, c_file, c_line};
+								} else {
+									bit_sinks[bid] += 1;
+								}
+							}
+						}
+					}
+				}
+				for (auto &[bid, drv] : bit_driver) {
+					if (auto it = bit_sinks.find(bid); it != bit_sinks.end() && it->second > 0) {
+						drv.fanout = it->second;
+					}
+				}
+				if (mod_obj.contains("netnames") && mod_obj["netnames"].is_object()) {
+					for (const auto &[net_name, net_obj] : mod_obj["netnames"].items()) {
+						if (!net_obj.is_object() || !net_obj.contains("bits") || !net_obj["bits"].is_array()) continue;
+						const auto &bits = net_obj["bits"];
+						for (size_t i = 0; i < bits.size(); ++i) {
+							if (!bits[i].is_number_integer()) continue;
+							int bid = bits[i].get<int>();
+							if (auto dit = bit_driver.find(bid); dit != bit_driver.end()) {
+								meta.net_bits[{net_name, static_cast<int>(i)}] = dit->second;
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 2. Parse Verilator coverage.dat toggle counts for gate_netlist_path (and any behavioral RAM .sv)
+	std::string gate_fname = gate_netlist_path.filename().string();
+	struct mod_tog_accum {
+		uint64_t max_clk_toggles{0};
+		// (net_name, bit_idx) -> total toggles
+		std::map<std::pair<std::string, int>, uint64_t> bit_toggles;
+	};
+	std::map<std::string, mod_tog_accum> by_mod;
+	uint64_t global_max_clk_toggles = 0;
+
+	for (const auto &dat_path : dat_files) {
+		std::ifstream in(dat_path, std::ios::binary);
+		if (!in.is_open()) continue;
+		std::string line;
+		while (std::getline(in, line)) {
+			if (line.size() < 5 || line[0] != 'C' || line[1] != ' ') continue;
+			size_t q1 = line.find('\'');
+			if (q1 == std::string::npos) continue;
+			size_t q2 = line.find('\'', q1 + 1);
+			if (q2 == std::string::npos) continue;
+
+			std::string_view key_sv(line.data() + q1 + 1, q2 - q1 - 1);
+			std::string_view rest(line.data() + q2 + 1, line.size() - q2 - 1);
+			while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t')) rest.remove_prefix(1);
+			uint64_t count = 0;
+			try {
+				count = std::stoull(std::string(rest));
+			} catch (...) {
+				continue;
+			}
+
+			std::string_view f_file, f_type, f_page, f_obj;
+			size_t pos = 0;
+			while (pos < key_sv.size()) {
+				size_t soh = key_sv.find('\x01', pos);
+				if (soh == std::string_view::npos) break;
+				size_t stx = key_sv.find('\x02', soh + 1);
+				if (stx == std::string_view::npos) break;
+				size_t next_soh = key_sv.find('\x01', stx + 1);
+				std::string_view k = key_sv.substr(soh + 1, stx - soh - 1);
+				std::string_view v = (next_soh == std::string_view::npos)
+				                         ? key_sv.substr(stx + 1)
+				                         : key_sv.substr(stx + 1, next_soh - stx - 1);
+				if (k == "f") f_file = v;
+				else if (k == "t") f_type = v;
+				else if (k == "page") f_page = v;
+				else if (k == "o") f_obj = v;
+				pos = (next_soh == std::string_view::npos) ? key_sv.size() : next_soh;
+			}
+
+			const bool is_toggle = (f_type == "toggle") || (f_type.empty() && f_page.starts_with("v_toggle/"));
+			if (!is_toggle || f_obj.empty()) continue;
+
+			// Accept entries from gate_netlist_path or from known synthesized modules (including behavioral RAMs)
+			std::string raw_mod;
+			if (size_t sl = f_page.find('/'); sl != std::string_view::npos && sl + 1 < f_page.size()) {
+				raw_mod = std::string(f_page.substr(sl + 1));
+			}
+			std::string cmod = canonical_gate_module_name(raw_mod);
+			bool from_gate = (!gate_fname.empty() && fs::path(f_file).filename().string() == gate_fname);
+			if (!from_gate && !synth_by_mod.contains(cmod)) {
+				continue;
+			}
+
+			bool has_dir = f_obj.ends_with(":0->1") || f_obj.ends_with(":1->0");
+			std::string_view sig_part = has_dir ? f_obj.substr(0, f_obj.size() - 5) : f_obj;
+			int bit_idx = 0;
+			if (size_t br = sig_part.find('['); br != std::string_view::npos) {
+				size_t rb = sig_part.find(']', br + 1);
+				if (rb != std::string_view::npos && rb > br + 1) {
+					try {
+						bit_idx = std::stoi(std::string(sig_part.substr(br + 1, rb - br - 1)));
+					} catch (...) {
+						bit_idx = 0;
+					}
+				}
+				sig_part = sig_part.substr(0, br);
+			}
+			if (sig_part.empty()) continue;
+
+			auto &macc = by_mod[cmod];
+			auto &cnt = macc.bit_toggles[{std::string(sig_part), bit_idx}];
+			cnt += count;
+			if (is_clock_signal_name(sig_part)) {
+				macc.max_clk_toggles = std::max(macc.max_clk_toggles, cnt);
+				global_max_clk_toggles = std::max(global_max_clk_toggles, macc.max_clk_toggles);
+			}
+		}
+	}
+
+	// 3. Correlate gate toggles with Yosys cell types, fanouts, and original RTL src lines
+	std::vector<gate_module_toggle_stats> results;
+	double grand_weighted = 0.0;
+
+	for (const auto &[cmod, macc] : by_mod) {
+		auto sit = synth_by_mod.find(cmod);
+		if (sit == synth_by_mod.end()) continue;
+		const auto &meta = sit->second;
+
+		gate_module_toggle_stats gm;
+		gm.module_name = cmod;
+		gm.rel_file = meta.rel_file;
+		gm.comb_cells = meta.comb_cells;
+		gm.ff_cells = meta.ff_cells;
+		gm.is_behavioral_mem = meta.has_mem_v2;
+		uint64_t eff_clk = (macc.max_clk_toggles >= 2) ? macc.max_clk_toggles : global_max_clk_toggles;
+		gm.cycles = (eff_clk >= 2) ? (static_cast<double>(eff_clk) / 2.0) : 1.0;
+
+		struct line_accum {
+			size_t comb_cells{0};
+			size_t ff_cells{0};
+			double tog_per_cyc{0.0};
+			double weighted{0.0};
+		};
+		std::map<std::pair<std::string, int>, line_accum> hot_map;
+
+		for (const auto &[nb, toggles] : macc.bit_toggles) {
+			if (is_clock_signal_name(nb.first) || is_reset_signal_name(nb.first)) {
+				continue;
+			}
+			double tpc = static_cast<double>(toggles) / gm.cycles;
+			if (auto wit = meta.net_bits.find(nb); wit != meta.net_bits.end()) {
+				const auto &winfo = wit->second;
+				double wt = tpc * static_cast<double>(winfo.fanout);
+				if (winfo.is_ff) gm.ff_tog_per_cyc += tpc;
+				else gm.comb_tog_per_cyc += tpc;
+				gm.weighted_tog_per_cyc += wt;
+				if (!winfo.rel_file.empty() && winfo.line > 0) {
+					auto &la = hot_map[{winfo.rel_file, winfo.line}];
+					if (winfo.is_ff) ++la.ff_cells;
+					else ++la.comb_cells;
+					la.tog_per_cyc += tpc;
+					la.weighted += wt;
+				}
+			} else if (meta.has_mem_v2) {
+				// Behavioral RAM kept as RTL: count port/signal toggles unweighted
+				gm.comb_tog_per_cyc += tpc;
+				gm.weighted_tog_per_cyc += tpc;
+			}
+		}
+
+		size_t total_cells = gm.comb_cells + gm.ff_cells;
+		if (total_cells > 0) {
+			gm.avg_cell_alpha = (gm.comb_tog_per_cyc + gm.ff_tog_per_cyc) / static_cast<double>(total_cells);
+		}
+		for (const auto &[fl, la] : hot_map) {
+			gate_hot_line_stats hl;
+			hl.rel_file = fl.first;
+			hl.line = fl.second;
+			hl.comb_cells = la.comb_cells;
+			hl.ff_cells = la.ff_cells;
+			hl.tog_per_cyc = la.tog_per_cyc;
+			hl.weighted_tog_per_cyc = la.weighted;
+			hl.rtl_snippet = format_rtl_table_cell(build_range_snippet(canon_root / fl.first, fl.second, fl.second));
+			gm.hot_lines.push_back(std::move(hl));
+		}
+		std::sort(gm.hot_lines.begin(), gm.hot_lines.end(), [](const gate_hot_line_stats &a, const gate_hot_line_stats &b) {
+			if (std::abs(a.weighted_tog_per_cyc - b.weighted_tog_per_cyc) > 1e-9) {
+				return a.weighted_tog_per_cyc > b.weighted_tog_per_cyc;
+			}
+			return std::tie(a.rel_file, a.line) < std::tie(b.rel_file, b.line);
+		});
+
+		grand_weighted += gm.weighted_tog_per_cyc;
+		results.push_back(std::move(gm));
+	}
+
+	for (auto &gm : results) {
+		gm.power_share_pct = (grand_weighted > 1e-9) ? (100.0 * gm.weighted_tog_per_cyc / grand_weighted) : 0.0;
+	}
+	std::sort(results.begin(), results.end(), [](const gate_module_toggle_stats &a, const gate_module_toggle_stats &b) {
+		if (std::abs(a.weighted_tog_per_cyc - b.weighted_tog_per_cyc) > 1e-9) {
+			return a.weighted_tog_per_cyc > b.weighted_tog_per_cyc;
+		}
+		return a.module_name < b.module_name;
+	});
+	return results;
+}
+
+std::string verilog_coverage_report::format_gate_toggle_summary_markdown(
+	std::span<const gate_module_toggle_stats> stats,
+	size_t passed_tb_count,
+	size_t total_tb_count,
+	size_t skipped_tb_count,
+	std::string_view synth_model_label,
+	bool include_vfs_pointer)
+{
+	std::ostringstream out;
+	double tot_weighted = 0.0;
+	double tot_comb = 0.0;
+	double tot_ff = 0.0;
+	size_t tot_comb_cells = 0;
+	size_t tot_ff_cells = 0;
+	double max_cycles = 0.0;
+	for (const auto &st : stats) {
+		tot_weighted += st.weighted_tog_per_cyc;
+		tot_comb += st.comb_tog_per_cyc;
+		tot_ff += st.ff_tog_per_cyc;
+		tot_comb_cells += st.comb_cells;
+		tot_ff_cells += st.ff_cells;
+		max_cycles = std::max(max_cycles, st.cycles);
+	}
+
+	out << std::format("## Gate-Level Switching Activity / Power Judgment ({}, {}/{} testbenches",
+	                   synth_model_label, passed_tb_count, total_tb_count);
+	if (skipped_tb_count > 0) {
+		out << std::format(", {} skipped due to internal probes", skipped_tb_count);
+	}
+	out << ")\n\n";
+	out << std::format("- **Total Gate-Level Score**: **{:.2f} weighted tog/cyc** (Comb: {:.2f} tog/cyc, FF: {:.2f} tog/cyc | {} comb + {} FF cells | {:.0f} cycles, zero-delay)\n\n",
+	                   tot_weighted, tot_comb, tot_ff, tot_comb_cells, tot_ff_cells, max_cycles);
+
+	if (stats.empty()) {
+		out << "_No gate-level toggle activity recorded._\n";
+		return out.str();
+	}
+
+	out << "| Module | Share | Weighted Tog/cyc | Comb Tog/cyc | FF Tog/cyc | Avg α/cell | Cells (Comb/FF) |\n";
+	out << "|--------|------:|-----------------:|-------------:|-----------:|-----------:|----------------:|\n";
+	for (const auto &st : stats) {
+		std::string mod_lbl = st.is_behavioral_mem ? std::format("`{}` *(BRAM)*", st.module_name) : std::format("`{}`", st.module_name);
+		out << std::format("| {} | {:.1f}% | {:.2f} | {:.2f} | {:.2f} | {:.2f} | {} / {} |\n",
+		                   mod_lbl, st.power_share_pct, st.weighted_tog_per_cyc, st.comb_tog_per_cyc,
+		                   st.ff_tog_per_cyc, st.avg_cell_alpha, st.comb_cells, st.ff_cells);
+	}
+	if (include_vfs_pointer) {
+		out << "\n> [!TIP] Full gate-level hot RTL lines (with stripped RTL snippets): `fs_read_lines(path=\"system://verilog/toggles.md\")` (or per-module `system://verilog/design/<dir>/<module>.toggles.md`).\n";
+	}
+	return out.str();
+}
+
+std::string verilog_coverage_report::format_gate_toggle_detailed_markdown(
+	std::span<const gate_module_toggle_stats> stats,
+	size_t passed_tb_count,
+	size_t total_tb_count,
+	size_t skipped_tb_count,
+	std::string_view synth_model_label)
+{
+	std::ostringstream out;
+	out << std::format("# Gate-Level Switching Activity / Power Judgment Report ({}, {}/{} testbenches",
+	                   synth_model_label, passed_tb_count, total_tb_count);
+	if (skipped_tb_count > 0) {
+		out << std::format(", {} skipped", skipped_tb_count);
+	}
+	out << ")\n\n";
+	out << "> [!NOTE] Post-synthesis zero-delay LUT/gate + FF switching activity (excludes combinational glitches; clocks/resets excluded). "
+	       "Invariant to cosmetic RTL rewrites — use as an apples-to-apples before/after power judgment score.\n\n";
+
+	for (const auto &st : stats) {
+		out << std::format("## `{}` (`{}`) — Share: {:.1f}% | Weighted: {:.2f} tog/cyc | Comb: {:.2f} | FF: {:.2f} | Cells: {} comb / {} FF | Cycles: {:.0f}\n\n",
+		                   st.module_name, st.rel_file.empty() ? "-" : st.rel_file,
+		                   st.power_share_pct, st.weighted_tog_per_cyc, st.comb_tog_per_cyc, st.ff_tog_per_cyc,
+		                   st.comb_cells, st.ff_cells, st.cycles);
+		if (st.hot_lines.empty()) {
+			out << (st.is_behavioral_mem
+			            ? "_Behavioral RAM module kept unsynthesized to preserve `$readmemh` and avoid FF blowup._\n\n"
+			            : "_No attributed gate-level hot lines._\n\n");
+			continue;
+		}
+		out << "| Location | Cells (Comb/FF) | Tog/cyc | Weighted | RTL |\n";
+		out << "|----------|----------------:|--------:|---------:|-----|\n";
+		constexpr size_t kMaxHotLines = 30;
+		size_t shown = 0;
+		for (const auto &hl : st.hot_lines) {
+			if (shown >= kMaxHotLines) break;
+			std::string rtl_col = hl.rtl_snippet.empty() ? "-" : std::format("`{}`", hl.rtl_snippet);
+			out << std::format("| `{}:{}` | {} / {} | {:.2f} | {:.2f} | {} |\n",
+			                   hl.rel_file, hl.line, hl.comb_cells, hl.ff_cells,
+			                   hl.tog_per_cyc, hl.weighted_tog_per_cyc, rtl_col);
+			++shown;
+		}
+		if (st.hot_lines.size() > shown) {
+			out << std::format("\n*({} lower-activity RTL lines omitted)*\n", st.hot_lines.size() - shown);
+		}
+		out << "\n";
+	}
+	return out.str();
+}
+
 } // namespace verilog

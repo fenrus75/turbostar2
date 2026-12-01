@@ -24,6 +24,7 @@
 #include "plugins/verilog/verilog_module_scanner.h"
 #include "plugins/verilog/verilog_sim_build_cache.h"
 #include <ctre.hpp>
+#include <nlohmann/json.hpp>
 
 namespace tools
 {
@@ -285,6 +286,7 @@ struct tb_run_outcome {
 	bool suite_passed{false};
 	bool suite_failed{false};
 	bool completed_no_assertions{false};
+	bool gate_skipped{false};
 	std::string compare_status;
 	std::string section_markdown;
 	fs::path cov_dat_path;
@@ -300,6 +302,161 @@ struct tb_compile_result {
 	bool joined_in_flight{false};
 	std::string error_markdown;
 };
+
+struct gate_synth_artifacts {
+	fs::path netlist_v;
+	fs::path synth_json;
+	std::vector<std::string> sim_rtl_sources; // gate_netlist.v + any preserved behavioral RAM .sv files
+	std::string synth_model_label;
+	std::string error;
+};
+
+// Synthesize `dut_mod` via Yosys into a Verilator-compatible LUT4/DFF (or generic AND/OR/XOR/MUX)
+// Verilog netlist while preserving hierarchy and keeping large $mem_v2 BRAM modules behavioral.
+gate_synth_artifacts synthesize_gate_netlist_for_toggles(
+	const fs::path &root_path,
+	const std::string &dut_mod,
+	const std::vector<std::string> &rtl_files,
+	const verilog::fpga_target_config &fpga_cfg,
+	int timeout_sec,
+	std::function<bool()> is_cancelled)
+{
+	gate_synth_artifacts art;
+	std::string yosys_bin = fs_utils::find_executable("yosys");
+	if (yosys_bin.empty()) {
+		art.error = "yosys executable not found on PATH (required for gate_toggles=true)";
+		return art;
+	}
+
+	fs::path gate_dir = fs::path(fs_utils::get_project_tmp_dir()) / std::format("gate_toggles_{}", dut_mod);
+	std::error_code ec;
+	fs::create_directories(gate_dir, ec);
+	art.netlist_v = gate_dir / "gate_netlist.v";
+	art.synth_json = gate_dir / "gate_synth.json";
+	fs::remove(art.netlist_v, ec);
+	fs::remove(art.synth_json, ec);
+
+	const bool use_std_gates = (fpga_cfg.target == "generic");
+	art.synth_model_label = use_std_gates ? "AND/OR/XOR/MUX gates" : "LUT4/DFF";
+	std::string abc_pass = use_std_gates ? "abc -g AND,OR,XOR,MUX" : "abc -lut 4";
+
+	// Build source file list for Yosys (inside -p script, which is shell-escaped as a whole;
+	// read_slang takes unquoted paths inside -p)
+	std::string src_args;
+	for (const auto &f : rtl_files) {
+		if (!src_args.empty()) src_args += " ";
+		src_args += f;
+	}
+
+	// Probe whether yosys slang plugin is installed (preferred for SystemVerilog)
+	bool has_slang = false;
+	{
+		std::string probe = fs_utils::execute_command_sync(
+		    std::format("{} -q -p \"plugin -i slang\" 2>&1", fs_utils::escape_shell_arg(yosys_bin)),
+		    10, is_cancelled);
+		has_slang = (probe.find("ERROR:") == std::string::npos);
+	}
+
+	std::string read_pass = has_slang
+	                            ? std::format("plugin -i slang; read_slang --keep-hierarchy --top {} {}", dut_mod, src_args)
+	                            : std::format("read_verilog -sv {}", src_args);
+
+	std::string script = std::format(
+	    "{}; hierarchy -check -top {}; proc; opt; fsm; opt; memory -nomap; opt; wreduce; techmap; opt; {}; opt_clean; "
+	    "write_json {}; delete t:$mem_v2 %m; write_verilog -noattr {}",
+	    read_pass,
+	    dut_mod,
+	    abc_pass,
+	    art.synth_json.string(),
+	    art.netlist_v.string());
+
+	std::string y_cmd = std::format("cd {} && {} -q -p {} 2>&1",
+	                                fs_utils::escape_shell_arg(root_path.string()),
+	                                fs_utils::escape_shell_arg(yosys_bin),
+	                                fs_utils::escape_shell_arg(script));
+	std::string y_out = fs_utils::execute_command_sync(y_cmd, timeout_sec, std::move(is_cancelled));
+	if (!fs::is_regular_file(art.netlist_v, ec) || !fs::is_regular_file(art.synth_json, ec)) {
+		art.error = std::format("Yosys gate-level synthesis failed for `{}`:\n{}", dut_mod, y_out);
+		return art;
+	}
+
+	// Find any modules deleted by `delete t:$mem_v2 %m` (large BRAMs/memories), rewrite their
+	// `--keep-hierarchy` `\foo$hier ` references in gate_netlist.v back to `foo `, and include their original .sv files.
+	std::vector<std::pair<std::string, std::string>> deleted_mem_mods; // (raw_mod_name, canonical_mod_name)
+	{
+		std::ifstream jin(art.synth_json, std::ios::binary);
+		nlohmann::json j;
+		if (jin.is_open()) {
+			try {
+				jin >> j;
+			} catch (...) {}
+		}
+		if (j.is_object() && j.contains("modules") && j["modules"].is_object()) {
+			for (const auto &[mname, mobj] : j["modules"].items()) {
+				if (!mobj.is_object() || !mobj.contains("cells") || !mobj["cells"].is_object()) continue;
+				bool has_mem = false;
+				for (const auto &[_, cobj] : mobj["cells"].items()) {
+					if (cobj.is_object() && cobj.value("type", "") == "$mem_v2") {
+						has_mem = true;
+						break;
+					}
+				}
+				if (has_mem) {
+					std::string canon = mname;
+					if (!canon.empty() && canon.front() == '\\') canon.erase(0, 1);
+					if (size_t pos = canon.find('$'); pos != std::string::npos) canon.resize(pos);
+					deleted_mem_mods.emplace_back(mname, canon);
+				}
+			}
+		}
+	}
+
+	art.sim_rtl_sources.push_back(art.netlist_v.string());
+
+	// Post-process Yosys-generated gate_netlist.v:
+	// 1. Prepend lint_off directives for Yosys LUT shift-expression codegen (`16'hxxxx >> {a,b,c,d}`).
+	// 2. Rewrite any deleted `$mem_v2` module `\mod$hier ` references back to `mod `.
+	{
+		std::ifstream vin(art.netlist_v, std::ios::binary);
+		std::ostringstream vss;
+		vss << vin.rdbuf();
+		std::string vtext = vss.str();
+		vin.close();
+
+		std::set<std::string> needed_canon_mods;
+		for (const auto &[raw_m, canon_m] : deleted_mem_mods) {
+			needed_canon_mods.insert(canon_m);
+			std::string escaped = (raw_m.starts_with('\\') ? raw_m : ("\\" + raw_m)) + " ";
+			std::string repl = canon_m + " ";
+			size_t pos = 0;
+			while ((pos = vtext.find(escaped, pos)) != std::string::npos) {
+				vtext.replace(pos, escaped.size(), repl);
+				pos += repl.size();
+			}
+		}
+
+		std::ofstream vout(art.netlist_v, std::ios::binary | std::ios::trunc);
+		vout << "/* verilator lint_off WIDTHTRUNC */\n"
+		     << "/* verilator lint_off WIDTHEXPAND */\n"
+		     << "/* verilator lint_off UNUSED */\n"
+		     << "/* verilator lint_off UNOPTFLAT */\n"
+		     << "/* verilator lint_off IMPLICIT */\n"
+		     << vtext;
+		vout.close();
+
+		if (!needed_canon_mods.empty()) {
+			auto disc_mods = verilog::verilog_module_scanner::discover_modules_in_files(rtl_files);
+			std::set<std::string> added_files;
+			for (const auto &dm : disc_mods) {
+				if (needed_canon_mods.contains(dm.module_name) && added_files.insert(dm.source_file).second) {
+					art.sim_rtl_sources.push_back(dm.source_file);
+				}
+			}
+		}
+	}
+
+	return art;
+}
 
 tb_compile_result compile_single_testbench(
 	const fs::path &root_path,
@@ -1283,8 +1440,50 @@ std::string verilog_simulate_tool::execute_with_handle(agentlib::tool_context &c
 	std::string fpga_cfg_err;
 	verilog::fpga_project_settings::load_from_project(project_root, fpga_cfg, fpga_cfg_err);
 	const std::string &toggle_mode = fpga_cfg.toggle_info.empty() ? std::string("coverage") : fpga_cfg.toggle_info;
-	const bool want_toggles = (toggle_mode == "always") || (toggle_mode == "coverage" && args_.coverage);
-	const bool instrument_verilator = args_.coverage || want_toggles;
+	const bool want_toggles = !args_.gate_toggles && ((toggle_mode == "always") || (toggle_mode == "coverage" && args_.coverage));
+	const bool instrument_verilator = args_.coverage || want_toggles || args_.gate_toggles;
+
+	// Optional Gate-Level Synthesis for `gate_toggles=true` (Judgment / Power Score mode)
+	gate_synth_artifacts gate_art;
+	std::vector<std::string> effective_rtl_files = rtl_files;
+	std::vector<std::string> effective_formal_files = formal_files;
+	if (args_.gate_toggles) {
+		std::string gate_dut_mod;
+		if (!target_hierarchy.empty()) {
+			gate_dut_mod = target_hierarchy.back();
+		} else if (!args_.requested_module.empty()) {
+			gate_dut_mod = args_.requested_module;
+		} else if (plans.size() == 1 && !plans.front().matched_modules.empty()) {
+			gate_dut_mod = plans.front().matched_modules.front();
+		} else if (!fpga_cfg.top_module.empty()) {
+			gate_dut_mod = fpga_cfg.top_module;
+		} else {
+			for (const auto &pl : plans) {
+				if (!pl.matched_modules.empty()) {
+					gate_dut_mod = pl.matched_modules.front();
+					break;
+				}
+			}
+		}
+		if (gate_dut_mod.empty()) {
+			set_failure(ctx, "gate_toggles=true requires a target module or top_module in turbostar.json");
+			return "Error: `gate_toggles=true` could not determine which DUT module to synthesize. Specify `module=\"...\"` or set `top_module` via `verilog_project_settings`.";
+		}
+
+		handle.set_progress(0, static_cast<int64_t>(plans.size() + 1),
+		                    std::format("Synthesizing gate-level netlist for {}", gate_dut_mod));
+		gate_art = synthesize_gate_netlist_for_toggles(
+		    root_path, gate_dut_mod, rtl_files, fpga_cfg, args_.timeout_sec,
+		    [&handle]() { return handle.is_cancelled(); });
+		if (!gate_art.error.empty()) {
+			out_ok = false;
+			out_summary = "Gate-level synthesis failed";
+			set_failure(ctx, out_summary);
+			return gate_art.error;
+		}
+		effective_rtl_files = gate_art.sim_rtl_sources;
+		effective_formal_files.clear(); // Formal bind files probe internal RTL signals
+	}
 
 	// Phase 1: Compile all planned testbenches in parallel within our allocated worker budget
 	size_t total_cores = handle.allocated_workers();
@@ -1302,7 +1501,7 @@ std::string verilog_simulate_tool::execute_with_handle(agentlib::tool_context &c
 			handle.set_progress(static_cast<int64_t>(i), static_cast<int64_t>(plans.size()),
 			                    std::format("Compiling {}", plans[i].display_tb));
 			compiled_plans[i] = compile_single_testbench(
-				root_path, project_root, rtl_files, formal_files, plans[i], single_override_top, i, build_jobs, instrument_verilator);
+				root_path, project_root, effective_rtl_files, effective_formal_files, plans[i], single_override_top, i, build_jobs, instrument_verilator);
 			handle.set_progress(static_cast<int64_t>(i + 1), static_cast<int64_t>(plans.size()),
 			                    std::format("Compiled {}", plans[i].display_tb));
 		}
@@ -1318,7 +1517,7 @@ std::string verilog_simulate_tool::execute_with_handle(agentlib::tool_context &c
 						break;
 					}
 					compiled_plans[idx] = compile_single_testbench(
-						root_path, project_root, rtl_files, formal_files, plans[idx], single_override_top, idx, build_jobs, instrument_verilator);
+						root_path, project_root, effective_rtl_files, effective_formal_files, plans[idx], single_override_top, idx, build_jobs, instrument_verilator);
 					size_t done = compiled_done.fetch_add(1, std::memory_order_relaxed) + 1;
 					handle.set_progress(static_cast<int64_t>(done), static_cast<int64_t>(plans.size()),
 					                    std::format("Compiled {}", plans[idx].display_tb));
@@ -1333,6 +1532,7 @@ std::string verilog_simulate_tool::execute_with_handle(agentlib::tool_context &c
 	size_t pass_count = 0;
 	size_t completed_count = 0;
 	size_t fail_count = 0;
+	size_t skipped_gate_tbs = 0;
 
 	for (size_t i = 0; i < plans.size(); ++i) {
 		if (handle.is_cancelled()) {
@@ -1341,9 +1541,24 @@ std::string verilog_simulate_tool::execute_with_handle(agentlib::tool_context &c
 		handle.set_progress(static_cast<int64_t>(i), static_cast<int64_t>(plans.size()),
 		                    std::format("Simulating {}", plans[i].display_tb));
 		auto outcome = run_compiled_testbench(
-			ctx, root_path, project_root, rtl_files, plans[i], compiled_plans[i], args_.timeout_sec, instrument_verilator,
+			ctx, root_path, project_root, effective_rtl_files, plans[i], compiled_plans[i], args_.timeout_sec, instrument_verilator,
 			[&handle]() { return handle.is_cancelled(); });
-		if (outcome.suite_failed || outcome.compile_failed || outcome.timed_out || outcome.has_fatal) {
+		if (args_.gate_toggles && outcome.compile_failed) {
+			bool looks_like_probe =
+			    outcome.section_markdown.find("Can't find definition of") != std::string::npos ||
+			    outcome.section_markdown.find("MODMISSING") != std::string::npos ||
+			    outcome.section_markdown.find("not found") != std::string::npos;
+			if (looks_like_probe) {
+				++skipped_gate_tbs;
+				outcome.gate_skipped = true;
+				outcome.compile_failed = false;
+				outcome.section_markdown = std::format(
+				    "### Gate-Level Simulation: `{}`\n\n- Status: **SKIPPED** (gate-level incompatible: testbench probes internal RTL signals)\n\n",
+				    plans[i].display_tb);
+			} else {
+				++fail_count;
+			}
+		} else if (outcome.suite_failed || outcome.compile_failed || outcome.timed_out || outcome.has_fatal) {
 			++fail_count;
 		} else if (outcome.suite_passed) {
 			++pass_count;
@@ -1359,14 +1574,32 @@ std::string verilog_simulate_tool::execute_with_handle(agentlib::tool_context &c
 	if (instrument_verilator) {
 		std::vector<fs::path> dat_files;
 		for (const auto &o : outcomes) {
-			if (!o.cov_dat_path.empty()) {
+			if (!o.cov_dat_path.empty() && !o.suite_failed && !o.compile_failed && !o.timed_out && !o.has_fatal) {
 				dat_files.push_back(o.cov_dat_path);
 			}
 		}
-		if (!dat_files.empty()) {
-			fs::path cov_tmp_dir(fs_utils::get_project_tmp_dir());
-			bool is_cli = verilog::fpga_project_settings::is_cli_mode();
+		fs::path cov_tmp_dir(fs_utils::get_project_tmp_dir());
+		bool is_cli = verilog::fpga_project_settings::is_cli_mode();
 
+		if (args_.gate_toggles) {
+			auto gstats = verilog::verilog_coverage_report::parse_and_merge_gate_toggles(
+			    root_path, gate_art.netlist_v, gate_art.synth_json, dat_files);
+			std::string detailed_gate_md = verilog::verilog_coverage_report::format_gate_toggle_detailed_markdown(
+			    gstats, dat_files.size(), plans.size(), skipped_gate_tbs, gate_art.synth_model_label);
+			verilog::verilog_coverage_report::write_report_file(cov_tmp_dir / "verilog_toggles.md", detailed_gate_md);
+			for (const auto &gm : gstats) {
+				std::vector<verilog::gate_module_toggle_stats> single_gm{gm};
+				std::string mod_gate_md = verilog::verilog_coverage_report::format_gate_toggle_detailed_markdown(
+				    single_gm, dat_files.size(), plans.size(), skipped_gate_tbs, gate_art.synth_model_label);
+				std::string src_f = gm.rel_file.empty() ? gm.module_name : gm.rel_file;
+				verilog::verilog_design_vfs::write_sidecar(root_path.string(), src_f, "toggles.md", mod_gate_md);
+			}
+			coverage_summary_md = verilog::verilog_coverage_report::format_gate_toggle_summary_markdown(
+			    gstats, dat_files.size(), plans.size(), skipped_gate_tbs, gate_art.synth_model_label, !is_cli);
+			if (is_cli && (args_.verbose || gstats.size() == 1)) {
+				coverage_summary_md += "\n" + detailed_gate_md;
+			}
+		} else if (!dat_files.empty()) {
 			if (args_.coverage) {
 				auto cov_stats = verilog::verilog_coverage_report::parse_and_merge(root_path, rtl_files, dat_files);
 				auto formal_covers = verilog::verilog_coverage_report::parse_formal_coverpoints(root_path, formal_files, dat_files);
@@ -1487,10 +1720,11 @@ std::string verilog_simulate_tool::execute_with_handle(agentlib::tool_context &c
 			mods_str += std::format("`{}`", o.matched_modules[i]);
 		}
 		if (mods_str.empty()) mods_str = "-";
-		std::string status_str = o.compile_failed ? "COMPILE ERROR"
+		std::string status_str = o.gate_skipped ? "SKIPPED (internal probe)"
+			: (o.compile_failed ? "COMPILE ERROR"
 			: (o.timed_out ? "TIMED OUT"
 			: (o.suite_failed ? "**FAIL**"
-			: (o.suite_passed ? "**PASS**" : "**INFO** (no assertions)")));
+			: (o.suite_passed ? "**PASS**" : "**INFO** (no assertions)"))));
 		std::string wave_str = o.effective_dump_rel.empty()
 			? "*(none)*"
 			: std::format("`{}`", o.effective_dump_rel);
