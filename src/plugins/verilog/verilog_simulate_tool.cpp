@@ -1632,13 +1632,13 @@ std::string verilog_simulate_tool::execute_with_handle(agentlib::tool_context &c
 			    root_path, gate_art.netlist_v, gate_art.synth_json, dat_files);
 			std::string detailed_gate_md = verilog::verilog_coverage_report::format_gate_toggle_detailed_markdown(
 			    gstats, dat_files.size(), plans.size(), skipped_gate_tbs, gate_art.synth_model_label);
-			verilog::verilog_coverage_report::write_report_file(cov_tmp_dir / "verilog_toggles.md", detailed_gate_md);
+			verilog::verilog_coverage_report::write_report_file(cov_tmp_dir / "verilog_gate_toggles.md", detailed_gate_md);
 			for (const auto &gm : gstats) {
 				std::vector<verilog::gate_module_toggle_stats> single_gm{gm};
 				std::string mod_gate_md = verilog::verilog_coverage_report::format_gate_toggle_detailed_markdown(
 				    single_gm, dat_files.size(), plans.size(), skipped_gate_tbs, gate_art.synth_model_label);
 				std::string src_f = gm.rel_file.empty() ? gm.module_name : gm.rel_file;
-				verilog::verilog_design_vfs::write_sidecar(root_path.string(), src_f, "toggles.md", mod_gate_md);
+				verilog::verilog_design_vfs::write_sidecar(root_path.string(), src_f, "gate_toggles.md", mod_gate_md);
 			}
 			coverage_summary_md = verilog::verilog_coverage_report::format_gate_toggle_summary_markdown(
 			    gstats, dat_files.size(), plans.size(), skipped_gate_tbs, gate_art.synth_model_label, !is_cli);

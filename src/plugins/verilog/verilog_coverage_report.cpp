@@ -1406,7 +1406,36 @@ std::vector<gate_module_toggle_stats> verilog_coverage_report::parse_and_merge_g
 						drv.fanout = it->second;
 					}
 				}
+				// Collect net-level `src` anchors by bit ID (preferring user-named RTL nets over synthetic
+				// `$...`/`_...` wires) because `abc -lut 4` clears `attributes.src` on optimized `$lut` cells
+				// while the output wire / aliased RTL net still retains the original `file:line`.
+				std::map<int, std::pair<std::string, int>> bit_net_src;
+				std::map<int, bool> bit_net_src_is_user;
 				if (mod_obj.contains("netnames") && mod_obj["netnames"].is_object()) {
+					for (const auto &[net_name, net_obj] : mod_obj["netnames"].items()) {
+						if (!net_obj.is_object() || !net_obj.contains("bits") || !net_obj["bits"].is_array()) continue;
+						if (!net_obj.contains("attributes") || !net_obj["attributes"].is_object() ||
+						    !net_obj["attributes"].contains("src") || !net_obj["attributes"]["src"].is_string()) {
+							continue;
+						}
+						std::string n_file;
+						int n_line = 0;
+						if (!parse_yosys_src_anchor(net_obj["attributes"]["src"].get<std::string>(), canon_root, n_file, n_line)) {
+							continue;
+						}
+						if (meta.rel_file.empty() && !n_file.empty()) {
+							meta.rel_file = n_file;
+						}
+						bool is_user = !net_name.starts_with('$') && !net_name.starts_with('_');
+						for (const auto &b : net_obj["bits"]) {
+							if (!b.is_number_integer()) continue;
+							int bid = b.get<int>();
+							if (!bit_net_src.contains(bid) || (is_user && !bit_net_src_is_user[bid])) {
+								bit_net_src[bid] = {n_file, n_line};
+								bit_net_src_is_user[bid] = is_user;
+							}
+						}
+					}
 					for (const auto &[net_name, net_obj] : mod_obj["netnames"].items()) {
 						if (!net_obj.is_object() || !net_obj.contains("bits") || !net_obj["bits"].is_array()) continue;
 						const auto &bits = net_obj["bits"];
@@ -1414,7 +1443,14 @@ std::vector<gate_module_toggle_stats> verilog_coverage_report::parse_and_merge_g
 							if (!bits[i].is_number_integer()) continue;
 							int bid = bits[i].get<int>();
 							if (auto dit = bit_driver.find(bid); dit != bit_driver.end()) {
-								meta.net_bits[{net_name, static_cast<int>(i)}] = dit->second;
+								wire_cell_info info = dit->second;
+								if (info.rel_file.empty() || info.line <= 0) {
+									if (auto sit = bit_net_src.find(bid); sit != bit_net_src.end()) {
+										info.rel_file = sit->second.first;
+										info.line = sit->second.second;
+									}
+								}
+								meta.net_bits[{net_name, static_cast<int>(i)}] = std::move(info);
 							}
 						}
 					}
@@ -1556,6 +1592,12 @@ std::vector<gate_module_toggle_stats> verilog_coverage_report::parse_and_merge_g
 					else ++la.comb_cells;
 					la.tog_per_cyc += tpc;
 					la.weighted += wt;
+				} else if (toggles > 0) {
+					auto &la = hot_map[{"(internal LUT/abc logic)", 0}];
+					if (winfo.is_ff) ++la.ff_cells;
+					else ++la.comb_cells;
+					la.tog_per_cyc += tpc;
+					la.weighted += wt;
 				}
 			} else if (meta.has_mem_v2) {
 				// Behavioral RAM kept as RTL: count port/signal toggles unweighted
@@ -1576,7 +1618,11 @@ std::vector<gate_module_toggle_stats> verilog_coverage_report::parse_and_merge_g
 			hl.ff_cells = la.ff_cells;
 			hl.tog_per_cyc = la.tog_per_cyc;
 			hl.weighted_tog_per_cyc = la.weighted;
-			hl.rtl_snippet = format_rtl_table_cell(build_range_snippet(canon_root / fl.first, fl.second, fl.second));
+			if (fl.second > 0) {
+				hl.rtl_snippet = format_rtl_table_cell(build_range_snippet(canon_root / fl.first, fl.second, fl.second));
+			} else {
+				hl.rtl_snippet = "(synthesized combinational LUTs optimized across lines)";
+			}
 			gm.hot_lines.push_back(std::move(hl));
 		}
 		std::sort(gm.hot_lines.begin(), gm.hot_lines.end(), [](const gate_hot_line_stats &a, const gate_hot_line_stats &b) {
@@ -1649,7 +1695,7 @@ std::string verilog_coverage_report::format_gate_toggle_summary_markdown(
 		                   st.ff_tog_per_cyc, st.avg_cell_alpha, st.comb_cells, st.ff_cells);
 	}
 	if (include_vfs_pointer) {
-		out << "\n> [!TIP] Full gate-level hot RTL lines (with stripped RTL snippets): `fs_read_lines(path=\"system://verilog/toggles.md\")` (or per-module `system://verilog/design/<dir>/<module>.toggles.md`).\n";
+		out << "\n> [!TIP] Full gate-level hot RTL lines (with stripped RTL snippets): `fs_read_lines(path=\"system://verilog/gate_toggles.md\")` (or per-module `system://verilog/design/<dir>/<module>.gate_toggles.md`).\n";
 	}
 	return out.str();
 }
@@ -1688,9 +1734,11 @@ std::string verilog_coverage_report::format_gate_toggle_detailed_markdown(
 		size_t shown = 0;
 		for (const auto &hl : st.hot_lines) {
 			if (shown >= kMaxHotLines) break;
-			std::string rtl_col = hl.rtl_snippet.empty() ? "-" : std::format("`{}`", hl.rtl_snippet);
-			out << std::format("| `{}:{}` | {} / {} | {:.2f} | {:.2f} | {} |\n",
-			                   hl.rel_file, hl.line, hl.comb_cells, hl.ff_cells,
+			std::string loc = (hl.line > 0) ? std::format("`{}:{}`", hl.rel_file, hl.line) : hl.rel_file;
+			std::string rtl_col = hl.rtl_snippet.empty() ? "-"
+			                          : (hl.line > 0 ? std::format("`{}`", hl.rtl_snippet) : std::format("*{}*", hl.rtl_snippet));
+			out << std::format("| {} | {} / {} | {:.2f} | {:.2f} | {} |\n",
+			                   loc, hl.comb_cells, hl.ff_cells,
 			                   hl.tog_per_cyc, hl.weighted_tog_per_cyc, rtl_col);
 			++shown;
 		}

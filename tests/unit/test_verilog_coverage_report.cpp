@@ -283,12 +283,12 @@ int main()
       "attributes": { "src": "src/tog_alu.sv:1.1-7.10" },
       "netnames": {
         "_00_": { "bits": [20] },
+        "in1": { "bits": [20], "attributes": { "src": "src/tog_alu.sv:4.3-4.24" } },
         "_01_": { "bits": [21] }
       },
       "cells": {
         "lut0": {
           "type": "$lut",
-          "attributes": { "src": "src/tog_alu.sv:4.3-4.24" },
           "port_directions": { "A": "input", "Y": "output" },
           "connections": { "A": [10], "Y": [20] }
         },
@@ -338,6 +338,7 @@ int main()
 		std::string gsum = verilog::verilog_coverage_report::format_gate_toggle_summary_markdown(gstats, 1, 2, 1, "LUT4/DFF", true);
 		assert(gsum.find("Gate-Level Switching Activity / Power Judgment (LUT4/DFF, 1/2 testbenches, 1 skipped due to internal probes)") != std::string::npos);
 		assert(gsum.find("1.80 weighted tog/cyc") != std::string::npos);
+		assert(gsum.find("system://verilog/gate_toggles.md") != std::string::npos);
 
 		std::string gdet = verilog::verilog_coverage_report::format_gate_toggle_detailed_markdown(gstats, 1, 2, 1, "LUT4/DFF");
 		assert(gdet.find("`src/tog_alu.sv:4`") != std::string::npos);
