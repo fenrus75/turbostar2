@@ -306,7 +306,8 @@ struct tb_compile_result {
 struct gate_synth_artifacts {
 	fs::path netlist_v;
 	fs::path synth_json;
-	std::vector<std::string> sim_rtl_sources; // gate_netlist.v + any preserved behavioral RAM .sv files
+	std::vector<std::string> sim_rtl_sources;      // gate_netlist.v + all non-dut_mod RTL files (siblings + BRAMs)
+	std::vector<std::string> always_include_files; // gate_netlist.v + preserved behavioral $mem_v2 .sv files
 	std::string synth_model_label;
 	std::string error;
 };
@@ -412,9 +413,11 @@ gate_synth_artifacts synthesize_gate_netlist_for_toggles(
 	}
 
 	art.sim_rtl_sources.push_back(art.netlist_v.string());
+	art.always_include_files.push_back(art.netlist_v.string());
 
 	// Post-process Yosys-generated gate_netlist.v:
-	// 1. Prepend lint_off directives for Yosys LUT shift-expression codegen (`16'hxxxx >> {a,b,c,d}`).
+	// 1. Prepend lint_off directives for Yosys LUT shift-expression codegen (`16'hxxxx >> {a,b,c,d}`)
+	//    and unconnected submodule output pins (`PINMISSING`).
 	// 2. Rewrite any deleted `$mem_v2` module `\mod$hier ` references back to `mod `.
 	{
 		std::ifstream vin(art.netlist_v, std::ios::binary);
@@ -441,16 +444,41 @@ gate_synth_artifacts synthesize_gate_netlist_for_toggles(
 		     << "/* verilator lint_off UNUSED */\n"
 		     << "/* verilator lint_off UNOPTFLAT */\n"
 		     << "/* verilator lint_off IMPLICIT */\n"
+		     << "/* verilator lint_off PINMISSING */\n"
 		     << vtext;
 		vout.close();
 
-		if (!needed_canon_mods.empty()) {
-			auto disc_mods = verilog::verilog_module_scanner::discover_modules_in_files(rtl_files);
-			std::set<std::string> added_files;
-			for (const auto &dm : disc_mods) {
-				if (needed_canon_mods.contains(dm.module_name) && added_files.insert(dm.source_file).second) {
-					art.sim_rtl_sources.push_back(dm.source_file);
-				}
+		// Include all non-dut_mod RTL files so both sibling modules instantiated by the testbench
+		// (e.g. `dipswitch` alongside `cpu`) and preserved behavioral `$mem_v2` modules
+		// (e.g. `regfile_mod`, `ram`) are available to Verilator without colliding with `dut_mod`.
+		auto disc_mods = verilog::verilog_module_scanner::discover_modules_in_files(rtl_files);
+		std::set<std::string> dut_files;
+		std::set<std::string> mem_files;
+		for (const auto &dm : disc_mods) {
+			fs::path cf = fs::weakly_canonical(dm.source_file, ec);
+			std::string cf_str = ec ? dm.source_file : cf.string();
+			ec.clear();
+			if (dm.module_name == dut_mod) {
+				dut_files.insert(cf_str);
+			}
+			if (needed_canon_mods.contains(dm.module_name)) {
+				mem_files.insert(cf_str);
+			}
+		}
+		std::set<std::string> added_sim;
+		std::set<std::string> added_always;
+		for (const auto &f : rtl_files) {
+			fs::path cf = fs::weakly_canonical(f, ec);
+			std::string cf_str = ec ? f : cf.string();
+			ec.clear();
+			if (dut_files.contains(cf_str)) {
+				continue;
+			}
+			if (added_sim.insert(cf_str).second) {
+				art.sim_rtl_sources.push_back(f);
+			}
+			if (mem_files.contains(cf_str) && added_always.insert(cf_str).second) {
+				art.always_include_files.push_back(f);
 			}
 		}
 	}
@@ -467,7 +495,8 @@ tb_compile_result compile_single_testbench(
 	const std::string &override_top_mod,
 	size_t plan_idx,
 	size_t build_jobs,
-	bool enable_coverage)
+	bool enable_coverage,
+	const std::vector<std::string> &always_include_files = {})
 {
 	tb_compile_result res;
 
@@ -492,6 +521,23 @@ tb_compile_result compile_single_testbench(
 	req.display_tb = plan.display_tb;
 	req.top_mod = top_mod;
 	req.all_sources = verilog::verilog_sim_build_cache::collect_tb_sources(plan.tb_file, rtl_files, formal_files);
+	if (!always_include_files.empty()) {
+		std::error_code ec;
+		std::set<std::string> present;
+		for (const auto &s : req.all_sources) {
+			fs::path cs = fs::weakly_canonical(s, ec);
+			present.insert(ec ? s : cs.string());
+			ec.clear();
+		}
+		for (const auto &extra : always_include_files) {
+			fs::path ce = fs::weakly_canonical(extra, ec);
+			std::string ce_str = ec ? extra : ce.string();
+			ec.clear();
+			if (present.insert(ce_str).second) {
+				req.all_sources.push_back(extra);
+			}
+		}
+	}
 	req.has_formal = !formal_files.empty();
 	req.enable_coverage = enable_coverage;
 	req.mdir = verilog::verilog_sim_build_cache::compute_mdir_path(
@@ -1501,7 +1547,7 @@ std::string verilog_simulate_tool::execute_with_handle(agentlib::tool_context &c
 			handle.set_progress(static_cast<int64_t>(i), static_cast<int64_t>(plans.size()),
 			                    std::format("Compiling {}", plans[i].display_tb));
 			compiled_plans[i] = compile_single_testbench(
-				root_path, project_root, effective_rtl_files, effective_formal_files, plans[i], single_override_top, i, build_jobs, instrument_verilator);
+				root_path, project_root, effective_rtl_files, effective_formal_files, plans[i], single_override_top, i, build_jobs, instrument_verilator, gate_art.always_include_files);
 			handle.set_progress(static_cast<int64_t>(i + 1), static_cast<int64_t>(plans.size()),
 			                    std::format("Compiled {}", plans[i].display_tb));
 		}
@@ -1517,7 +1563,7 @@ std::string verilog_simulate_tool::execute_with_handle(agentlib::tool_context &c
 						break;
 					}
 					compiled_plans[idx] = compile_single_testbench(
-						root_path, project_root, effective_rtl_files, effective_formal_files, plans[idx], single_override_top, idx, build_jobs, instrument_verilator);
+						root_path, project_root, effective_rtl_files, effective_formal_files, plans[idx], single_override_top, idx, build_jobs, instrument_verilator, gate_art.always_include_files);
 					size_t done = compiled_done.fetch_add(1, std::memory_order_relaxed) + 1;
 					handle.set_progress(static_cast<int64_t>(done), static_cast<int64_t>(plans.size()),
 					                    std::format("Compiled {}", plans[idx].display_tb));
