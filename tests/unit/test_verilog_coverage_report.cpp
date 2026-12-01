@@ -179,6 +179,87 @@ int main()
 		assert(detail.find("MISSED (0x)") != std::string::npos);
 	}
 
+	// 6. Toggle-activity parsing, bus aggregation, Yosys synth.json fanout weighting, and RTL snippet column
+	{
+		fs::path rtl_tog = tmp_root / "src" / "tog_alu.sv";
+		{
+			std::ofstream out(rtl_tog);
+			out << "module tog_alu(\n"
+			    << "  input  logic       clk,\n"
+			    << "  input  logic       rst,\n"
+			    << "  input  logic [3:0] in1,\n"
+			    << "  input  logic [3:0] addr\n"
+			    << ");\n"
+			    << "endmodule\n";
+		}
+		fs::path synth_dir = tmp_root / "synth_cache";
+		fs::create_directories(synth_dir);
+		{
+			// Synthetic Yosys JSON where in1 bit 0 drives 4 cell inputs (fanout = 4)
+			std::ofstream out(synth_dir / "compile_tog_alu_synth.json");
+			out << R"JSON({
+  "modules": {
+    "tog_alu": {
+      "netnames": {
+        "in1": { "bits": [10, 11, 12, 13] }
+      },
+      "cells": {
+        "c1": { "port_directions": {"A": "input"}, "connections": {"A": [10]} },
+        "c2": { "port_directions": {"A": "input"}, "connections": {"A": [10]} },
+        "c3": { "port_directions": {"A": "input"}, "connections": {"A": [10]} },
+        "c4": { "port_directions": {"A": "input"}, "connections": {"A": [10]} }
+      }
+    }
+  }
+})JSON";
+		}
+		fs::path dat_tog = tmp_root / "cov_tog.dat";
+		{
+			std::ofstream out(dat_tog, std::ios::binary);
+			out << "# SystemC::Coverage-3\n";
+			// clk: 100 rises + 100 falls = 200 toggles -> 100 cycles (excluded from hot signals)
+			out << "C '\x01" "f\x02" "src/tog_alu.sv\x01" "l\x02" "2\x01" "t\x02" "toggle\x01" "page\x02" "v_toggle/tog_alu\x01" "o\x02" "clk:0->1' 100\n";
+			out << "C '\x01" "f\x02" "src/tog_alu.sv\x01" "l\x02" "2\x01" "t\x02" "toggle\x01" "page\x02" "v_toggle/tog_alu\x01" "o\x02" "clk:1->0' 100\n";
+			// rst: excluded from hot signals
+			out << "C '\x01" "f\x02" "src/tog_alu.sv\x01" "l\x02" "3\x01" "t\x02" "toggle\x01" "page\x02" "v_toggle/tog_alu\x01" "o\x02" "rst:0->1' 1\n";
+			// in1[3:0]: uniform 50 toggles per bit (total 200, 2.0 tog/cyc, alpha=0.50, fanout=4 -> weighted=8.0)
+			for (int b = 0; b < 4; ++b) {
+				out << "C '\x01" "f\x02" "src/tog_alu.sv\x01" "l\x02" "4\x01" "t\x02" "toggle\x01" "page\x02" "v_toggle/tog_alu\x01" "o\x02" "in1[" << b << "]:0->1' 25\n";
+				out << "C '\x01" "f\x02" "src/tog_alu.sv\x01" "l\x02" "4\x01" "t\x02" "toggle\x01" "page\x02" "v_toggle/tog_alu\x01" "o\x02" "in1[" << b << "]:1->0' 25\n";
+			}
+			// addr[3:0]: LSB-heavy (bits 0,1 = 40 toggles each; bits 2,3 = 2 toggles each)
+			out << "C '\x01" "f\x02" "src/tog_alu.sv\x01" "l\x02" "5\x01" "t\x02" "toggle\x01" "page\x02" "v_toggle/tog_alu\x01" "o\x02" "addr[0]:0->1' 40\n";
+			out << "C '\x01" "f\x02" "src/tog_alu.sv\x01" "l\x02" "5\x01" "t\x02" "toggle\x01" "page\x02" "v_toggle/tog_alu\x01" "o\x02" "addr[1]:0->1' 40\n";
+			out << "C '\x01" "f\x02" "src/tog_alu.sv\x01" "l\x02" "5\x01" "t\x02" "toggle\x01" "page\x02" "v_toggle/tog_alu\x01" "o\x02" "addr[2]:0->1' 2\n";
+			out << "C '\x01" "f\x02" "src/tog_alu.sv\x01" "l\x02" "5\x01" "t\x02" "toggle\x01" "page\x02" "v_toggle/tog_alu\x01" "o\x02" "addr[3]:0->1' 2\n";
+		}
+
+		std::vector<std::string> tog_rtl = {rtl_tog.string()};
+		std::vector<fs::path> tog_dats = {dat_tog};
+		auto tstats = verilog::verilog_coverage_report::parse_and_merge_toggles(tmp_root, tog_rtl, tog_dats, synth_dir);
+		assert(tstats.size() == 1);
+		assert(tstats[0].module_name == "tog_alu");
+		assert(std::abs(tstats[0].cycles - 100.0) < 1e-6);
+		assert(tstats[0].has_synth_fanout);
+		assert(tstats[0].signals.size() == 2); // clk and rst excluded
+		assert(tstats[0].signals[0].signal_name == "in1");
+		assert(tstats[0].signals[0].fanout == 4);
+		assert(tstats[0].signals[0].hot_bits_profile == "4/4 uniform");
+		assert(tstats[0].signals[0].rtl_snippet == "input logic [3:0] in1,");
+		assert(tstats[0].signals[1].signal_name == "addr");
+		assert(tstats[0].signals[1].hot_bits_profile == "4/4 LSB-heavy");
+
+		std::string tsum = verilog::verilog_coverage_report::format_toggle_summary_markdown(tstats, 1, true);
+		assert(tsum.find("Switching Activity / Toggle Proxy") != std::string::npos);
+		assert(tsum.find("fanout-weighted via cached synth.json") != std::string::npos);
+		assert(tsum.find("system://verilog/toggles.md") != std::string::npos);
+
+		std::string tdet = verilog::verilog_coverage_report::format_toggle_detailed_markdown(tstats, 1);
+		assert(tdet.find("| Signal | Width | Avg α | Tog/cyc | Fanout | Weighted | Hot Bits | Decl | RTL |") != std::string::npos);
+		assert(tdet.find("`input logic [3:0] in1,`") != std::string::npos);
+		assert(tdet.find("4/4 LSB-heavy") != std::string::npos);
+	}
+
 	fs::remove_all(tmp_root);
 	std::cout << "test_verilog_coverage_report passed!\n";
 	return 0;

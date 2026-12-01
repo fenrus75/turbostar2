@@ -42,7 +42,8 @@ std::string verilog_project_settings_tool::execute(agentlib::tool_context &ctx)
 	                     !args_.sv_path.empty() ||
 	                     !args_.yosys_synth_args.empty() ||
 	                     !args_.nextpnr_args.empty() ||
-	                     !args_.sby_path.empty();
+	                     !args_.sby_path.empty() ||
+	                     !args_.toggle_info.empty();
 
 	if (is_set_action) {
 		if (!args_.target.empty()) cfg.target = args_.target;
@@ -55,6 +56,7 @@ std::string verilog_project_settings_tool::execute(agentlib::tool_context &ctx)
 		if (!args_.yosys_synth_args.empty()) cfg.yosys_synth_args = args_.yosys_synth_args;
 		if (!args_.nextpnr_args.empty()) cfg.nextpnr_args = args_.nextpnr_args;
 		if (!args_.sby_path.empty()) cfg.sby_path = args_.sby_path;
+		if (!args_.toggle_info.empty()) cfg.toggle_info = args_.toggle_info;
 
 		// Default PCF if not set and exactly one is present
 		if (cfg.pcf_file.empty() && pcfs.size() == 1) {

@@ -1278,6 +1278,14 @@ std::string verilog_simulate_tool::execute_with_handle(agentlib::tool_context &c
 		}
 	}
 
+	// Resolve toggle-activity reporting mode from turbostar.json ("always" | "coverage" [default] | "never")
+	verilog::fpga_target_config fpga_cfg;
+	std::string fpga_cfg_err;
+	verilog::fpga_project_settings::load_from_project(project_root, fpga_cfg, fpga_cfg_err);
+	const std::string &toggle_mode = fpga_cfg.toggle_info.empty() ? std::string("coverage") : fpga_cfg.toggle_info;
+	const bool want_toggles = (toggle_mode == "always") || (toggle_mode == "coverage" && args_.coverage);
+	const bool instrument_verilator = args_.coverage || want_toggles;
+
 	// Phase 1: Compile all planned testbenches in parallel within our allocated worker budget
 	size_t total_cores = handle.allocated_workers();
 	size_t num_workers = std::min(plans.size(), total_cores);
@@ -1294,7 +1302,7 @@ std::string verilog_simulate_tool::execute_with_handle(agentlib::tool_context &c
 			handle.set_progress(static_cast<int64_t>(i), static_cast<int64_t>(plans.size()),
 			                    std::format("Compiling {}", plans[i].display_tb));
 			compiled_plans[i] = compile_single_testbench(
-				root_path, project_root, rtl_files, formal_files, plans[i], single_override_top, i, build_jobs, args_.coverage);
+				root_path, project_root, rtl_files, formal_files, plans[i], single_override_top, i, build_jobs, instrument_verilator);
 			handle.set_progress(static_cast<int64_t>(i + 1), static_cast<int64_t>(plans.size()),
 			                    std::format("Compiled {}", plans[i].display_tb));
 		}
@@ -1310,7 +1318,7 @@ std::string verilog_simulate_tool::execute_with_handle(agentlib::tool_context &c
 						break;
 					}
 					compiled_plans[idx] = compile_single_testbench(
-						root_path, project_root, rtl_files, formal_files, plans[idx], single_override_top, idx, build_jobs, args_.coverage);
+						root_path, project_root, rtl_files, formal_files, plans[idx], single_override_top, idx, build_jobs, instrument_verilator);
 					size_t done = compiled_done.fetch_add(1, std::memory_order_relaxed) + 1;
 					handle.set_progress(static_cast<int64_t>(done), static_cast<int64_t>(plans.size()),
 					                    std::format("Compiled {}", plans[idx].display_tb));
@@ -1333,7 +1341,7 @@ std::string verilog_simulate_tool::execute_with_handle(agentlib::tool_context &c
 		handle.set_progress(static_cast<int64_t>(i), static_cast<int64_t>(plans.size()),
 		                    std::format("Simulating {}", plans[i].display_tb));
 		auto outcome = run_compiled_testbench(
-			ctx, root_path, project_root, rtl_files, plans[i], compiled_plans[i], args_.timeout_sec, args_.coverage,
+			ctx, root_path, project_root, rtl_files, plans[i], compiled_plans[i], args_.timeout_sec, instrument_verilator,
 			[&handle]() { return handle.is_cancelled(); });
 		if (outcome.suite_failed || outcome.compile_failed || outcome.timed_out || outcome.has_fatal) {
 			++fail_count;
@@ -1348,7 +1356,7 @@ std::string verilog_simulate_tool::execute_with_handle(agentlib::tool_context &c
 	}
 
 	std::string coverage_summary_md;
-	if (args_.coverage) {
+	if (instrument_verilator) {
 		std::vector<fs::path> dat_files;
 		for (const auto &o : outcomes) {
 			if (!o.cov_dat_path.empty()) {
@@ -1356,30 +1364,58 @@ std::string verilog_simulate_tool::execute_with_handle(agentlib::tool_context &c
 			}
 		}
 		if (!dat_files.empty()) {
-			auto cov_stats = verilog::verilog_coverage_report::parse_and_merge(root_path, rtl_files, dat_files);
-			auto formal_covers = verilog::verilog_coverage_report::parse_formal_coverpoints(root_path, formal_files, dat_files);
 			fs::path cov_tmp_dir(fs_utils::get_project_tmp_dir());
-			verilog::verilog_coverage_report::apply_and_save_deltas(cov_tmp_dir / "verilog_coverage_last.json", cov_stats);
-			std::string detailed_md = verilog::verilog_coverage_report::format_detailed_markdown(cov_stats, dat_files.size(), formal_covers);
-			verilog::verilog_coverage_report::write_report_file(cov_tmp_dir / "verilog_coverage.md", detailed_md);
-			// Also persist per-module coverage sidecars under system://verilog/design/<rel_dir>/<stem>.coverage.md
-			for (const auto &ms : cov_stats) {
-				std::vector<verilog::module_coverage_stats> single_stat{ms};
-				std::vector<verilog::formal_coverpoint> mod_covers;
-				for (const auto &fc : formal_covers) {
-					if (fc.module_name == ms.module_name) {
-						mod_covers.push_back(fc);
+			bool is_cli = verilog::fpga_project_settings::is_cli_mode();
+
+			if (args_.coverage) {
+				auto cov_stats = verilog::verilog_coverage_report::parse_and_merge(root_path, rtl_files, dat_files);
+				auto formal_covers = verilog::verilog_coverage_report::parse_formal_coverpoints(root_path, formal_files, dat_files);
+				verilog::verilog_coverage_report::apply_and_save_deltas(cov_tmp_dir / "verilog_coverage_last.json", cov_stats);
+				std::string detailed_md = verilog::verilog_coverage_report::format_detailed_markdown(cov_stats, dat_files.size(), formal_covers);
+				verilog::verilog_coverage_report::write_report_file(cov_tmp_dir / "verilog_coverage.md", detailed_md);
+				// Also persist per-module coverage sidecars under system://verilog/design/<rel_dir>/<stem>.coverage.md
+				for (const auto &ms : cov_stats) {
+					std::vector<verilog::module_coverage_stats> single_stat{ms};
+					std::vector<verilog::formal_coverpoint> mod_covers;
+					for (const auto &fc : formal_covers) {
+						if (fc.module_name == ms.module_name) {
+							mod_covers.push_back(fc);
+						}
+					}
+					std::string mod_cov_md = verilog::verilog_coverage_report::format_detailed_markdown(
+					    single_stat, dat_files.size(), mod_covers);
+					std::string src_f = ms.rel_file.empty() ? ms.module_name : ms.rel_file;
+					verilog::verilog_design_vfs::write_sidecar(root_path.string(), src_f, "coverage.md", mod_cov_md);
+				}
+				coverage_summary_md = verilog::verilog_coverage_report::format_summary_markdown(cov_stats, dat_files.size(), !is_cli, formal_covers);
+				if (is_cli && (args_.verbose || cov_stats.size() == 1)) {
+					coverage_summary_md += "\n" + detailed_md;
+				}
+			}
+
+			if (want_toggles) {
+				auto tog_stats = verilog::verilog_coverage_report::parse_and_merge_toggles(
+				    root_path, rtl_files, dat_files, cov_tmp_dir);
+				if (!tog_stats.empty()) {
+					std::string detailed_tog_md = verilog::verilog_coverage_report::format_toggle_detailed_markdown(
+					    tog_stats, dat_files.size());
+					verilog::verilog_coverage_report::write_report_file(cov_tmp_dir / "verilog_toggles.md", detailed_tog_md);
+					for (const auto &mt : tog_stats) {
+						std::vector<verilog::module_toggle_stats> single_tog{mt};
+						std::string mod_tog_md = verilog::verilog_coverage_report::format_toggle_detailed_markdown(
+						    single_tog, dat_files.size());
+						std::string src_f = mt.rel_file.empty() ? mt.module_name : mt.rel_file;
+						verilog::verilog_design_vfs::write_sidecar(root_path.string(), src_f, "toggles.md", mod_tog_md);
+					}
+					if (!coverage_summary_md.empty()) {
+						coverage_summary_md += "\n";
+					}
+					coverage_summary_md += verilog::verilog_coverage_report::format_toggle_summary_markdown(
+					    tog_stats, dat_files.size(), !is_cli);
+					if (is_cli && (args_.verbose || tog_stats.size() == 1)) {
+						coverage_summary_md += "\n" + detailed_tog_md;
 					}
 				}
-				std::string mod_cov_md = verilog::verilog_coverage_report::format_detailed_markdown(
-				    single_stat, dat_files.size(), mod_covers);
-				std::string src_f = ms.rel_file.empty() ? ms.module_name : ms.rel_file;
-				verilog::verilog_design_vfs::write_sidecar(root_path.string(), src_f, "coverage.md", mod_cov_md);
-			}
-			bool is_cli = verilog::fpga_project_settings::is_cli_mode();
-			coverage_summary_md = verilog::verilog_coverage_report::format_summary_markdown(cov_stats, dat_files.size(), !is_cli, formal_covers);
-			if (is_cli && (args_.verbose || cov_stats.size() == 1)) {
-				coverage_summary_md += "\n" + detailed_md;
 			}
 		}
 	}

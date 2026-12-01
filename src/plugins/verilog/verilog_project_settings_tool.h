@@ -18,6 +18,7 @@ struct verilog_project_settings_args {
 	std::string yosys_synth_args;
 	std::string nextpnr_args;
 	std::string sby_path;
+	std::string toggle_info; // "", "always", "coverage", or "never"
 };
 
 class verilog_project_settings_tool : public agentlib::llm_tool_action

@@ -620,6 +620,7 @@ system_vfs_provider::system_vfs_provider()
 	register_description("project/build_output.log", "Read for full raw build log output from the last compilation.");
 	register_description("verilog", "Directory containing Verilog simulation and RTL coverage reports.");
 	register_description("verilog/coverage.md", "Read for detailed per-module uncovered RTL line ranges, source snippets, and untoggled ports from the last verilog_simulate(coverage=true) run (supports ?search=<module>).");
+	register_description("verilog/toggles.md", "Read for detailed per-module and per-signal switching-activity / toggle-rate reports (power proxy with RTL snippets and cached synth.json fanout weights).");
 	register_description("verilog/synthesis.log", "Read for the full raw Verilator lint, Yosys synthesis, and nextpnr place-and-route output log from the last verilog_compile run.");
 
 	// 9. Dynamic Generator: system://project/build_output.log
@@ -649,6 +650,18 @@ system_vfs_provider::system_vfs_provider()
 		std::ifstream in(cov_path, std::ios::binary);
 		if (!in.is_open()) {
 			return "(No Verilog coverage report recorded yet. Run verilog_simulate with coverage=true.)\n";
+		}
+		std::ostringstream ss;
+		ss << in.rdbuf();
+		return ss.str();
+	});
+
+	// Dynamic Generator: system://verilog/toggles.md
+	register_generator("verilog/toggles.md", [](const std::string &) -> std::string {
+		std::filesystem::path tog_path = std::filesystem::path(fs_utils::get_project_tmp_dir()) / "verilog_toggles.md";
+		std::ifstream in(tog_path, std::ios::binary);
+		if (!in.is_open()) {
+			return "(No Verilog toggle-activity report recorded yet. Run verilog_simulate with coverage=true, or set toggle_info='always' in turbostar.json.)\n";
 		}
 		std::ostringstream ss;
 		ss << in.rdbuf();

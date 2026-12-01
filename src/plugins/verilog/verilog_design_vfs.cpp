@@ -134,7 +134,7 @@ struct sidecar_freshness {
 // to recover the project-relative RTL stem (e.g. `src/alu_mod`).
 std::string strip_sidecar_suffix(std::string_view safe_sub)
 {
-	for (std::string_view suf : {".formal.md", ".mutation.md", ".coverage.md", ".synthesis.log"}) {
+	for (std::string_view suf : {".formal.md", ".mutation.md", ".coverage.md", ".toggles.md", ".synthesis.log"}) {
 		if (safe_sub.ends_with(suf) && safe_sub.size() > suf.size()) {
 			return std::string(safe_sub.substr(0, safe_sub.size() - suf.size()));
 		}
@@ -1283,6 +1283,7 @@ void verilog_design_vfs::register_vfs_subtree()
 							if (rel_s.ends_with(".formal.md")) desc = "Per-module SymbiYosys formal verification report";
 							else if (rel_s.ends_with(".mutation.md")) desc = "Per-module formal/sim mutation coverage report";
 							else if (rel_s.ends_with(".coverage.md")) desc = "Per-module Verilator line/port coverage report";
+							else if (rel_s.ends_with(".toggles.md")) desc = "Per-module RTL switching-activity / toggle-rate report";
 							else if (rel_s.ends_with(".synthesis.log")) desc = "Per-module Verilator/Yosys/nextpnr synthesis log";
 							std::string tag = format_freshness_tag(fresh);
 							if (fresh.is_stale) {

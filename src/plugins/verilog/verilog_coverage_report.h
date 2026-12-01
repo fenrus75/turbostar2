@@ -42,6 +42,34 @@ struct module_coverage_stats {
 	std::vector<untoggled_port_info> untoggled_ports;
 };
 
+struct signal_toggle_stats {
+	std::string signal_name;          // Bus base name (e.g. "in1", "state", "addr")
+	int decl_line{0};                 // Declaration line in rel_file
+	size_t width{1};                  // Number of instrumented bits
+	size_t active_bits{0};            // Bits with >= 1 toggle
+	uint64_t total_toggles{0};        // Sum of (0->1 + 1->0) across all bits
+	double avg_alpha{0.0};            // total_toggles / (width * cycles) [toggles/bit/cycle]
+	double toggles_per_cycle{0.0};    // total_toggles / cycles
+	size_t fanout{1};                 // Synthesized net fanout (from cached Yosys synth.json, or 1)
+	bool fanout_from_synth{false};    // True if fanout came from cached Yosys synth.json
+	double weighted_tog_per_cyc{0.0}; // toggles_per_cycle * fanout
+	std::string hot_bits_profile;     // e.g. "16/16 uniform", "16/16 LSB-heavy", "1-bit"
+	std::string rtl_snippet;          // Whitespace-stripped RTL source line at decl_line
+};
+
+struct module_toggle_stats {
+	std::string module_name;
+	std::string rel_file;
+	double cycles{0.0};               // Estimated clock cycles for this module (clk_toggles / 2)
+	double total_tog_per_cyc{0.0};
+	double weighted_tog_per_cyc{0.0};
+	double power_share_pct{0.0};      // % of total weighted_tog_per_cyc across all modules
+	double avg_alpha{0.0};            // Average toggles/bit/cycle across non-clk/rst signals
+	size_t total_bits{0};
+	bool has_synth_fanout{false};
+	std::vector<signal_toggle_stats> signals; // Sorted by weighted_tog_per_cyc desc
+};
+
 /**
  * @brief Parses and merges Verilator coverage.dat files across multiple testbenches,
  * filters to RTL files only, computes per-module line coverage and port toggle gaps,
@@ -83,6 +111,26 @@ public:
 
 	// Persist the detailed report to <project_tmp>/verilog_coverage.md so system://verilog/coverage.md serves it.
 	static bool write_report_file(const std::filesystem::path &report_path, std::string_view markdown);
+
+	// Parse and merge per-bit toggle counts across Verilator .dat files, aggregate into bus-level
+	// switching activity, normalize by clock cycles, and lazily weight by cached Yosys synth.json fanouts.
+	static std::vector<module_toggle_stats> parse_and_merge_toggles(
+		const std::filesystem::path &project_root,
+		std::span<const std::string> rtl_files,
+		std::span<const std::filesystem::path> dat_files,
+		const std::filesystem::path &synth_cache_dir = {});
+
+	// Format compact per-module switching-activity summary table sorted by Power Share descending.
+	static std::string format_toggle_summary_markdown(
+		std::span<const module_toggle_stats> stats,
+		size_t merged_tb_count,
+		bool include_vfs_pointer);
+
+	// Format detailed per-signal bus-aggregated switching-activity report (with stripped RTL snippet column)
+	// for system://verilog/toggles.md and per-module system://verilog/design/<dir>/<mod>.toggles.md.
+	static std::string format_toggle_detailed_markdown(
+		std::span<const module_toggle_stats> stats,
+		size_t merged_tb_count);
 };
 
 } // namespace verilog

@@ -256,6 +256,11 @@ bool fpga_project_settings::load_from_project(std::string_view project_root, fpg
 	out_cfg.yosys_synth_args = fpga.value("yosys_synth_args", "");
 	out_cfg.nextpnr_args = fpga.value("nextpnr_args", "");
 	out_cfg.sby_path = fpga.value("sby_path", "");
+	std::string ti = fpga.value("toggle_info", "coverage");
+	if (ti != "always" && ti != "coverage" && ti != "never") {
+		ti = "coverage";
+	}
+	out_cfg.toggle_info = std::move(ti);
 	return true;
 }
 
@@ -300,6 +305,11 @@ bool fpga_project_settings::save_to_project(std::string_view project_root, const
 	if (!cfg.yosys_synth_args.empty()) fpga_obj["yosys_synth_args"] = cfg.yosys_synth_args;
 	if (!cfg.nextpnr_args.empty()) fpga_obj["nextpnr_args"] = cfg.nextpnr_args;
 	if (!cfg.sby_path.empty()) fpga_obj["sby_path"] = cfg.sby_path;
+	if (!cfg.toggle_info.empty() && cfg.toggle_info != "coverage") {
+		fpga_obj["toggle_info"] = cfg.toggle_info;
+	} else if (fpga_obj.contains("toggle_info")) {
+		fpga_obj["toggle_info"] = "coverage";
+	}
 
 	j["fpga"] = fpga_obj;
 
@@ -354,6 +364,8 @@ std::string fpga_project_settings::format_summary(const fpga_target_config &cfg,
 	if (!cfg.sby_path.empty()) {
 		md += std::format("- **SymbiYosys Path (`sby_path`)**: `{}`\n", cfg.sby_path);
 	}
+	md += std::format("- **Toggle Activity Reporting (`toggle_info`)**: `{}`\n",
+	                  cfg.toggle_info.empty() ? "coverage" : cfg.toggle_info);
 
 	md += "\n### System EDA Environment\n";
 	md += std::format("- **Yosys**: {}\n", tools.yosys_path.empty() ? "*Not found*" : std::format("`{}`", tools.yosys_path));

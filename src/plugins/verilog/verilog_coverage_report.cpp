@@ -667,4 +667,546 @@ bool verilog_coverage_report::write_report_file(const fs::path &report_path, std
 	return out.good();
 }
 
+namespace
+{
+
+std::string to_lower_ascii(std::string_view sv)
+{
+	std::string out(sv);
+	for (char &c : out) {
+		if (c >= 'A' && c <= 'Z') {
+			c = static_cast<char>(c - 'A' + 'a');
+		}
+	}
+	return out;
+}
+
+bool is_clock_signal_name(std::string_view name)
+{
+	std::string low = to_lower_ascii(name);
+	return low == "clk" || low == "clock" || low == "i_clk" || low == "clk_i" ||
+	       low == "sys_clk" || low == "clk_in" || low == "aclk" || low == "pclk" ||
+	       low.starts_with("clk_") || low.ends_with("_clk");
+}
+
+bool is_reset_signal_name(std::string_view name)
+{
+	std::string low = to_lower_ascii(name);
+	return low == "rst" || low == "rst_n" || low == "reset" || low == "reset_n" ||
+	       low == "i_rst" || low == "rst_i" || low == "i_rst_n" || low == "rst_ni" ||
+	       low == "areset" || low == "areset_n" || low == "sreset" || low == "sreset_n" ||
+	       low == "rstn" || low == "resetn";
+}
+
+// Escape pipe characters and collapse consecutive whitespace for compact Markdown table cells.
+std::string format_rtl_table_cell(std::string_view raw)
+{
+	std::string trimmed = trim_sv_line(raw);
+	std::string out;
+	out.reserve(trimmed.size());
+	bool prev_ws = false;
+	for (char c : trimmed) {
+		if (c == ' ' || c == '\t') {
+			if (!prev_ws) {
+				out.push_back(' ');
+				prev_ws = true;
+			}
+		} else if (c == '|') {
+			out += "\\|";
+			prev_ws = false;
+		} else if (c == '`') {
+			out.push_back('\'');
+			prev_ws = false;
+		} else {
+			out.push_back(c);
+			prev_ws = false;
+		}
+	}
+	constexpr size_t kMaxCellLen = 72;
+	if (out.size() > kMaxCellLen) {
+		out.resize(kMaxCellLen - 3);
+		out += "...";
+	}
+	return out;
+}
+
+// Extract synthesized net fanouts (module_name -> (signal_name -> max_bit_fanout)) from a Yosys JSON netlist.
+void load_fanouts_from_yosys_json(const fs::path &json_path,
+                                  std::map<std::string, std::map<std::string, size_t>> &out_fanouts)
+{
+	std::ifstream in(json_path, std::ios::binary);
+	if (!in.is_open()) {
+		return;
+	}
+	nlohmann::json j;
+	try {
+		in >> j;
+	} catch (...) {
+		return;
+	}
+	if (!j.is_object() || !j.contains("modules") || !j["modules"].is_object()) {
+		return;
+	}
+	for (const auto &[mod_name, mod_obj] : j["modules"].items()) {
+		if (!mod_obj.is_object()) {
+			continue;
+		}
+		// Count how many cell input pins connect to each integer net bit ID
+		std::map<int, size_t> bit_sinks;
+		if (mod_obj.contains("cells") && mod_obj["cells"].is_object()) {
+			for (const auto &[_, cell_obj] : mod_obj["cells"].items()) {
+				if (!cell_obj.is_object() || !cell_obj.contains("connections") || !cell_obj["connections"].is_object()) {
+					continue;
+				}
+				const auto *dirs = (cell_obj.contains("port_directions") && cell_obj["port_directions"].is_object())
+				                       ? &cell_obj["port_directions"]
+				                       : nullptr;
+				for (const auto &[pname, bits_arr] : cell_obj["connections"].items()) {
+					if (!bits_arr.is_array()) {
+						continue;
+					}
+					if (dirs != nullptr && dirs->contains(pname) && (*dirs)[pname].is_string()) {
+						std::string dir = (*dirs)[pname].get<std::string>();
+						if (dir != "input" && dir != "inout") {
+							continue;
+						}
+					}
+					for (const auto &b : bits_arr) {
+						if (b.is_number_integer()) {
+							bit_sinks[b.get<int>()] += 1;
+						}
+					}
+				}
+			}
+		}
+		if (!mod_obj.contains("netnames") || !mod_obj["netnames"].is_object()) {
+			continue;
+		}
+		auto &mod_map = out_fanouts[mod_name];
+		for (const auto &[net_name, net_obj] : mod_obj["netnames"].items()) {
+			if (!net_obj.is_object() || !net_obj.contains("bits") || !net_obj["bits"].is_array()) {
+				continue;
+			}
+			// Skip internal Yosys synthetic nets
+			if (net_name.starts_with('$') || net_name.starts_with('_')) {
+				continue;
+			}
+			size_t max_fo = 0;
+			for (const auto &b : net_obj["bits"]) {
+				if (b.is_number_integer()) {
+					if (auto it = bit_sinks.find(b.get<int>()); it != bit_sinks.end()) {
+						max_fo = std::max(max_fo, it->second);
+					}
+				}
+			}
+			if (max_fo > 0) {
+				auto &cur = mod_map[net_name];
+				cur = std::max(cur, max_fo);
+			}
+		}
+	}
+}
+
+std::string classify_hot_bits(const std::map<int, uint64_t> &bit_toggles, size_t width, size_t active_bits)
+{
+	if (width <= 1) {
+		return (active_bits > 0) ? "1-bit" : "static";
+	}
+	if (active_bits == 0) {
+		return std::format("0/{} static", width);
+	}
+	if (width < 4) {
+		return std::format("{}/{} active", active_bits, width);
+	}
+	// Compare average toggles in lower half vs. upper half of bit indices
+	std::vector<uint64_t> ordered;
+	ordered.reserve(bit_toggles.size());
+	for (const auto &[_, cnt] : bit_toggles) {
+		ordered.push_back(cnt);
+	}
+	size_t half = ordered.size() / 2;
+	double low_sum = 0.0;
+	double high_sum = 0.0;
+	for (size_t i = 0; i < half; ++i) {
+		low_sum += static_cast<double>(ordered[i]);
+	}
+	for (size_t i = half; i < ordered.size(); ++i) {
+		high_sum += static_cast<double>(ordered[i]);
+	}
+	double low_avg = (half > 0) ? (low_sum / static_cast<double>(half)) : 0.0;
+	double high_avg = (ordered.size() > half) ? (high_sum / static_cast<double>(ordered.size() - half)) : 0.0;
+	if (low_avg > 3.0 * std::max(high_avg, 1e-9)) {
+		return std::format("{}/{} LSB-heavy", active_bits, width);
+	}
+	if (high_avg > 3.0 * std::max(low_avg, 1e-9)) {
+		return std::format("{}/{} MSB-heavy", active_bits, width);
+	}
+	if (active_bits == width) {
+		return std::format("{}/{} uniform", active_bits, width);
+	}
+	return std::format("{}/{} active", active_bits, width);
+}
+
+} // namespace
+
+std::vector<module_toggle_stats> verilog_coverage_report::parse_and_merge_toggles(
+	const fs::path &project_root,
+	std::span<const std::string> rtl_files,
+	std::span<const fs::path> dat_files,
+	const fs::path &synth_cache_dir)
+{
+	std::error_code ec;
+	fs::path canon_root = fs::weakly_canonical(project_root, ec);
+	if (ec) {
+		canon_root = project_root;
+	}
+
+	std::map<std::string, std::string> rtl_by_rel;
+	std::map<std::string, std::string> rtl_by_canon;
+	std::map<std::string, std::string> rtl_by_base;
+	for (const auto &rf : rtl_files) {
+		fs::path p(rf);
+		fs::path canon_p = fs::weakly_canonical(p.is_absolute() ? p : (canon_root / p), ec);
+		ec.clear();
+		fs::path rel_p = fs::relative(canon_p, canon_root, ec);
+		ec.clear();
+		std::string rel_str = rel_p.empty() ? p.generic_string() : rel_p.generic_string();
+		rtl_by_rel[rel_str] = canon_p.string();
+		rtl_by_canon[canon_p.string()] = rel_str;
+		rtl_by_base[p.filename().string()] = rel_str;
+	}
+
+	auto resolve_rtl_rel = [&](std::string_view dat_file) -> std::string {
+		if (dat_file.empty()) return "";
+		fs::path p(dat_file);
+		std::string gen = p.generic_string();
+		if (rtl_by_rel.contains(gen)) return gen;
+		fs::path canon_p = fs::weakly_canonical(p.is_absolute() ? p : (canon_root / p), ec);
+		ec.clear();
+		if (auto it = rtl_by_canon.find(canon_p.string()); it != rtl_by_canon.end()) {
+			return it->second;
+		}
+		fs::path rel_p = fs::relative(canon_p, canon_root, ec);
+		ec.clear();
+		std::string rel_str = rel_p.generic_string();
+		if (rtl_by_rel.contains(rel_str)) return rel_str;
+		if (auto it = rtl_by_base.find(p.filename().string()); it != rtl_by_base.end()) {
+			if (gen.find("tb/") == std::string::npos && gen.find("formal/") == std::string::npos) {
+				return it->second;
+			}
+		}
+		return "";
+	};
+
+	// Lazily load cached Yosys synth.json fanouts if available (zero Yosys invocations during sim)
+	std::map<std::string, std::map<std::string, size_t>> synth_fanouts;
+	if (!synth_cache_dir.empty() && fs::is_directory(synth_cache_dir, ec)) {
+		ec.clear();
+		fs::path pnr_json = synth_cache_dir / "pnr_synth.json";
+		if (fs::is_regular_file(pnr_json, ec)) {
+			load_fanouts_from_yosys_json(pnr_json, synth_fanouts);
+		}
+		ec.clear();
+		for (const auto &entry : fs::directory_iterator(synth_cache_dir, ec)) {
+			if (!entry.is_regular_file()) continue;
+			std::string fname = entry.path().filename().string();
+			if (fname.starts_with("compile_") && fname.ends_with("_synth.json")) {
+				load_fanouts_from_yosys_json(entry.path(), synth_fanouts);
+			}
+		}
+	}
+
+	struct sig_accum {
+		int decl_line{0};
+		// bit_index -> total toggles (0->1 + 1->0)
+		std::map<int, uint64_t> bit_toggles;
+	};
+	struct mod_accum {
+		std::string rel_file;
+		std::map<std::string, sig_accum> signals;
+		uint64_t max_clk_toggles{0};
+	};
+	std::map<std::string, mod_accum> by_mod;
+	uint64_t global_max_clk_toggles = 0;
+
+	for (const auto &dat_path : dat_files) {
+		std::ifstream in(dat_path, std::ios::binary);
+		if (!in.is_open()) {
+			continue;
+		}
+		std::string line;
+		while (std::getline(in, line)) {
+			if (line.size() < 5 || line[0] != 'C' || line[1] != ' ') {
+				continue;
+			}
+			size_t q1 = line.find('\'');
+			if (q1 == std::string::npos) continue;
+			size_t q2 = line.find('\'', q1 + 1);
+			if (q2 == std::string::npos) continue;
+
+			std::string_view key_sv(line.data() + q1 + 1, q2 - q1 - 1);
+			std::string_view rest(line.data() + q2 + 1, line.size() - q2 - 1);
+			while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t')) {
+				rest.remove_prefix(1);
+			}
+			uint64_t count = 0;
+			try {
+				count = std::stoull(std::string(rest));
+			} catch (...) {
+				continue;
+			}
+
+			std::string_view f_file, f_line, f_type, f_page, f_obj;
+			size_t pos = 0;
+			while (pos < key_sv.size()) {
+				size_t soh = key_sv.find('\x01', pos);
+				if (soh == std::string_view::npos) break;
+				size_t stx = key_sv.find('\x02', soh + 1);
+				if (stx == std::string_view::npos) break;
+				size_t next_soh = key_sv.find('\x01', stx + 1);
+				std::string_view k = key_sv.substr(soh + 1, stx - soh - 1);
+				std::string_view v = (next_soh == std::string_view::npos)
+				                         ? key_sv.substr(stx + 1)
+				                         : key_sv.substr(stx + 1, next_soh - stx - 1);
+				if (k == "f") f_file = v;
+				else if (k == "l") f_line = v;
+				else if (k == "t") f_type = v;
+				else if (k == "page") f_page = v;
+				else if (k == "o") f_obj = v;
+				pos = (next_soh == std::string_view::npos) ? key_sv.size() : next_soh;
+			}
+
+			const bool is_toggle = (f_type == "toggle") || (f_type.empty() && f_page.starts_with("v_toggle/"));
+			if (!is_toggle || f_obj.empty()) {
+				continue;
+			}
+
+			std::string rel_file = resolve_rtl_rel(f_file);
+			if (rel_file.empty()) {
+				continue;
+			}
+
+			std::string mod_name;
+			if (size_t sl = f_page.find('/'); sl != std::string_view::npos && sl + 1 < f_page.size()) {
+				mod_name = std::string(f_page.substr(sl + 1));
+			}
+			if (mod_name.empty()) {
+				mod_name = fs::path(rel_file).stem().string();
+			}
+
+			// Strip :0->1 / :1->0 direction suffix and extract optional [bit] index
+			bool has_dir = f_obj.ends_with(":0->1") || f_obj.ends_with(":1->0");
+			std::string_view sig_part = has_dir ? f_obj.substr(0, f_obj.size() - 5) : f_obj;
+			int bit_idx = 0;
+			if (size_t br = sig_part.find('['); br != std::string_view::npos) {
+				size_t rb = sig_part.find(']', br + 1);
+				if (rb != std::string_view::npos && rb > br + 1) {
+					try {
+						bit_idx = std::stoi(std::string(sig_part.substr(br + 1, rb - br - 1)));
+					} catch (...) {
+						bit_idx = 0;
+					}
+				}
+				sig_part = sig_part.substr(0, br);
+			}
+			if (sig_part.empty()) {
+				continue;
+			}
+
+			auto &macc = by_mod[mod_name];
+			if (macc.rel_file.empty()) {
+				macc.rel_file = rel_file;
+			}
+			auto &sacc = macc.signals[std::string(sig_part)];
+			if (sacc.decl_line == 0 && !f_line.empty()) {
+				try {
+					sacc.decl_line = std::stoi(std::string(f_line));
+				} catch (...) {}
+			}
+			sacc.bit_toggles[bit_idx] += count;
+
+			if (is_clock_signal_name(sig_part)) {
+				macc.max_clk_toggles = std::max(macc.max_clk_toggles, sacc.bit_toggles[bit_idx]);
+				global_max_clk_toggles = std::max(global_max_clk_toggles, macc.max_clk_toggles);
+			}
+		}
+	}
+
+	std::vector<module_toggle_stats> results;
+	double grand_weighted_tog_per_cyc = 0.0;
+
+	for (const auto &[mname, macc] : by_mod) {
+		module_toggle_stats mst;
+		mst.module_name = mname;
+		mst.rel_file = macc.rel_file;
+		uint64_t eff_clk_tog = (macc.max_clk_toggles >= 2) ? macc.max_clk_toggles : global_max_clk_toggles;
+		mst.cycles = (eff_clk_tog >= 2) ? (static_cast<double>(eff_clk_tog) / 2.0) : 1.0;
+
+		const auto *mod_fo_map = synth_fanouts.contains(mname) ? &synth_fanouts.at(mname) : nullptr;
+		fs::path full_path = canon_root / macc.rel_file;
+
+		uint64_t mod_total_toggles = 0;
+		for (const auto &[sname, sacc] : macc.signals) {
+			if (is_clock_signal_name(sname) || is_reset_signal_name(sname)) {
+				continue;
+			}
+			signal_toggle_stats sst;
+			sst.signal_name = sname;
+			sst.decl_line = sacc.decl_line;
+			sst.width = std::max<size_t>(1, sacc.bit_toggles.size());
+			for (const auto &[_, cnt] : sacc.bit_toggles) {
+				sst.total_toggles += cnt;
+				if (cnt > 0) {
+					++sst.active_bits;
+				}
+			}
+			sst.toggles_per_cycle = static_cast<double>(sst.total_toggles) / mst.cycles;
+			sst.avg_alpha = sst.toggles_per_cycle / static_cast<double>(sst.width);
+			if (mod_fo_map != nullptr) {
+				if (auto fit = mod_fo_map->find(sname); fit != mod_fo_map->end() && fit->second > 0) {
+					sst.fanout = fit->second;
+					sst.fanout_from_synth = true;
+					mst.has_synth_fanout = true;
+				}
+			}
+			sst.weighted_tog_per_cyc = sst.toggles_per_cycle * static_cast<double>(sst.fanout);
+			sst.hot_bits_profile = classify_hot_bits(sacc.bit_toggles, sst.width, sst.active_bits);
+			if (sst.decl_line > 0) {
+				sst.rtl_snippet = format_rtl_table_cell(build_range_snippet(full_path, sst.decl_line, sst.decl_line));
+			}
+
+			mod_total_toggles += sst.total_toggles;
+			mst.total_bits += sst.width;
+			mst.total_tog_per_cyc += sst.toggles_per_cycle;
+			mst.weighted_tog_per_cyc += sst.weighted_tog_per_cyc;
+			mst.signals.push_back(std::move(sst));
+		}
+
+		if (mst.signals.empty()) {
+			continue;
+		}
+		if (mst.total_bits > 0) {
+			mst.avg_alpha = (static_cast<double>(mod_total_toggles) / mst.cycles) / static_cast<double>(mst.total_bits);
+		}
+		std::sort(mst.signals.begin(), mst.signals.end(), [](const signal_toggle_stats &a, const signal_toggle_stats &b) {
+			if (std::abs(a.weighted_tog_per_cyc - b.weighted_tog_per_cyc) > 1e-9) {
+				return a.weighted_tog_per_cyc > b.weighted_tog_per_cyc;
+			}
+			return a.signal_name < b.signal_name;
+		});
+		grand_weighted_tog_per_cyc += mst.weighted_tog_per_cyc;
+		results.push_back(std::move(mst));
+	}
+
+	for (auto &mst : results) {
+		mst.power_share_pct = (grand_weighted_tog_per_cyc > 1e-9)
+		                          ? (100.0 * mst.weighted_tog_per_cyc / grand_weighted_tog_per_cyc)
+		                          : 0.0;
+	}
+	std::sort(results.begin(), results.end(), [](const module_toggle_stats &a, const module_toggle_stats &b) {
+		if (std::abs(a.weighted_tog_per_cyc - b.weighted_tog_per_cyc) > 1e-9) {
+			return a.weighted_tog_per_cyc > b.weighted_tog_per_cyc;
+		}
+		return a.module_name < b.module_name;
+	});
+	return results;
+}
+
+std::string verilog_coverage_report::format_toggle_summary_markdown(
+	std::span<const module_toggle_stats> stats,
+	size_t merged_tb_count,
+	bool include_vfs_pointer)
+{
+	if (stats.empty()) {
+		return "";
+	}
+	bool any_synth_fo = false;
+	for (const auto &st : stats) {
+		if (st.has_synth_fanout) {
+			any_synth_fo = true;
+			break;
+		}
+	}
+
+	std::ostringstream out;
+	out << std::format("## Switching Activity / Toggle Proxy ({} testbench{}, zero-delay{})\n\n",
+	                   merged_tb_count, merged_tb_count == 1 ? "" : "es",
+	                   any_synth_fo ? ", fanout-weighted via cached synth.json" : ", unweighted — run verilog_compile first for fanout weights");
+	out << "| Module | Share | Weighted Tog/cyc | Avg Activity (α) | Cycles | Top Hot Signal |\n";
+	out << "|--------|------:|-----------------:|-----------------:|-------:|----------------|\n";
+
+	constexpr size_t kMaxInlineRows = 8;
+	size_t shown = 0;
+	for (const auto &st : stats) {
+		if (shown >= kMaxInlineRows && st.power_share_pct < 5.0) {
+			break;
+		}
+		std::string top_sig = "-";
+		if (!st.signals.empty() && st.signals.front().total_toggles > 0) {
+			const auto &hs = st.signals.front();
+			top_sig = hs.fanout_from_synth
+			              ? std::format("`{}` [{}b] (α={:.2f}, fo={})", hs.signal_name, hs.width, hs.avg_alpha, hs.fanout)
+			              : std::format("`{}` [{}b] (α={:.2f})", hs.signal_name, hs.width, hs.avg_alpha);
+		}
+		out << std::format("| `{}` | {:.1f}% | {:.2f} | {:.2f} | {:.0f} | {} |\n",
+		                   st.module_name, st.power_share_pct, st.weighted_tog_per_cyc, st.avg_alpha, st.cycles, top_sig);
+		++shown;
+	}
+	if (stats.size() > shown) {
+		out << std::format("\n*({} lower-share module{} omitted; see full report for all modules)*\n",
+		                   stats.size() - shown, (stats.size() - shown) == 1 ? "" : "s");
+	}
+	if (include_vfs_pointer) {
+		out << "\n> [!TIP] Full per-signal toggle breakdown (with RTL lines & bit profiles): `fs_read_lines(path=\"system://verilog/toggles.md\")` (or per-module `system://verilog/design/<dir>/<module>.toggles.md`).\n";
+	}
+	return out.str();
+}
+
+std::string verilog_coverage_report::format_toggle_detailed_markdown(
+	std::span<const module_toggle_stats> stats,
+	size_t merged_tb_count)
+{
+	std::ostringstream out;
+	out << std::format("# Verilog Switching Activity / Toggle Report ({} testbench{})\n\n",
+	                   merged_tb_count, merged_tb_count == 1 ? "" : "es");
+	out << "> [!NOTE] Zero-delay RTL switching-activity proxy (excludes combinational glitches; clocks/resets excluded from hot-signal ranking). "
+	       "High **Share** + high **Avg α** signals are prime candidates for operand isolation or clock-enable / valid-bit gating.\n\n";
+
+	if (stats.empty()) {
+		out << "_No RTL toggle activity recorded._\n";
+		return out.str();
+	}
+
+	for (const auto &st : stats) {
+		out << std::format("## `{}` (`{}`) — Share: {:.1f}% | Weighted: {:.2f} tog/cyc | Avg α: {:.2f} | Cycles: {:.0f}\n\n",
+		                   st.module_name, st.rel_file, st.power_share_pct, st.weighted_tog_per_cyc, st.avg_alpha, st.cycles);
+		if (!st.has_synth_fanout) {
+			out << "*Fanout weights unavailable (unweighted, fanout=1) — run `verilog_compile` first to populate cached `synth.json` fanouts.*\n\n";
+		}
+		out << "| Signal | Width | Avg α | Tog/cyc | Fanout | Weighted | Hot Bits | Decl | RTL |\n";
+		out << "|--------|------:|------:|--------:|-------:|---------:|----------|------|-----|\n";
+		constexpr size_t kMaxSignalsPerModule = 40;
+		size_t shown = 0;
+		for (const auto &sig : st.signals) {
+			if (shown >= kMaxSignalsPerModule) {
+				break;
+			}
+			std::string decl = (sig.decl_line > 0)
+			                       ? std::format("`{}:{}`", st.rel_file, sig.decl_line)
+			                       : std::format("`{}`", st.rel_file);
+			std::string rtl_col = sig.rtl_snippet.empty() ? "-" : std::format("`{}`", sig.rtl_snippet);
+			std::string fo_col = sig.fanout_from_synth ? std::format("{}", sig.fanout) : "1*";
+			out << std::format("| `{}` | {} | {:.2f} | {:.2f} | {} | {:.2f} | {} | {} | {} |\n",
+			                   sig.signal_name, sig.width, sig.avg_alpha, sig.toggles_per_cycle,
+			                   fo_col, sig.weighted_tog_per_cyc, sig.hot_bits_profile, decl, rtl_col);
+			++shown;
+		}
+		if (st.signals.size() > shown) {
+			out << std::format("\n*({} lower-activity signals omitted)*\n", st.signals.size() - shown);
+		}
+		out << "\n";
+	}
+	return out.str();
+}
+
 } // namespace verilog

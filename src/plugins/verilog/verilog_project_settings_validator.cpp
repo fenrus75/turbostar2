@@ -67,6 +67,11 @@ nlohmann::json verilog_project_settings_validator::get_parameters_schema() const
 			{"sby_path", {
 				{"type", "string"},
 				{"description", "Optional explicit path to the SymbiYosys (sby) executable (e.g. '~/external/oss-cad-suite/bin/sby')."}
+			}},
+			{"toggle_info", {
+				{"type", "string"},
+				{"enum", {"always", "coverage", "never"}},
+				{"description", "Switching-activity / toggle-count reporting mode for verilog_simulate: 'coverage' (default, collected whenever coverage=true at zero extra cost), 'always' (instrument every sim run), or 'never' (disable)."}
 			}}
 		}},
 		{"required", nlohmann::json::array()}
@@ -139,6 +144,14 @@ bool verilog_project_settings_validator::validate_args_impl(const nlohmann::json
 			return false;
 		}
 		args_.sby_path = untrusted_sby;
+	}
+	if (untrusted_args.contains("toggle_info") && untrusted_args["toggle_info"].is_string()) {
+		std::string untrusted_ti = untrusted_args["toggle_info"].get<std::string>();
+		if (untrusted_ti != "always" && untrusted_ti != "coverage" && untrusted_ti != "never") {
+			out_error = "Invalid 'toggle_info' parameter: must be 'always', 'coverage', or 'never'";
+			return false;
+		}
+		args_.toggle_info = untrusted_ti;
 	}
 
 	return true;
