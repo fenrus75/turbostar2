@@ -807,7 +807,7 @@ void load_fanouts_from_yosys_json(const fs::path &json_path,
 	}
 }
 
-std::string classify_hot_bits(const std::map<int, uint64_t> &bit_toggles, size_t width, size_t active_bits)
+std::string classify_hot_bits(const std::map<std::vector<int>, uint64_t> &bit_toggles, size_t width, size_t active_bits)
 {
 	if (width <= 1) {
 		return (active_bits > 0) ? "1-bit" : "static";
@@ -918,8 +918,8 @@ std::vector<module_toggle_stats> verilog_coverage_report::parse_and_merge_toggle
 
 	struct sig_accum {
 		int decl_line{0};
-		// bit_index -> total toggles (0->1 + 1->0)
-		std::map<int, uint64_t> bit_toggles;
+		// Full multi-dimensional bit key (e.g. {} for 1-bit, {3} for 1D, {7,3} for 2D packed array) -> total toggles
+		std::map<std::vector<int>, uint64_t> bit_toggles;
 	};
 	struct mod_accum {
 		std::string rel_file;
@@ -994,20 +994,29 @@ std::vector<module_toggle_stats> verilog_coverage_report::parse_and_merge_toggle
 				mod_name = fs::path(rel_file).stem().string();
 			}
 
-			// Strip :0->1 / :1->0 direction suffix and extract optional [bit] index
+			// Strip :0->1 / :1->0 direction suffix and extract ALL [dim] indices (supports 1D, 2D packed arrays, etc.)
 			bool has_dir = f_obj.ends_with(":0->1") || f_obj.ends_with(":1->0");
 			std::string_view sig_part = has_dir ? f_obj.substr(0, f_obj.size() - 5) : f_obj;
-			int bit_idx = 0;
-			if (size_t br = sig_part.find('['); br != std::string_view::npos) {
-				size_t rb = sig_part.find(']', br + 1);
-				if (rb != std::string_view::npos && rb > br + 1) {
-					try {
-						bit_idx = std::stoi(std::string(sig_part.substr(br + 1, rb - br - 1)));
-					} catch (...) {
-						bit_idx = 0;
+			std::vector<int> bit_key;
+			if (size_t first_br = sig_part.find('['); first_br != std::string_view::npos) {
+				size_t scan = first_br;
+				while (scan < sig_part.size()) {
+					size_t lb = sig_part.find('[', scan);
+					if (lb == std::string_view::npos) break;
+					size_t rb = sig_part.find(']', lb + 1);
+					if (rb == std::string_view::npos) break;
+					int idx_val = 0;
+					if (rb > lb + 1) {
+						try {
+							idx_val = std::stoi(std::string(sig_part.substr(lb + 1, rb - lb - 1)));
+						} catch (...) {
+							idx_val = 0;
+						}
 					}
+					bit_key.push_back(idx_val);
+					scan = rb + 1;
 				}
-				sig_part = sig_part.substr(0, br);
+				sig_part = sig_part.substr(0, first_br);
 			}
 			if (sig_part.empty()) {
 				continue;
@@ -1023,10 +1032,10 @@ std::vector<module_toggle_stats> verilog_coverage_report::parse_and_merge_toggle
 					sacc.decl_line = std::stoi(std::string(f_line));
 				} catch (...) {}
 			}
-			sacc.bit_toggles[bit_idx] += count;
+			sacc.bit_toggles[bit_key] += count;
 
 			if (is_clock_signal_name(sig_part)) {
-				macc.max_clk_toggles = std::max(macc.max_clk_toggles, sacc.bit_toggles[bit_idx]);
+				macc.max_clk_toggles = std::max(macc.max_clk_toggles, sacc.bit_toggles[bit_key]);
 				global_max_clk_toggles = std::max(global_max_clk_toggles, macc.max_clk_toggles);
 			}
 		}

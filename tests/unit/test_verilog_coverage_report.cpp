@@ -232,6 +232,13 @@ int main()
 			out << "C '\x01" "f\x02" "src/tog_alu.sv\x01" "l\x02" "5\x01" "t\x02" "toggle\x01" "page\x02" "v_toggle/tog_alu\x01" "o\x02" "addr[1]:0->1' 40\n";
 			out << "C '\x01" "f\x02" "src/tog_alu.sv\x01" "l\x02" "5\x01" "t\x02" "toggle\x01" "page\x02" "v_toggle/tog_alu\x01" "o\x02" "addr[2]:0->1' 2\n";
 			out << "C '\x01" "f\x02" "src/tog_alu.sv\x01" "l\x02" "5\x01" "t\x02" "toggle\x01" "page\x02" "v_toggle/tog_alu\x01" "o\x02" "addr[3]:0->1' 2\n";
+			// 2D packed array fifo_data[7:0][7:0] (64 bits, 10 toggles per bit -> 640 total, 6.4 tog/cyc, alpha=0.10)
+			for (int i = 0; i < 8; ++i) {
+				for (int j = 0; j < 8; ++j) {
+					out << "C '\x01" "f\x02" "src/tog_alu.sv\x01" "l\x02" "5\x01" "t\x02" "toggle\x01" "page\x02" "v_toggle/tog_alu\x01" "o\x02" "fifo_data[" << i << "][" << j << "]:0->1' 5\n";
+					out << "C '\x01" "f\x02" "src/tog_alu.sv\x01" "l\x02" "5\x01" "t\x02" "toggle\x01" "page\x02" "v_toggle/tog_alu\x01" "o\x02" "fifo_data[" << i << "][" << j << "]:1->0' 5\n";
+				}
+			}
 		}
 
 		std::vector<std::string> tog_rtl = {rtl_tog.string()};
@@ -241,13 +248,16 @@ int main()
 		assert(tstats[0].module_name == "tog_alu");
 		assert(std::abs(tstats[0].cycles - 100.0) < 1e-6);
 		assert(tstats[0].has_synth_fanout);
-		assert(tstats[0].signals.size() == 2); // clk and rst excluded
+		assert(tstats[0].signals.size() == 3); // clk and rst excluded
 		assert(tstats[0].signals[0].signal_name == "in1");
 		assert(tstats[0].signals[0].fanout == 4);
 		assert(tstats[0].signals[0].hot_bits_profile == "4/4 uniform");
 		assert(tstats[0].signals[0].rtl_snippet == "input logic [3:0] in1,");
-		assert(tstats[0].signals[1].signal_name == "addr");
-		assert(tstats[0].signals[1].hot_bits_profile == "4/4 LSB-heavy");
+		assert(tstats[0].signals[1].signal_name == "fifo_data");
+		assert(tstats[0].signals[1].width == 64);
+		assert(std::abs(tstats[0].signals[1].avg_alpha - 0.10) < 1e-6);
+		assert(tstats[0].signals[2].signal_name == "addr");
+		assert(tstats[0].signals[2].hot_bits_profile == "4/4 LSB-heavy");
 
 		std::string tsum = verilog::verilog_coverage_report::format_toggle_summary_markdown(tstats, 1, true);
 		assert(tsum.find("Switching Activity / Toggle Proxy") != std::string::npos);
