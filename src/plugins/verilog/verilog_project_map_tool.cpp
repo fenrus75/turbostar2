@@ -173,6 +173,17 @@ std::string verilog_project_map_tool::execute(agentlib::tool_context &ctx)
 			  tb_entries.size(), disk_tbs.size());
 
 	if (!roots.empty()) {
+		// Pre-check which modules have a sibling `<stem>.mermaid` specification on disk for inline tree badges
+		std::set<std::string> mermaid_mods;
+		for (const auto &[mname, rel_f] : mod_to_rel_file) {
+			fs::path sib = fs::path(project_root) / rel_f;
+			sib.replace_extension(".mermaid");
+			std::error_code sib_ec;
+			if (fs::is_regular_file(sib, sib_ec)) {
+				mermaid_mods.insert(mname);
+			}
+		}
+
 		ss << "#### Module Hierarchy\n```text\n";
 		auto format_node_label = [&](std::string_view mod_name, std::span<const std::string> inst_names) -> std::string {
 			std::string mod_key(mod_name);
@@ -201,6 +212,9 @@ std::string verilog_project_map_tool::execute(agentlib::tool_context &ctx)
 			}
 			if (hier_set.contains(mod_key)) {
 				meta_str += ", hier";
+			}
+			if (mermaid_mods.contains(mod_key)) {
+				meta_str += ", mermaid";
 			}
 
 			if (inst_names.empty()) {
@@ -372,47 +386,53 @@ std::string verilog_project_map_tool::execute(agentlib::tool_context &ctx)
 		ss << std::format("- **Unconfigured Testbenches** ({}): {}\n\n", unconfigured_tbs.size(), joined);
 	}
 
-	// Surface FSM state diagrams: prefer sibling `<dir>/<stem>.mermaid` spec on disk if present,
-	// otherwise point to the best-effort `system://verilog/design/<dir>/<stem>.mermaid.template` starter.
+	// Surface actual `.mermaid` FSM specification files on disk (sibling `<dir>/<stem>.mermaid`
+	// plus any design-first `.mermaid` files in RTL directories that do not have a `.sv` yet).
 	struct fsm_diagram_entry {
-		std::string rel_sv;
-		std::string sibling_mermaid; // non-empty if `<dir>/<stem>.mermaid` exists on disk
-		std::string template_uri;
+		std::string rel_sv;          // empty for design-first `.mermaid` with no `.sv` yet
+		std::string sibling_mermaid; // project-relative path to `.mermaid` file on disk
 	};
 	std::vector<fsm_diagram_entry> fsm_diagrams;
+	std::set<std::string> seen_mermaid_paths;
+	std::set<fs::path> rtl_dirs;
 	for (const auto &f : rtl_files) {
-		fs::path sibling_path = fs::path(f);
+		fs::path fpath(f);
+		if (fpath.has_parent_path()) {
+			rtl_dirs.insert(fpath.parent_path());
+		}
+		fs::path sibling_path = fpath;
 		sibling_path.replace_extension(".mermaid");
 		std::error_code sib_ec;
-		bool has_sibling = fs::is_regular_file(sibling_path, sib_ec);
-
-		std::string rel = to_rel(f);
-		if (has_sibling) {
-			fsm_diagrams.push_back({rel, to_rel(sibling_path.string()), ""});
-			continue;
+		if (fs::is_regular_file(sibling_path, sib_ec)) {
+			std::string m_rel = to_rel(sibling_path.string());
+			seen_mermaid_paths.insert(m_rel);
+			fsm_diagrams.push_back({to_rel(f), std::move(m_rel)});
 		}
-		std::string mf_err;
-		auto mf = mapped_file::get_cached(f, mf_err, /*populate=*/false);
-		if (!mf || !mf->data() || mf->size() == 0) {
-			continue;
-		}
-		std::string_view sv_text(reinterpret_cast<const char *>(mf->data()), mf->size());
-		if (verilog::verilog_design_vfs::extract_fsm_mermaid(sv_text, rel).has_value()) {
-			std::string uri = verilog::verilog_design_vfs::sidecar_uri(project_root, f, "mermaid.template");
-			fsm_diagrams.push_back({rel, "", std::move(uri)});
+	}
+	for (const auto &rdir : rtl_dirs) {
+		std::error_code dec;
+		for (const auto &entry : fs::directory_iterator(rdir, dec)) {
+			if (!entry.is_regular_file()) continue;
+			if (entry.path().extension() != ".mermaid") continue;
+			std::string m_rel = to_rel(entry.path().string());
+			if (seen_mermaid_paths.insert(m_rel).second) {
+				fsm_diagrams.push_back({"", std::move(m_rel)});
+			}
 		}
 	}
 	if (!fsm_diagrams.empty()) {
 		std::sort(fsm_diagrams.begin(), fsm_diagrams.end(),
-		          [](const fsm_diagram_entry &a, const fsm_diagram_entry &b) { return a.rel_sv < b.rel_sv; });
-		ss << "#### FSM State Diagrams\n";
+		          [](const fsm_diagram_entry &a, const fsm_diagram_entry &b) {
+			          return a.sibling_mermaid < b.sibling_mermaid;
+		          });
+		ss << "#### FSM State Diagrams (`.mermaid`)\n";
 		for (const auto &entry : fsm_diagrams) {
-			if (!entry.sibling_mermaid.empty()) {
-				ss << std::format("- `{}`: `fs_read_lines(path=\"{}\")`\n", entry.rel_sv, entry.sibling_mermaid);
+			if (entry.rel_sv.empty()) {
+				ss << std::format("- `{}` *(design-first spec, no `.sv` yet)*: `fs_read_lines(path=\"{}\")`\n",
+				                  entry.sibling_mermaid, entry.sibling_mermaid);
 			} else {
-				ss << std::format(
-				    "- `{}`: *(no sibling `.mermaid` yet — retrofit starter template: `fs_read_lines(path=\"{}\")`)*\n",
-				    entry.rel_sv, entry.template_uri);
+				ss << std::format("- `{}` (`{}`): `fs_read_lines(path=\"{}\")`\n",
+				                  entry.sibling_mermaid, entry.rel_sv, entry.sibling_mermaid);
 			}
 		}
 		ss << "\n";
