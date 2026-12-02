@@ -35,12 +35,13 @@
   <main class="content-page">
     <section class="page-header" id="fpga-header">
       <span class="hero-tag">Hardware, RTL &amp; FPGA Engineering</span>
-      <h1 class="page-title">The Missing Glue Between <span>AI Agents &amp; Hardware Design</span></h1>
+      <h1 class="page-title">Not a Thin Wrapper. <span>Built for the Agent Loop.</span></h1>
       <p class="page-desc">
-        Software agents thrive on text diffs and stack traces, but digital hardware lives in clock edges, combinational LUT cones, and gigabyte waveform dumps. Turbostar's <code>verilog</code> tool family bridges the divide—giving LLM agents natural, deterministic primitives for SystemVerilog linting, tiered simulation, cycle-accurate VCD inspection, LUT area &amp; logic depth analysis, and physical place-and-route timing closure.
+        Most EDA MCP servers just shell out to Verilator or Yosys and hand raw logs back to the LLM. Turbostar&rsquo;s <code>verilog</code> engine is written in native C++23 around the <strong>agentic inner loop</strong>&mdash;performing deep post-tool analysis on waveforms, netlists, formal proofs, and place-and-route graphs to turn raw EDA output into compact, line-attributed, agent-ready engineering views.
       </p>
       <div class="cta-group" style="justify-content: flex-start; margin-top: 2rem; margin-bottom: 0;">
         <a href="#tools" class="btn btn-primary" id="cta-fpga-tools">Explore the 16 Tools</a>
+        <a href="#agents-playbook" class="btn btn-secondary" id="cta-fpga-playbook">SystemVerilog AGENTS.md</a>
         <a href="#standalone-cli" class="btn btn-secondary" id="cta-fpga-cli">Standalone Human CLI</a>
         <a href="#quickstart" class="btn btn-secondary" id="cta-fpga-quickstart">Toolchain Setup</a>
       </div>
@@ -49,16 +50,21 @@
     <!-- Philosophy Callout -->
     <section class="detail-split" id="fpga-philosophy" style="background: rgba(0, 0, 0, 0.2); padding: 3rem; border-radius: 8px; margin-bottom: 4rem;">
       <div class="detail-info" style="max-width: 100%;">
-        <h2 class="detail-subtitle">Why Hardware Agents Need Purpose-Built Glue</h2>
+        <h2 class="detail-subtitle">Why Post-Tool Analysis Matters More Than Tool Wrappers</h2>
         <p class="detail-text" style="font-size: 1.1rem; color: #fff;">
-          <strong>With raw shell commands, RTL design is hostile to AI agents. With the right primitives, the workflow becomes effortless.</strong>
+          <strong>Wrapping a CLI command is easy. Transforming raw EDA artifacts into high-signal decisions for an LLM is the hard part.</strong>
         </p>
         <p class="detail-text">
-          Ask an unassisted coding agent to build or debug a CPU core in SystemVerilog using only bash and grep: a single simulation emits a 500&nbsp;MB <code>.vcd</code> dump that overflows the context window, running Verilator on a multi-testbench directory fails with duplicate <code>top</code> modules, and "optimizing" a critical path blindly unrolls multiplexers until LUT area explodes and physical routing fails timing.
+          Ask a coding agent to build or optimize a CPU core using raw shell commands or thin wrappers: a single simulation dumps a 500&nbsp;MB <code>.vcd</code> that blows out context, Yosys netlist cell names bear no resemblance to RTL source lines, and a single lucky <code>nextpnr</code> seed can fool the agent into keeping a regression.
         </p>
         <p class="detail-text">
-          Turbostar acts as the domain-aware translation layer between open-source EDA toolchains (<code>Verilator</code>, <code>Yosys</code>, and <code>nextpnr</code>) and the agent. Every tool accepts high-level intent—module names, clock-cycle windows, enum state symbols, and target frequencies—and returns compact, line-attributed engineering reports with inline RTL statements. Tested end-to-end by autonomous agents designing a 12-module, 34-testbench Intel 8080 CPU core from scratch—and subsequently used to push a design's physical place-and-route clock frequency from <strong>50&nbsp;MHz to 75&nbsp;MHz F<sub>max</sub> (+50%) in just a couple of hours</strong>—the tools feel completely natural to the model at every step of the RTL lifecycle.
+          <code>turbostar-verilog</code> runs native post-tool analysis after every EDA invocation to reshape the output for agentic reasoning:
         </p>
+        <ul class="detail-list">
+          <li><strong>VCD &amp; Waveform Intelligence:</strong> Enum state decoding, qualifier-masked bus views, automatic <code>.previous.vcd</code> / <code>.lastpass.vcd</code> regression diffing, AXI/handshake protocol checking, and sub-100&nbsp;ms streaming comparison across 50k+ cycles.</li>
+          <li><strong>Timing &amp; Power Closure:</strong> Pre-PnR LUT depth cones, in-place port timing annotations, multi-seed <code>nextpnr</code> correlation back to exact RTL lines, and dual-view RTL + post-synthesis gate-level switching-activity power profiling.</li>
+          <li><strong>Verification Rigor &amp; Guidance:</strong> SymbiYosys formal verification with automated formal mutation testing (<code>mode=&quot;mutate&quot;</code>), FSM <code>.mermaid</code> extraction &amp; sidecars, and the built-in <a href="#agents-playbook"><code>AGENTS.md</code></a> hardware engineering playbook.</li>
+        </ul>
       </div>
       <div class="detail-visual">
         <pre><code><span class="comment"># The Sub-Second Hardware Agent Inner Loop</span>
@@ -404,6 +410,47 @@ Max Internal Reg -&gt; Reg Depth: 25
       </div>
       <div class="detail-visual" style="padding: 0.75rem;">
         <a href="assets/gridcad-wave-1.png" style="display: block; cursor: zoom-in;"><img src="assets/gridcad-wave-1.png" alt="register16 synthesized schematic in GridCad with live VCD waveform replay" style="width: 100%; display: block; border-radius: 6px; border: 1px solid rgba(255,255,255,0.12);"></a>
+      </div>
+    </section>
+
+    <!-- Feature 8: Built-In SystemVerilog & FPGA Agent Playbook (AGENTS.md) -->
+    <section class="detail-split" id="agents-playbook">
+      <div class="detail-info">
+        <h2 class="detail-subtitle">Built-In SystemVerilog Playbook (<code>AGENTS.md</code>)</h2>
+        <p class="detail-text">
+          Great tools are only half the equation&mdash;coding agents also need concrete hardware engineering discipline so they don&rsquo;t fall into classic RTL traps like inferred latches, blanket <code>verilator lint_off</code> pragmas, tautological &ldquo;RTL == RTL&rdquo; formal proofs, or optimizations that fight FPGA control-set homogeneity.
+        </p>
+        <p class="detail-text">
+          Turbostar ships with a battle-tested, continuously refined <a href="systemverilog-agents.md"><strong>SystemVerilog &amp; FPGA <code>AGENTS.md</code> playbook</strong></a> distilled from real autonomous CPU builds (Intel 8008, 8080, and 8086 cores) and real timing/power closure campaigns:
+        </p>
+        <ul class="detail-list">
+          <li><strong>Design-First RTL Discipline:</strong> Enforces FSM <code>.mermaid</code> state diagrams before coding, clean synchronous BRAM templates (<code>system://verilog/bram_template.sv</code>), and contract-vs-implementation formal proofs (<code>system://verilog/formal_template.sv</code>).</li>
+          <li><strong>End-to-End Verification &amp; Optimization Loops:</strong> Guides agents through the exact golden loop&mdash;line coverage &rarr; formal mutation gaps &rarr; unit testbench &rarr; unbounded formal proof&mdash;plus multi-seed median F<sub>max</sub> timing closure and dual-view RTL/gate-level power profiling.</li>
+          <li><strong>Hard-Won FPGA Architecture Rules:</strong> Captures concrete silicon learnings including control-set homogeneity, carry-chain consolidation, severing <code>BRAM &rarr; Datapath</code> critical cones with capture FFs, and registering early valid signals.</li>
+          <li><strong>Zero-Friction Delivery:</strong> Served live as <code>system://verilog/AGENTS.md</code> over MCP Resources, installable into any repo with <code>turbostar-verilog config --init-agents-md</code>, and readable directly on the web.</li>
+        </ul>
+        <div class="cta-group" style="justify-content: flex-start; margin-top: 1.5rem; margin-bottom: 0;">
+          <a href="systemverilog-agents.md" class="btn btn-primary" id="btn-read-agents-md">Read Full AGENTS.md &rarr;</a>
+        </div>
+      </div>
+      <div class="detail-visual">
+        <pre><code><span class="comment"># Available automatically over MCP Resources or one CLI command</span>
+<span class="keyword">MCP Resource:</span>   fs_read_lines(path=<span class="literal">"system://verilog/AGENTS.md"</span>)
+<span class="keyword">Install in Repo:</span> turbostar-verilog config --init-agents-md
+
+<span class="comment"># What the Playbook Teaches Your Agent</span>
+<span class="keyword">1. Design-First FSMs &amp; Templates</span>
+   - Author &lt;module&gt;.mermaid state diagrams before coding FSMs
+   - Follow system://verilog/bram_template.sv for clean EBR inference
+
+<span class="keyword">2. Contract-vs-Implementation Formal Proofs</span>
+   - Prove external behavior, never mirror internal RTL equations
+   - Pair every $assume with reachability cover points (no vacuous proofs)
+
+<span class="keyword">3. Golden Verification &amp; Power/Timing Loops</span>
+   - Line coverage -&gt; formal mutation gaps -&gt; testbench -&gt; formal prove
+   - Judge PnR timing by multi-seed median Fmax (never single-seed luck)
+   - Guide power refactors with coverage=true + gate_toggles=true</code></pre>
       </div>
     </section>
 
