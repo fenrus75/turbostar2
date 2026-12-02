@@ -1,0 +1,26 @@
+# Build & VCS artifacts
+.git
+build/
+builddir/
+*.o
+*.a
+*.so
+*.tmp
+*.log
+*.vcd
+*.bak
+*~
+
+# Large website/media assets not needed for building binaries
+docs/*.gif
+docs/*.svg
+docs/*.png
+
+# Local scratch / stray files
+bugreport.md
+config.ini
+notes
+log2
+libtasn1.pdf
+testtar.tar.gz
+tests/unit/tmp_*
