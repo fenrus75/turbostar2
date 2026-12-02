@@ -60,7 +60,7 @@ COPY src ./src
 COPY subprojects ./subprojects
 COPY system ./system
 COPY templates ./templates
-COPY docs/systemverilog-agents.md ./docs/systemverilog-agents.md
+COPY docs/*.md ./docs/
 
 RUN meson setup build \
       --prefix=/usr/local \

@@ -20,7 +20,7 @@
 !templates/
 !templates/**
 !docs/
-!docs/systemverilog-agents.md
+!docs/*.md
 
 # Still exclude stray editor backups or compiled objects inside source trees
 **/*~
