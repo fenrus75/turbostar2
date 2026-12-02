@@ -78,9 +78,18 @@ turbostar-verilog tool-status
 
 ### 2. Connect to Your AI Coding Client
 
+Run the built-in setup wizard to auto-detect and configure Claude Code, Claude Desktop, Gemini CLI, Antigravity, Cursor, or VS Code (merge-only, atomic writes, with `--dry-run` and `--uninstall` support):
+
+```bash
+# Interactive wizard (or non-interactive: --client claude-code / --client all)
+turbostar-verilog setup
+```
+
+Or configure manually:
+
 **Claude Code:**
 ```bash
-claude mcp add turbostar-verilog -- turbostar-verilog mcp --project-dir /path/to/rtl-project
+claude mcp add turbostar-verilog -- turbostar-verilog mcp
 ```
 
 **Claude Desktop / Cursor / Windsurf (`mcp.json`):**
@@ -89,7 +98,7 @@ claude mcp add turbostar-verilog -- turbostar-verilog mcp --project-dir /path/to
   "mcpServers": {
     "turbostar-verilog": {
       "command": "turbostar-verilog",
-      "args": ["mcp", "--project-dir", "/path/to/rtl-project"]
+      "args": ["mcp"]
     }
   }
 }
@@ -101,7 +110,7 @@ claude mcp add turbostar-verilog -- turbostar-verilog mcp --project-dir /path/to
   "mcpServers": {
     "turbostar-verilog": {
       "command": "/home/user/.local/bin/turbostar-verilog",
-      "args": ["mcp", "--project-dir", "/path/to/rtl-project"]
+      "args": ["mcp"]
     }
   }
 }

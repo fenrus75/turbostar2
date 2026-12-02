@@ -22,6 +22,7 @@
 #include "event_logger.h"
 #include "fs_utils.h"
 #include "markdown_utils.h"
+#include "mcp/mcp_client_setup.h"
 #include "mcp/mcp_stdio_server.h"
 #include "plugins/verilog/verilog_tool_registration.h"
 #include "project_manager.h"
@@ -596,6 +597,19 @@ int main(int argc, char **argv)
 	auto *sub_tool_status = app.add_subcommand("tool-status", "Report installed EDA tools, versions, paths, and current FPGA project configuration");
 	sub_tool_status->fallthrough();
 
+	// Subcommand: setup (register turbostar-verilog mcp in installed MCP clients)
+	auto *sub_setup = app.add_subcommand("setup", "Register turbostar-verilog MCP server with installed AI coding clients (Claude Code, Gemini CLI, Antigravity, Cursor, VS Code)");
+	std::vector<std::string> setup_clients;
+	std::string setup_scope_str{"user"};
+	bool setup_dry_run = false;
+	bool setup_uninstall = false;
+	sub_setup->add_option("--client", setup_clients, "Target MCP client(s): claude-code, claude-desktop, gemini-cli, antigravity, cursor, vscode, or all (repeatable)")
+		->delimiter(',');
+	sub_setup->add_option("--scope", setup_scope_str, "Configuration scope: 'user' (default) or 'project'")
+		->check(CLI::IsMember({"user", "project"}));
+	sub_setup->add_flag("--dry-run", setup_dry_run, "Preview changes without modifying any files");
+	sub_setup->add_flag("--uninstall,--remove", setup_uninstall, "Remove turbostar-verilog from selected client configs");
+
 	// Subcommand: map / project-map (verilog_project_map)
 	auto *sub_map = app.add_subcommand("map", "Map RTL module instantiation hierarchy, subdirectories, and testbench coverage");
 	sub_map->alias("project-map");
@@ -903,6 +917,37 @@ int main(int argc, char **argv)
 	}
 
 	// Dispatch subcommands
+	if (*sub_setup) {
+		agentlib::mcp_server_spec spec;
+		spec.server_name = "turbostar-verilog";
+		spec.display_name = "turbostar-verilog";
+		spec.command = agentlib::mcp_client_setup::resolve_self_command(argc > 0 ? argv[0] : "turbostar-verilog");
+		spec.args = {"mcp"};
+
+		agentlib::mcp_setup_options opts;
+		opts.clients = setup_clients;
+		opts.scope = (setup_scope_str == "project")
+			? agentlib::mcp_setup_scope::project
+			: agentlib::mcp_setup_scope::user;
+		opts.project_root = fs::current_path();
+		opts.dry_run = setup_dry_run;
+		opts.uninstall = setup_uninstall;
+
+		int rc = agentlib::mcp_client_setup::run_cli(
+			spec, opts, std::cin, std::cout, std::cerr, ::isatty(STDIN_FILENO) != 0
+		);
+		if (rc == 0 && !setup_uninstall) {
+			auto sys_tools = verilog::fpga_project_settings::detect_system_tools();
+			std::cout << "\nEDA Toolchain Check:\n";
+			std::cout << std::format("  verilator : {}\n", sys_tools.verilator_path.empty() ? "not found" : sys_tools.verilator_path);
+			std::cout << std::format("  yosys     : {}\n", sys_tools.yosys_path.empty() ? "not found" : sys_tools.yosys_path);
+			std::cout << std::format("  sby       : {}\n", sys_tools.sby_path.empty() ? "not found" : sys_tools.sby_path);
+			std::cout << std::format("  nextpnr   : {}\n", sys_tools.available_targets.empty() ? "none found" : std::format("{} target(s)", sys_tools.available_targets.size()));
+			std::cout << "Run `turbostar-verilog tool-status` for full versions and setup hints.\n";
+		}
+		return rc;
+	}
+
 	if (*sub_tool_status) {
 		nlohmann::json j = nlohmann::json::object();
 		j["action"] = "get";

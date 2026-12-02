@@ -198,6 +198,12 @@ test_vcd_quick_compare = executable('test_vcd_quick_compare',
   include_directories: inc)
 test('unit_vcd_quick_compare', test_vcd_quick_compare, suite: 'plugins')
 
+test_mcp_client_setup = executable('test_mcp_client_setup',
+  ['unit/test_mcp_client_setup.cpp'],
+  dependencies : [agent_dep],
+  include_directories: inc)
+test('unit_mcp_client_setup', test_mcp_client_setup, suite: 'unit')
+
 test_netlist_graph_analyzer = executable('test_netlist_graph_analyzer',
   ['unit/test_netlist_graph_analyzer.cpp'],
   dependencies : [verilog_core_dep],

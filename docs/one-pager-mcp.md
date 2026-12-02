@@ -47,6 +47,15 @@ meson install -C build
 
 ### 2. Connect to Your AI Coding Client
 
+Run the built-in setup wizard to auto-detect and configure Claude Code, Claude Desktop, Gemini CLI, Antigravity, Cursor, or VS Code (merge-only, atomic writes, with `--dry-run`, `--scope project`, and `--uninstall` support):
+
+```bash
+# Interactive wizard (or non-interactive: --client claude-code / --client all)
+turbomcp setup
+```
+
+Or configure manually:
+
 **Claude Code:**
 ```bash
 claude mcp add turbostar -- turbomcp --project-dir /path/to/your/project

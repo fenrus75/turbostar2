@@ -4,6 +4,7 @@
 #include <locale.h>
 #include <ncurses.h>
 #include <string>
+#include <unistd.h>
 #include "CLI11.hpp"
 #include "agentlib/agent_subsystems.h"
 #include "a2a/a2a_server.h"
@@ -17,6 +18,7 @@
 #include "event_logger.h"
 #include "fs_utils.h"
 #include "mcp/mcp_manager.h"
+#include "mcp/mcp_client_setup.h"
 #include "mcp/turbomcp_server.h"
 #include "pluginloader.h"
 #include "project_manager.h"
@@ -125,6 +127,20 @@ int main(int argc, char **argv)
 		}
 	}
 
+	auto *sub_setup = app.add_subcommand("setup", "Register turbomcp MCP server with installed AI coding clients (Claude Code, Gemini CLI, Antigravity, Cursor, VS Code)");
+	std::vector<std::string> setup_clients;
+	std::string setup_scope_str{"user"};
+	std::string untrusted_setup_project_dir;
+	bool setup_dry_run = false;
+	bool setup_uninstall = false;
+	sub_setup->add_option("--client", setup_clients, "Target MCP client(s): claude-code, claude-desktop, gemini-cli, antigravity, cursor, vscode, or all (repeatable)")
+		->delimiter(',');
+	sub_setup->add_option("--scope", setup_scope_str, "Configuration scope: 'user' (default) or 'project'")
+		->check(CLI::IsMember({"user", "project"}));
+	sub_setup->add_option("--project-dir", untrusted_setup_project_dir, "Optional workspace root to embed as --project-dir in the MCP server entry");
+	sub_setup->add_flag("--dry-run", setup_dry_run, "Preview changes without modifying any files");
+	sub_setup->add_flag("--uninstall,--remove", setup_uninstall, "Remove turbostar from selected client configs");
+
 	try {
 		app.parse(argc, argv);
 	} catch (const CLI::ParseError &e) {
@@ -156,6 +172,35 @@ int main(int argc, char **argv)
 	if (a2a_enforce_token) {
 		config_manager::get_instance().set_a2a_server_token_enforced(true);
 		a2a::a2a_server::get_instance().set_enforce_token(true);
+	}
+
+	if (*sub_setup) {
+		agentlib::mcp_server_spec spec;
+		spec.server_name = "turbostar";
+		spec.display_name = "turbomcp";
+		spec.command = agentlib::mcp_client_setup::resolve_self_command(argc > 0 ? argv[0] : "turbomcp");
+		if (fs::path(spec.command).filename().string() != "turbomcp") {
+			spec.args.push_back("--mcp");
+		}
+		if (!untrusted_setup_project_dir.empty()) {
+			std::error_code ec;
+			fs::path abs_dir = fs::absolute(fs::path(untrusted_setup_project_dir), ec);
+			spec.args.push_back("--project-dir");
+			spec.args.push_back(ec ? untrusted_setup_project_dir : abs_dir.lexically_normal().string());
+		}
+
+		agentlib::mcp_setup_options opts;
+		opts.clients = setup_clients;
+		opts.scope = (setup_scope_str == "project")
+			? agentlib::mcp_setup_scope::project
+			: agentlib::mcp_setup_scope::user;
+		opts.project_root = fs::current_path();
+		opts.dry_run = setup_dry_run;
+		opts.uninstall = setup_uninstall;
+
+		return agentlib::mcp_client_setup::run_cli(
+			spec, opts, std::cin, std::cout, std::cerr, ::isatty(STDIN_FILENO) != 0
+		);
 	}
 
 	std::string binary_name = fs::path(argv[0]).filename().string();
