@@ -41,7 +41,7 @@
       </p>
       <div class="cta-group" style="justify-content: flex-start; margin-top: 2rem; margin-bottom: 0;">
         <a href="#tools" class="btn btn-primary" id="cta-fpga-tools">Explore the 16 Tools</a>
-        <a href="#agents-playbook" class="btn btn-secondary" id="cta-fpga-playbook">SystemVerilog AGENTS.md</a>
+        <a href="#agents-playbook" class="btn btn-secondary" id="cta-fpga-playbook">SystemVerilog Playbook</a>
         <a href="#standalone-cli" class="btn btn-secondary" id="cta-fpga-cli">Standalone Human CLI</a>
         <a href="#quickstart" class="btn btn-secondary" id="cta-fpga-quickstart">Toolchain Setup</a>
       </div>
@@ -63,7 +63,7 @@
         <ul class="detail-list">
           <li><strong>VCD &amp; Waveform Intelligence:</strong> Enum state decoding, qualifier-masked bus views, automatic <code>.previous.vcd</code> / <code>.lastpass.vcd</code> regression diffing, AXI/handshake protocol checking, and sub-100&nbsp;ms streaming comparison across 50k+ cycles.</li>
           <li><strong>Timing &amp; Power Closure:</strong> Pre-PnR LUT depth cones, in-place port timing annotations, multi-seed <code>nextpnr</code> correlation back to exact RTL lines, and dual-view RTL + post-synthesis gate-level switching-activity power profiling.</li>
-          <li><strong>Verification Rigor &amp; Guidance:</strong> SymbiYosys formal verification with automated formal mutation testing (<code>mode=&quot;mutate&quot;</code>), FSM <code>.mermaid</code> extraction &amp; sidecars, and the built-in <a href="#agents-playbook"><code>AGENTS.md</code></a> hardware engineering playbook.</li>
+          <li><strong>Verification Rigor &amp; Guidance:</strong> SymbiYosys formal verification with automated formal mutation testing (<code>mode=&quot;mutate&quot;</code>), FSM <code>.mermaid</code> extraction &amp; sidecars, and the built-in <a href="systemverilog-agents.md"><code>AGENTS.md</code></a> hardware engineering playbook.</li>
         </ul>
       </div>
       <div class="detail-visual">
@@ -416,18 +416,18 @@ Max Internal Reg -&gt; Reg Depth: 25
     <!-- Feature 8: Built-In SystemVerilog & FPGA Agent Playbook (AGENTS.md) -->
     <section class="detail-split" id="agents-playbook">
       <div class="detail-info">
-        <h2 class="detail-subtitle">Built-In SystemVerilog Playbook (<code>AGENTS.md</code>)</h2>
+        <h2 class="detail-subtitle">Built-In SystemVerilog Playbook (<a href="systemverilog-agents.md"><code>AGENTS.md</code></a>)</h2>
         <p class="detail-text">
           Great tools are only half the equation&mdash;coding agents also need concrete hardware engineering discipline so they don&rsquo;t fall into classic RTL traps like inferred latches, blanket <code>verilator lint_off</code> pragmas, tautological &ldquo;RTL == RTL&rdquo; formal proofs, or optimizations that fight FPGA control-set homogeneity.
         </p>
         <p class="detail-text">
-          Turbostar ships with a battle-tested, continuously refined <a href="systemverilog-agents.md"><strong>SystemVerilog &amp; FPGA <code>AGENTS.md</code> playbook</strong></a> distilled from real autonomous CPU builds (Intel 8008, 8080, and 8086 cores) and real timing/power closure campaigns:
+          Turbostar ships with a battle-tested, continuously refined <a href="systemverilog-agents.md"><strong>SystemVerilog &amp; FPGA <code>AGENTS.md</code> playbook</strong></a> distilled from real autonomous CPU builds (8-bit and 16-bit retro microprocessor cores) and real timing/power closure campaigns:
         </p>
         <ul class="detail-list">
           <li><strong>Design-First RTL Discipline:</strong> Enforces FSM <code>.mermaid</code> state diagrams before coding, clean synchronous BRAM templates (<code>system://verilog/bram_template.sv</code>), and contract-vs-implementation formal proofs (<code>system://verilog/formal_template.sv</code>).</li>
           <li><strong>End-to-End Verification &amp; Optimization Loops:</strong> Guides agents through the exact golden loop&mdash;line coverage &rarr; formal mutation gaps &rarr; unit testbench &rarr; unbounded formal proof&mdash;plus multi-seed median F<sub>max</sub> timing closure and dual-view RTL/gate-level power profiling.</li>
           <li><strong>Hard-Won FPGA Architecture Rules:</strong> Captures concrete silicon learnings including control-set homogeneity, carry-chain consolidation, severing <code>BRAM &rarr; Datapath</code> critical cones with capture FFs, and registering early valid signals.</li>
-          <li><strong>Zero-Friction Delivery:</strong> Served live as <code>system://verilog/AGENTS.md</code> over MCP Resources, installable into any repo with <code>turbostar-verilog config --init-agents-md</code>, and readable directly on the web.</li>
+          <li><strong>Zero-Friction Delivery:</strong> Served live as <a href="systemverilog-agents.md"><code>system://verilog/AGENTS.md</code></a> over MCP Resources, installable into any repo with <code>turbostar-verilog config --init-agents-md</code>, and readable directly on the web.</li>
         </ul>
         <div class="cta-group" style="justify-content: flex-start; margin-top: 1.5rem; margin-bottom: 0;">
           <a href="systemverilog-agents.md" class="btn btn-primary" id="btn-read-agents-md">Read Full AGENTS.md &rarr;</a>
