@@ -15,6 +15,42 @@ namespace fs = std::filesystem;
 
 namespace {
 bool g_is_cli_mode = false;
+
+std::string probe_tool_version(std::string_view exe_path, std::string_view flag)
+{
+	if (exe_path.empty()) {
+		return "";
+	}
+	std::string cmd = fs_utils::format_command("{} {} 2>&1", exe_path, flag);
+	std::string raw = fs_utils::execute_command_sync(cmd, 2000);
+	std::string_view out = raw;
+	while (!out.empty()) {
+		size_t nl = out.find('\n');
+		std::string_view line = (nl == std::string_view::npos) ? out : out.substr(0, nl);
+		while (!line.empty() && (line.front() == ' ' || line.front() == '\t' || line.front() == '\r')) {
+			line.remove_prefix(1);
+		}
+		while (!line.empty() && (line.back() == ' ' || line.back() == '\t' || line.back() == '\r')) {
+			line.remove_suffix(1);
+		}
+		if (!line.empty()) {
+			if (line.starts_with("usage:") || line.starts_with("Usage:") ||
+			    line.starts_with("error:") || line.starts_with("Error:") ||
+			    line.starts_with("sh:")) {
+				return "";
+			}
+			if (line.size() > 80) {
+				line = line.substr(0, 80);
+			}
+			return std::string(line);
+		}
+		if (nl == std::string_view::npos) {
+			break;
+		}
+		out.remove_prefix(nl + 1);
+	}
+	return "";
+}
 } // namespace
 
 void fpga_project_settings::set_cli_mode(bool cli) noexcept
@@ -65,13 +101,9 @@ bool fpga_project_settings::format_safe_cli_args(std::string_view untrusted_args
 	return true;
 }
 
-fpga_system_tools fpga_project_settings::detect_system_tools(std::string_view configured_sby_path)
+fpga_system_tools fpga_project_settings::detect_system_tools(std::string_view configured_sby_path, bool probe_versions)
 {
 	fpga_system_tools tools;
-	tools.yosys_path = fs_utils::find_executable("yosys");
-	tools.nextpnr_ice40_path = fs_utils::find_executable("nextpnr-ice40");
-	tools.nextpnr_generic_path = fs_utils::find_executable("nextpnr-generic");
-	tools.nextpnr_ecp5_path = fs_utils::find_executable("nextpnr-ecp5");
 
 	if (!configured_sby_path.empty()) {
 		tools.sby_path = fs_utils::find_executable(configured_sby_path);
@@ -80,26 +112,63 @@ fpga_system_tools fpga_project_settings::detect_system_tools(std::string_view co
 		tools.sby_path = fs_utils::find_executable("sby");
 	}
 
+	// If sby lives in an OSS CAD Suite bin directory not on PATH, also probe sibling binaries there
 	fs::path sby_dir = tools.sby_path.empty() ? fs::path{} : fs::path(tools.sby_path).parent_path();
-	auto has_solver = [&](std::string_view exe) -> bool {
+	auto find_eda_tool = [&](std::string_view exe) -> std::string {
+		std::string p = fs_utils::find_executable(exe);
+		if (!p.empty()) {
+			return p;
+		}
 		if (!sby_dir.empty()) {
 			std::error_code ec;
 			fs::path cand = sby_dir / exe;
 			if (fs::exists(cand, ec) && ::access(cand.c_str(), X_OK) == 0) {
-				return true;
+				return cand.string();
 			}
 		}
-		return !fs_utils::find_executable(exe).empty();
+		return "";
 	};
-	if (has_solver("bitwuzla")) {
+
+	// Core simulation & lint toolchain
+	tools.verilator_path = find_eda_tool("verilator");
+	tools.verilator_coverage_path = find_eda_tool("verilator_coverage");
+	tools.cxx_compiler_path = fs_utils::find_executable("g++");
+	if (tools.cxx_compiler_path.empty()) {
+		tools.cxx_compiler_path = fs_utils::find_executable("clang++");
+	}
+	tools.make_path = fs_utils::find_executable("make");
+	tools.ccache_path = fs_utils::find_executable("ccache");
+
+	// Synthesis & place-and-route toolchain
+	tools.yosys_path = find_eda_tool("yosys");
+	tools.nextpnr_ice40_path = find_eda_tool("nextpnr-ice40");
+	tools.nextpnr_generic_path = find_eda_tool("nextpnr-generic");
+	tools.nextpnr_ecp5_path = find_eda_tool("nextpnr-ecp5");
+	tools.nextpnr_himbaechel_path = find_eda_tool("nextpnr-himbaechel");
+	tools.nextpnr_xilinx_path = find_eda_tool("nextpnr-xilinx");
+
+	// Formal verification & equivalence
+	tools.yosys_smtbmc_path = find_eda_tool("yosys-smtbmc");
+	tools.eqy_path = find_eda_tool("eqy");
+
+	if (!find_eda_tool("bitwuzla").empty()) {
 		tools.available_smt_solvers.push_back("bitwuzla");
 	}
-	if (has_solver("yices-smt2")) {
+	if (!find_eda_tool("yices-smt2").empty()) {
 		tools.available_smt_solvers.push_back("yices");
 	}
-	if (has_solver("z3")) {
+	if (!find_eda_tool("z3").empty()) {
 		tools.available_smt_solvers.push_back("z3");
 	}
+
+	// Optional hardware-in-the-loop & ecosystem tools
+	tools.icepack_path = find_eda_tool("icepack");
+	tools.ecppack_path = find_eda_tool("ecppack");
+	tools.openfpgaloader_path = find_eda_tool("openFPGALoader");
+	tools.verible_lint_path = find_eda_tool("verible-verilog-lint");
+	tools.svlint_path = find_eda_tool("svlint");
+	tools.iverilog_path = find_eda_tool("iverilog");
+	tools.cocotb_config_path = find_eda_tool("cocotb-config");
 
 	if (!tools.nextpnr_ice40_path.empty()) {
 		tools.available_targets.push_back("ice40");
@@ -110,6 +179,19 @@ fpga_system_tools fpga_project_settings::detect_system_tools(std::string_view co
 	if (!tools.nextpnr_ecp5_path.empty()) {
 		tools.available_targets.push_back("ecp5");
 	}
+	if (!tools.nextpnr_himbaechel_path.empty()) {
+		tools.available_targets.push_back("himbaechel");
+	}
+	if (!tools.nextpnr_xilinx_path.empty()) {
+		tools.available_targets.push_back("xilinx");
+	}
+
+	if (probe_versions) {
+		tools.verilator_version = probe_tool_version(tools.verilator_path, "--version");
+		tools.yosys_version = probe_tool_version(tools.yosys_path, "-V");
+		tools.sby_version = probe_tool_version(tools.sby_path, "--version");
+	}
+
 	return tools;
 }
 
@@ -367,8 +449,44 @@ std::string fpga_project_settings::format_summary(const fpga_target_config &cfg,
 	md += std::format("- **Toggle Activity Reporting (`toggle_info`)**: `{}`\n",
 	                  cfg.toggle_info.empty() ? "coverage" : cfg.toggle_info);
 
+	auto fmt_tool_entry = [](std::string_view path, std::string_view version) -> std::string {
+		if (path.empty()) {
+			return "*Not found*";
+		}
+		if (!version.empty()) {
+			return std::format("`{}` ({})", path, version);
+		}
+		return std::format("`{}`", path);
+	};
+
 	md += "\n### System EDA Environment\n";
-	md += std::format("- **Yosys**: {}\n", tools.yosys_path.empty() ? "*Not found*" : std::format("`{}`", tools.yosys_path));
+	md += std::format("- **Verilator**: {}\n", fmt_tool_entry(tools.verilator_path, tools.verilator_version));
+	md += std::format("- **Verilator Coverage (`verilator_coverage`)**: {}\n",
+	                  tools.verilator_coverage_path.empty() ? "*Not found* (needed for `coverage=true` / `gate_toggles=true`)"
+	                                                        : std::format("`{}`", tools.verilator_coverage_path));
+	{
+		std::vector<std::string> build_parts;
+		if (!tools.cxx_compiler_path.empty()) {
+			build_parts.push_back(std::format("`{}`", tools.cxx_compiler_path));
+		}
+		if (!tools.make_path.empty()) {
+			build_parts.push_back(std::format("`{}`", tools.make_path));
+		}
+		if (!tools.ccache_path.empty()) {
+			build_parts.push_back(std::format("`{}`", tools.ccache_path));
+		}
+		if (!build_parts.empty()) {
+			std::string joined;
+			for (size_t i = 0; i < build_parts.size(); ++i) {
+				if (i > 0) joined += ", ";
+				joined += build_parts[i];
+			}
+			md += std::format("- **C++ Build Tools**: {}\n", joined);
+		} else {
+			md += "- **C++ Build Tools**: *Not found (`g++`/`clang++`, `make`)*\n";
+		}
+	}
+	md += std::format("- **Yosys**: {}\n", fmt_tool_entry(tools.yosys_path, tools.yosys_version));
 	if (!tools.available_targets.empty()) {
 		std::string targets_str;
 		for (size_t i = 0; i < tools.available_targets.size(); ++i) {
@@ -379,7 +497,10 @@ std::string fpga_project_settings::format_summary(const fpga_target_config &cfg,
 	} else {
 		md += "- **Installed nextpnr Targets**: *None found on PATH*\n";
 	}
-	md += std::format("- **SymbiYosys (`sby`)**: {}\n", tools.sby_path.empty() ? "*Not found*" : std::format("`{}`", tools.sby_path));
+	md += std::format("- **SymbiYosys (`sby`)**: {}\n", fmt_tool_entry(tools.sby_path, tools.sby_version));
+	if (!tools.yosys_smtbmc_path.empty()) {
+		md += std::format("- **SMT Engine (`yosys-smtbmc`)**: `{}`\n", tools.yosys_smtbmc_path);
+	}
 	if (!tools.available_smt_solvers.empty()) {
 		std::string solvers_str;
 		for (size_t i = 0; i < tools.available_smt_solvers.size(); ++i) {
@@ -389,6 +510,51 @@ std::string fpga_project_settings::format_summary(const fpga_target_config &cfg,
 		md += std::format("- **Available SMT Solvers**: `{}`\n", solvers_str);
 	} else {
 		md += "- **Available SMT Solvers**: *None found (`bitwuzla`, `yices-smt2`, `z3`)*\n";
+	}
+
+	// Report any detected optional/ecosystem EDA tools compactly
+	std::vector<std::string> optional_tools;
+	auto add_opt = [&](std::string_view label, std::string_view path) {
+		if (!path.empty()) {
+			optional_tools.push_back(std::format("`{}`", label));
+		}
+	};
+	add_opt("eqy", tools.eqy_path);
+	add_opt("icepack", tools.icepack_path);
+	add_opt("ecppack", tools.ecppack_path);
+	add_opt("openFPGALoader", tools.openfpgaloader_path);
+	add_opt("verible-verilog-lint", tools.verible_lint_path);
+	add_opt("svlint", tools.svlint_path);
+	add_opt("iverilog", tools.iverilog_path);
+	add_opt("cocotb", tools.cocotb_config_path);
+	if (!optional_tools.empty()) {
+		std::string opt_str;
+		for (size_t i = 0; i < optional_tools.size(); ++i) {
+			if (i > 0) opt_str += ", ";
+			opt_str += optional_tools[i];
+		}
+		md += std::format("- **Optional / Ecosystem Tools**: {}\n", opt_str);
+	}
+
+	// Emit concise remediation hints when core tools are missing
+	std::vector<std::string> missing_core;
+	if (tools.verilator_path.empty()) missing_core.push_back("`verilator` (lint & simulation)");
+	if (tools.yosys_path.empty()) missing_core.push_back("`yosys` (synthesis, logic depth & gate-level toggles)");
+	if (tools.available_targets.empty()) missing_core.push_back("`nextpnr-*` (physical PnR timing)");
+	if (tools.sby_path.empty() || tools.available_smt_solvers.empty()) {
+		missing_core.push_back("`sby` + SMT solver (formal verification)");
+	}
+	if (!missing_core.empty()) {
+		std::string miss_str;
+		for (size_t i = 0; i < missing_core.size(); ++i) {
+			if (i > 0) miss_str += ", ";
+			miss_str += missing_core[i];
+		}
+		md += std::format("\n> [!NOTE] Missing EDA tools: {}. "
+		                  "Install `verilator` via your distro package manager (e.g. `sudo apt install verilator g++ make`), "
+		                  "or install the prebuilt [OSS CAD Suite](https://github.com/YosysHQ/oss-cad-suite-build) "
+		                  "(includes `yosys`, `nextpnr-*`, `sby`, `bitwuzla`, `z3`, `verilator`) and add its `bin/` directory to `PATH`.\n",
+		                  miss_str);
 	}
 
 	if (!pcf_files.empty()) {

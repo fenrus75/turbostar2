@@ -8,10 +8,13 @@ namespace tools
 
 std::string verilog_project_settings_validator::get_description() const
 {
-	return "Inspects or updates FPGA hardware project configuration (persisted in turbostar.json or project.json). "
-	       "When called without parameters or with action='get', reports current settings, detected EDA tools, "
-	       "discovered PCF pin constraint files, and missing parameter guidance. "
-	       "When called with configuration parameters or action='set', updates and saves the project settings.";
+	return "Inspects host EDA toolchain status and inspects or updates FPGA hardware project configuration "
+	       "(persisted in turbostar.json or project.json). "
+	       "Call with no parameters (or action='get') at the start of a session to check which EDA tools are installed "
+	       "(Verilator, verilator_coverage, C++ compiler/make/ccache, Yosys, nextpnr targets, SymbiYosys sby, "
+	       "SMT solvers, and optional tools like eqy/openFPGALoader/verible/cocotb) along with versions, paths, "
+	       "remediation hints for missing tools, current project settings, and discovered PCF constraint files. "
+	       "Call with configuration parameters (or action='set') to update and save project settings.";
 }
 
 nlohmann::json verilog_project_settings_validator::get_parameters_schema() const

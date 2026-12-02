@@ -558,7 +558,7 @@ int main(int argc, char **argv)
 	sub_timing->add_option("path", untrusted_path, "Target directory, RTL source file, or module name");
 
 	// Subcommand: config (verilog_project_settings + verilog_configure_testbench)
-	auto *sub_config = app.add_subcommand("config", "Inspect or update FPGA project and testbench configuration in turbostar.json");
+	auto *sub_config = app.add_subcommand("config", "Inspect EDA toolchain status and inspect/update FPGA project configuration in turbostar.json");
 	sub_config->fallthrough();
 	std::string cfg_target, cfg_device, cfg_package, cfg_top, cfg_pcf, cfg_sv_path, cfg_yosys_args, cfg_nextpnr_args, cfg_sby_path, cfg_toggle_info;
 	double cfg_freq = 0.0;
@@ -591,6 +591,10 @@ int main(int argc, char **argv)
 	sub_config->add_flag("--list-tb", cfg_tb_list, "List configured and auto-discovered testbenches");
 	sub_config->add_flag("--init-agents-md", cfg_init_agents_md,
 	                     "Install the SystemVerilog AGENTS.md playbook in the project root if not already present");
+
+	// Subcommand: tool-status (read-only alias for EDA toolchain & project configuration diagnostics)
+	auto *sub_tool_status = app.add_subcommand("tool-status", "Report installed EDA tools, versions, paths, and current FPGA project configuration");
+	sub_tool_status->fallthrough();
 
 	// Subcommand: map / project-map (verilog_project_map)
 	auto *sub_map = app.add_subcommand("map", "Map RTL module instantiation hierarchy, subdirectories, and testbench coverage");
@@ -899,6 +903,12 @@ int main(int argc, char **argv)
 	}
 
 	// Dispatch subcommands
+	if (*sub_tool_status) {
+		nlohmann::json j = nlohmann::json::object();
+		j["action"] = "get";
+		return run_validator_tool<tools::verilog_project_settings_validator>(j, cwd_str, framed_tables);
+	}
+
 	if (*sub_config) {
 		bool has_fpga_opts = !cfg_target.empty() || !cfg_device.empty() || !cfg_package.empty() ||
 		                     !cfg_top.empty() || (cfg_freq > 0.0) || !cfg_pcf.empty() ||

@@ -71,7 +71,7 @@ std::string verilog_project_settings_tool::execute(agentlib::tool_context &ctx)
 		}
 
 		cfg.active_config_file = path_used;
-		auto sys_tools = verilog::fpga_project_settings::detect_system_tools(cfg.sby_path);
+		auto sys_tools = verilog::fpga_project_settings::detect_system_tools(cfg.sby_path, /*probe_versions=*/true);
 
 		set_success(ctx);
 		std::string out = std::format("Successfully saved FPGA project configuration to `{}`.\n\n", path_used);
@@ -80,7 +80,7 @@ std::string verilog_project_settings_tool::execute(agentlib::tool_context &ctx)
 	}
 
 	// GET mode
-	auto sys_tools = verilog::fpga_project_settings::detect_system_tools(cfg.sby_path);
+	auto sys_tools = verilog::fpga_project_settings::detect_system_tools(cfg.sby_path, /*probe_versions=*/true);
 	set_success(ctx);
 	std::string summary = verilog::fpga_project_settings::format_summary(cfg, sys_tools, pcfs);
 

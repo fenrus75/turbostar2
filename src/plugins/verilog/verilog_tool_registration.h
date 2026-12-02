@@ -53,8 +53,8 @@ Tools in this family assist in SystemVerilog/Verilog RTL development, FPGA synth
 #### 1. Standard Edit – Compile – Test – Commit Workflow
 - **Get Started (`verilog_project_map`)**:
   Call `verilog_project_map()` first on an unfamiliar project to see the module instantiation tree, RTL/testbench subdirectories, and testbench coverage so you know which files to inspect with `fs_read_lines()` / `fs_batch_read()`.
-- **Initial Setup (`verilog_project_settings`, `verilog_configure_testbench`)**:
-  Configure target FPGA hardware (`target`, `device`, `package`, `top_module`, `freq_mhz`, and optional `sv_path` — auto-detected from `src/`, `sv/`, `rtl/`, or project root) and associate testbenches with RTL modules (`modules`, `level="quick"|"comprehensive"|"extreme"`, and optional per-module `hierarchical=true` default) in `turbostar.json`.
+- **Environment & Project Setup (`verilog_project_settings`, `verilog_configure_testbench`)**:
+  Call `verilog_project_settings()` with no arguments to inspect host EDA toolchain status (Verilator, `verilator_coverage`, C++ compiler/`make`/`ccache`, Yosys, installed `nextpnr` targets, SymbiYosys `sby`, SMT solvers, optional tools, versions, paths, and install hints for anything missing) alongside current `turbostar.json` settings. Call it with parameters to configure target FPGA hardware (`target`, `device`, `package`, `top_module`, `freq_mhz`, `sv_path`), and use `verilog_configure_testbench` to associate testbenches with RTL modules (`modules`, `level="quick"|"comprehensive"|"extreme"`, and optional per-module `hierarchical=true` default).
 - **Compile & Health Check (`verilog_compile`)**:
   Run `verilog_compile(module="...", lint_only=true)` for a fast Verilator syntax/lint pass, or `verilog_compile(module="...")` for full Verilator + Yosys synthesis + `nextpnr` place-and-route. It scopes files to the module's hierarchy, separates correctness/synthesis warnings from style notes, flags inferred latches and combinational loops, and writes the full raw log to `system://verilog/synthesis.log` (and per-module `system://verilog/design/<dir>/<module>.synthesis.log`).
 - **Simulate (`verilog_simulate`)**:

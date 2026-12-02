@@ -125,14 +125,36 @@ static void test_sby_path_settings_roundtrip()
 	assert(vps.validate_args(nlohmann::json{{"action", "set"}, {"sby_path", "~/external/oss-cad-suite/bin/sby"}}, ctx, err));
 	assert(!vps.validate_args(nlohmann::json{{"action", "set"}, {"sby_path", "bad\x1bpath"}}, ctx, err));
 
-	// Verify format_summary includes sby_path and System EDA Environment formal entries
+	// Verify format_summary includes sby_path and System EDA Environment entries
 	verilog::fpga_system_tools sys_tools;
+	sys_tools.verilator_path = "/usr/bin/verilator";
+	sys_tools.verilator_version = "Verilator 5.034";
+	sys_tools.verilator_coverage_path = "/usr/bin/verilator_coverage";
+	sys_tools.cxx_compiler_path = "/usr/bin/g++";
+	sys_tools.make_path = "/usr/bin/make";
+	sys_tools.yosys_path = "/opt/oss-cad-suite/bin/yosys";
+	sys_tools.yosys_version = "Yosys 0.51";
 	sys_tools.sby_path = "/opt/oss-cad-suite/bin/sby";
+	sys_tools.yosys_smtbmc_path = "/opt/oss-cad-suite/bin/yosys-smtbmc";
+	sys_tools.eqy_path = "/opt/oss-cad-suite/bin/eqy";
 	sys_tools.available_smt_solvers = {"bitwuzla", "z3"};
 	std::string summary = verilog::fpga_project_settings::format_summary(loaded, sys_tools, {});
 	assert(summary.find("sby_path") != std::string::npos);
+	assert(summary.find("Verilator 5.034") != std::string::npos);
+	assert(summary.find("verilator_coverage") != std::string::npos);
+	assert(summary.find("C++ Build Tools") != std::string::npos);
+	assert(summary.find("Yosys 0.51") != std::string::npos);
 	assert(summary.find("SymbiYosys (`sby`)") != std::string::npos);
+	assert(summary.find("yosys-smtbmc") != std::string::npos);
 	assert(summary.find("bitwuzla, z3") != std::string::npos);
+	assert(summary.find("`eqy`") != std::string::npos);
+	// Missing nextpnr targets triggers remediation hint
+	assert(summary.find("Missing EDA tools:") != std::string::npos);
+
+	// Verify remediation hint disappears when all core tools are present
+	sys_tools.available_targets = {"ice40"};
+	std::string complete_summary = verilog::fpga_project_settings::format_summary(loaded, sys_tools, {});
+	assert(complete_summary.find("Missing EDA tools:") == std::string::npos);
 
 	fs::remove_all(tmp_proj);
 }

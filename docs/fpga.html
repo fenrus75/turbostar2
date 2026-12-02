@@ -423,7 +423,7 @@ Max Internal Reg -&gt; Reg Depth: 25
           <ul class="detail-list" style="margin-bottom: 1rem;">
             <li><code>verilog_compile</code>: Dual Verilator lint (<code>lint_only=true</code> in ~0.13s) + Yosys synthesis with submodule scoping.</li>
             <li><code>verilog_project_map</code>: Instant RTL hierarchy tree with module ports, parameters, testbench bindings, and formal status.</li>
-            <li><code>verilog_project_settings</code>: Configure target FPGA family, part, package, top module, target clock MHz, and optional <code>sby_path</code>; inspects installed Yosys, <code>nextpnr</code>, <code>sby</code>, and SMT solvers.</li>
+            <li><code>verilog_project_settings</code>: Inspect host EDA toolchain status (Verilator, <code>verilator_coverage</code>, C++ build tools, Yosys, installed <code>nextpnr</code> targets, SymbiYosys <code>sby</code>, SMT solvers, optional tools, versions, paths, and remediation hints) and configure target FPGA family, part, package, top module, target clock MHz, and optional <code>sby_path</code>.</li>
           </ul>
         </article>
 
