@@ -50,6 +50,7 @@ struct fpga_system_tools {
 	// Synthesis & place-and-route toolchain
 	std::string yosys_path;
 	std::string yosys_version;
+	std::optional<bool> yosys_has_slang; // Probed when probe_versions=true: whether `yosys -m slang` supports `read_slang`
 	std::string nextpnr_ice40_path;
 	std::string nextpnr_generic_path;
 	std::string nextpnr_ecp5_path;

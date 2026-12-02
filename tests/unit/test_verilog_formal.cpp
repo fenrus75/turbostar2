@@ -134,6 +134,7 @@ static void test_sby_path_settings_roundtrip()
 	sys_tools.make_path = "/usr/bin/make";
 	sys_tools.yosys_path = "/opt/oss-cad-suite/bin/yosys";
 	sys_tools.yosys_version = "Yosys 0.51";
+	sys_tools.yosys_has_slang = true;
 	sys_tools.sby_path = "/opt/oss-cad-suite/bin/sby";
 	sys_tools.yosys_smtbmc_path = "/opt/oss-cad-suite/bin/yosys-smtbmc";
 	sys_tools.eqy_path = "/opt/oss-cad-suite/bin/eqy";
@@ -144,6 +145,7 @@ static void test_sby_path_settings_roundtrip()
 	assert(summary.find("verilator_coverage") != std::string::npos);
 	assert(summary.find("C++ Build Tools") != std::string::npos);
 	assert(summary.find("Yosys 0.51") != std::string::npos);
+	assert(summary.find("`slang` (`read_slang`) plugin available") != std::string::npos);
 	assert(summary.find("SymbiYosys (`sby`)") != std::string::npos);
 	assert(summary.find("yosys-smtbmc") != std::string::npos);
 	assert(summary.find("bitwuzla, z3") != std::string::npos);

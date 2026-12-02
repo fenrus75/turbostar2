@@ -189,6 +189,14 @@ fpga_system_tools fpga_project_settings::detect_system_tools(std::string_view co
 	if (probe_versions) {
 		tools.verilator_version = probe_tool_version(tools.verilator_path, "--version");
 		tools.yosys_version = probe_tool_version(tools.yosys_path, "-V");
+		if (!tools.yosys_path.empty()) {
+			std::string slang_cmd = fs_utils::format_command(
+				"{} -m slang -q -p \"help read_slang\" >/dev/null 2>&1 && echo SLANG_OK",
+				tools.yosys_path
+			);
+			std::string slang_out = fs_utils::execute_command_sync(slang_cmd, 2000);
+			tools.yosys_has_slang = (slang_out.find("SLANG_OK") != std::string::npos);
+		}
 		tools.sby_version = probe_tool_version(tools.sby_path, "--version");
 	}
 
@@ -486,7 +494,15 @@ std::string fpga_project_settings::format_summary(const fpga_target_config &cfg,
 			md += "- **C++ Build Tools**: *Not found (`g++`/`clang++`, `make`)*\n";
 		}
 	}
-	md += std::format("- **Yosys**: {}\n", fmt_tool_entry(tools.yosys_path, tools.yosys_version));
+	{
+		std::string yosys_line = fmt_tool_entry(tools.yosys_path, tools.yosys_version);
+		if (!tools.yosys_path.empty() && tools.yosys_has_slang.has_value()) {
+			yosys_line += *tools.yosys_has_slang
+				? " — `slang` (`read_slang`) plugin available"
+				: " — `slang` (`read_slang`) plugin not found (SV `bind` / formal falls back to `read -sv`)";
+		}
+		md += std::format("- **Yosys**: {}\n", yosys_line);
+	}
 	if (!tools.available_targets.empty()) {
 		std::string targets_str;
 		for (size_t i = 0; i < tools.available_targets.size(); ++i) {
