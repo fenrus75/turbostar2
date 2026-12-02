@@ -192,6 +192,12 @@ test_vcd_label_manager = executable('test_vcd_label_manager',
   include_directories: inc)
 test('unit_vcd_label_manager', test_vcd_label_manager, suite: 'plugins')
 
+test_vcd_quick_compare = executable('test_vcd_quick_compare',
+  ['unit/test_vcd_quick_compare.cpp'],
+  dependencies : [verilog_core_dep],
+  include_directories: inc)
+test('unit_vcd_quick_compare', test_vcd_quick_compare, suite: 'plugins')
+
 test_netlist_graph_analyzer = executable('test_netlist_graph_analyzer',
   ['unit/test_netlist_graph_analyzer.cpp'],
   dependencies : [verilog_core_dep],

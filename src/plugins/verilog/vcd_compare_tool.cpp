@@ -8,6 +8,8 @@
 #include <sstream>
 #include <algorithm>
 #include <set>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace tools
 {
@@ -443,6 +445,58 @@ std::string vcd_compare_tool::execute(agentlib::tool_context &ctx)
 	return ss.str();
 }
 
+vcd_compare_tool::quick_compare_summary vcd_compare_tool::make_identical_summary(
+	const verilog::vcd_parser &parser,
+	std::string_view scope
+)
+{
+	quick_compare_summary res;
+
+	auto detected = parser.detect_clock();
+	if (!detected) {
+		return res;
+	}
+	const std::string &clock_name = detected->signal_name;
+	const auto *clk_sig = parser.find_signal(clock_name);
+	if (!clk_sig || !parser.get_transitions(clk_sig->id_code)) {
+		return res;
+	}
+
+	auto count_filtered_signals = [&](std::string_view target_scope) -> size_t {
+		std::unordered_set<std::string_view> seen;
+		for (const auto &sig : parser.get_signals()) {
+			if (sig.full_name == clock_name) {
+				continue;
+			}
+			if (!target_scope.empty()) {
+				if (sig.scope != target_scope &&
+				    !(sig.scope.size() > target_scope.size() &&
+				      sig.scope.starts_with(target_scope) &&
+				      sig.scope[target_scope.size()] == '.')) {
+					continue;
+				}
+			}
+			seen.insert(sig.full_name);
+		}
+		return seen.size();
+	};
+
+	size_t sig_count = count_filtered_signals(scope);
+	if (sig_count == 0 && !scope.empty()) {
+		sig_count = count_filtered_signals("");
+	}
+	if (sig_count == 0) {
+		return res;
+	}
+
+	res.common_signals = sig_count;
+	res.cycles_a = detected->posedge_count;
+	res.cycles_b = detected->posedge_count;
+	res.ok = true;
+	res.identical = true;
+	return res;
+}
+
 vcd_compare_tool::quick_compare_summary vcd_compare_tool::quick_compare(
 	std::string_view safe_path_a,
 	std::string_view safe_path_b,
@@ -457,6 +511,10 @@ vcd_compare_tool::quick_compare_summary vcd_compare_tool::quick_compare(
 		return res;
 	}
 	const auto &parser_a = *parser_ptr_a;
+
+	if (safe_path_a == safe_path_b) {
+		return make_identical_summary(parser_a, scope);
+	}
 
 	std::string err_b;
 	auto parser_ptr_b = verilog::vcd_parser_cache::get_instance().get_or_parse(std::string(safe_path_b), err_b);
@@ -474,122 +532,222 @@ vcd_compare_tool::quick_compare_summary vcd_compare_tool::quick_compare(
 		return res;
 	}
 
-	if (!parser_a.find_signal(clock_name) || !parser_b.find_signal(clock_name)) {
+	const auto *clk_sig_a = parser_a.find_signal(clock_name);
+	const auto *clk_sig_b = parser_b.find_signal(clock_name);
+	if (!clk_sig_a || !clk_sig_b ||
+	    !parser_a.get_transitions(clk_sig_a->id_code) ||
+	    !parser_b.get_transitions(clk_sig_b->id_code)) {
 		return res;
 	}
 
-	auto get_filtered_signals = [&](const verilog::vcd_parser &parser, std::string_view target_scope) -> std::set<std::string> {
-		std::set<std::string> out;
+	auto collect_filtered_signals = [&](const verilog::vcd_parser &parser, std::string_view target_scope)
+		-> std::unordered_map<std::string_view, const verilog::vcd_signal *> {
+		std::unordered_map<std::string_view, const verilog::vcd_signal *> out;
 		for (const auto &sig : parser.get_signals()) {
 			if (sig.full_name == clock_name) {
 				continue;
 			}
 			if (!target_scope.empty()) {
-				std::string sc(target_scope);
-				if (sig.scope != sc && !sig.scope.starts_with(sc + ".")) {
+				if (sig.scope != target_scope &&
+				    !(sig.scope.size() > target_scope.size() &&
+				      sig.scope.starts_with(target_scope) &&
+				      sig.scope[target_scope.size()] == '.')) {
 					continue;
 				}
 			}
-			out.insert(sig.full_name);
+			out.emplace(sig.full_name, &sig);
 		}
 		return out;
 	};
 
-	std::set<std::string> sigs_a = get_filtered_signals(parser_a, scope);
-	std::set<std::string> sigs_b = get_filtered_signals(parser_b, scope);
+	auto sigs_a = collect_filtered_signals(parser_a, scope);
+	auto sigs_b = collect_filtered_signals(parser_b, scope);
 	if (sigs_a.empty() || sigs_b.empty()) {
-		sigs_a = get_filtered_signals(parser_a, "");
-		sigs_b = get_filtered_signals(parser_b, "");
+		sigs_a = collect_filtered_signals(parser_a, "");
+		sigs_b = collect_filtered_signals(parser_b, "");
 	}
 
-	std::vector<std::string> common_signals;
-	for (const auto &s : sigs_a) {
-		if (sigs_b.contains(s)) {
-			common_signals.push_back(s);
-		} else {
+	struct stream_signal {
+		const std::vector<verilog::vcd_transition> *trans_a{nullptr};
+		const std::vector<verilog::vcd_transition> *trans_b{nullptr};
+		size_t idx_a{0};
+		size_t idx_b{0};
+		std::string_view cur_a;
+		std::string_view cur_b;
+		int bit_width_a{1};
+		int bit_width_b{1};
+
+		const std::vector<verilog::vcd_transition> *qual_trans_a{nullptr};
+		const std::vector<verilog::vcd_transition> *qual_trans_b{nullptr};
+		size_t qual_idx_a{0};
+		size_t qual_idx_b{0};
+		std::string_view cur_qual_a;
+		std::string_view cur_qual_b;
+		bool has_qual_a{false};
+		bool has_qual_b{false};
+		bool qual_active_low_a{false};
+		bool qual_active_low_b{false};
+
+		uint8_t differs{0};
+		uint8_t ever_differed{0};
+	};
+
+	std::vector<stream_signal> streams;
+	streams.reserve(std::min(sigs_a.size(), sigs_b.size()));
+
+	auto &label_mgr = verilog::vcd_label_manager::get_instance();
+	const auto &file_a = parser_a.get_file_path();
+	const auto &file_b = parser_b.get_file_path();
+
+	for (const auto &[name, sig_a] : sigs_a) {
+		auto it_b = sigs_b.find(name);
+		if (it_b == sigs_b.end()) {
 			res.unique_a_signals++;
+			continue;
 		}
+		const auto *sig_b = it_b->second;
+
+		stream_signal ss;
+		ss.trans_a = parser_a.get_transitions(sig_a->id_code);
+		ss.trans_b = parser_b.get_transitions(sig_b->id_code);
+		ss.bit_width_a = sig_a->bit_width;
+		ss.bit_width_b = sig_b->bit_width;
+
+		auto [qual_name_a, active_low_a] = label_mgr.find_qualifier(file_a, sig_a->full_name);
+		if (!qual_name_a.empty()) {
+			if (const auto *qsig_a = parser_a.find_signal(qual_name_a, sig_a->scope)) {
+				ss.has_qual_a = true;
+				ss.qual_active_low_a = active_low_a;
+				ss.qual_trans_a = parser_a.get_transitions(qsig_a->id_code);
+			}
+		}
+		auto [qual_name_b, active_low_b] = label_mgr.find_qualifier(file_b, sig_b->full_name);
+		if (!qual_name_b.empty()) {
+			if (const auto *qsig_b = parser_b.find_signal(qual_name_b, sig_b->scope)) {
+				ss.has_qual_b = true;
+				ss.qual_active_low_b = active_low_b;
+				ss.qual_trans_b = parser_b.get_transitions(qsig_b->id_code);
+			}
+		}
+
+		streams.push_back(ss);
 	}
-	for (const auto &s : sigs_b) {
-		if (!sigs_a.contains(s)) {
+	for (const auto &[name, _] : sigs_b) {
+		if (!sigs_a.contains(name)) {
 			res.unique_b_signals++;
 		}
 	}
 
-	res.common_signals = common_signals.size();
-	if (common_signals.empty()) {
+	res.common_signals = streams.size();
+	if (streams.empty()) {
 		return res;
 	}
 
-	std::string sample_err_a;
-	auto samples_a = parser_a.sample_wave(
-		clock_name,
-		"posedge",
-		common_signals,
-		std::nullopt,
-		std::nullopt,
-		std::nullopt,
-		std::nullopt,
-		0,
-		sample_err_a,
-		false
-	);
-	if (!sample_err_a.empty()) {
-		return res;
-	}
+	// Stream directly over clock posedge timestamps without materializing vcd_sample_point maps
+	auto edges_a = parser_a.get_clock_edge_times(clock_name, "posedge");
+	auto edges_b = parser_b.get_clock_edge_times(clock_name, "posedge");
 
-	std::string sample_err_b;
-	auto samples_b = parser_b.sample_wave(
-		clock_name,
-		"posedge",
-		common_signals,
-		std::nullopt,
-		std::nullopt,
-		std::nullopt,
-		std::nullopt,
-		0,
-		sample_err_b,
-		false
-	);
-	if (!sample_err_b.empty()) {
-		return res;
-	}
+	res.cycles_a = edges_a.size();
+	res.cycles_b = edges_b.size();
 
-	res.cycles_a = samples_a.size();
-	res.cycles_b = samples_b.size();
-
-	size_t compared_cycles = std::min(samples_a.size(), samples_b.size());
-	std::set<std::string> diff_sigs;
+	const size_t compared_cycles = std::min(edges_a.size(), edges_b.size());
+	size_t active_diff_count = 0;
 
 	for (size_t i = 0; i < compared_cycles; ++i) {
-		const auto &sa = samples_a[i];
-		const auto &sb = samples_b[i];
-		bool cycle_diff = false;
+		const uint64_t ta = edges_a[i];
+		const uint64_t tb = edges_b[i];
+		const bool is_first = (i == 0);
 
-		for (const auto &sig : common_signals) {
-			auto it_a = sa.signal_values.find(sig);
-			auto it_b = sb.signal_values.find(sig);
-			std::string_view va = (it_a != sa.signal_values.end()) ? std::string_view(it_a->second) : std::string_view{};
-			std::string_view vb = (it_b != sb.signal_values.end()) ? std::string_view(it_b->second) : std::string_view{};
-
-			if (va == "-" && vb == "-") {
-				continue;
+		for (auto &s : streams) {
+			bool changed = is_first;
+			if (s.trans_a) {
+				const auto &va = *s.trans_a;
+				while (s.idx_a < va.size() && va[s.idx_a].timestamp <= ta) {
+					s.cur_a = va[s.idx_a].value;
+					++s.idx_a;
+					changed = true;
+				}
 			}
-			if (va != vb) {
-				cycle_diff = true;
-				diff_sigs.insert(sig);
+			if (s.trans_b) {
+				const auto &vb = *s.trans_b;
+				while (s.idx_b < vb.size() && vb[s.idx_b].timestamp <= tb) {
+					s.cur_b = vb[s.idx_b].value;
+					++s.idx_b;
+					changed = true;
+				}
+			}
+			if (s.qual_trans_a) {
+				const auto &qa = *s.qual_trans_a;
+				while (s.qual_idx_a < qa.size() && qa[s.qual_idx_a].timestamp <= ta) {
+					s.cur_qual_a = qa[s.qual_idx_a].value;
+					++s.qual_idx_a;
+					changed = true;
+				}
+			}
+			if (s.qual_trans_b) {
+				const auto &qb = *s.qual_trans_b;
+				while (s.qual_idx_b < qb.size() && qb[s.qual_idx_b].timestamp <= tb) {
+					s.cur_qual_b = qb[s.qual_idx_b].value;
+					++s.qual_idx_b;
+					changed = true;
+				}
+			}
+
+			if (changed) {
+				bool now_diff = false;
+				const bool valid_a = !s.has_qual_a ||
+					verilog::vcd_label_manager::is_qualifier_valid(s.cur_qual_a, s.qual_active_low_a);
+				const bool valid_b = !s.has_qual_b ||
+					verilog::vcd_label_manager::is_qualifier_valid(s.cur_qual_b, s.qual_active_low_b);
+
+				if (!valid_a && !valid_b) {
+					now_diff = false;
+				} else if (valid_a != valid_b) {
+					now_diff = true;
+				} else {
+					const std::string_view ra = s.cur_a.empty() ? std::string_view("x") : s.cur_a;
+					const std::string_view rb = s.cur_b.empty() ? std::string_view("x") : s.cur_b;
+					if (ra != rb) {
+						const std::string fa = (s.bit_width_a > 1)
+							? verilog::vcd_parser::format_binary_as_hex(ra)
+							: std::string(ra);
+						const std::string fb = (s.bit_width_b > 1)
+							? verilog::vcd_parser::format_binary_as_hex(rb)
+							: std::string(rb);
+						now_diff = (fa != fb);
+					}
+				}
+
+				const uint8_t new_flag = now_diff ? 1 : 0;
+				if (new_flag != s.differs) {
+					s.differs = new_flag;
+					if (new_flag != 0) {
+						++active_diff_count;
+					} else {
+						--active_diff_count;
+					}
+				}
+				if (new_flag != 0) {
+					s.ever_differed = 1;
+				}
 			}
 		}
 
-		if (cycle_diff) {
+		if (active_diff_count > 0) {
 			if (res.divergent_cycles == 0) {
-				res.first_divergent_tick = sa.tick;
+				res.first_divergent_tick = i;
 			}
-			res.divergent_cycles++;
+			++res.divergent_cycles;
 		}
 	}
 
-	res.divergent_signals = diff_sigs.size();
+	size_t diff_sig_count = 0;
+	for (const auto &s : streams) {
+		if (s.ever_differed != 0) {
+			++diff_sig_count;
+		}
+	}
+	res.divergent_signals = diff_sig_count;
 	res.ok = true;
 	res.identical = (res.divergent_cycles == 0 && res.cycles_a == res.cycles_b && res.common_signals > 0);
 	return res;

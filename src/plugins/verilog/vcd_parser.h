@@ -1,16 +1,23 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace verilog
 {
+
+struct vcd_transition {
+	uint64_t timestamp{0};
+	std::string value;
+};
 
 struct vcd_signal {
 	std::string full_name;    // e.g. "tb_main.uut.cpu8008.opcode"
@@ -65,9 +72,16 @@ class vcd_parser
 	const std::string &get_date() const noexcept { return date_; }
 	const std::string &get_version() const noexcept { return version_; }
 	const std::string &get_timescale() const noexcept { return timescale_; }
+	const std::string &get_file_path() const noexcept { return file_path_; }
 	uint64_t get_start_time() const noexcept { return start_time_; }
 	uint64_t get_end_time() const noexcept { return end_time_; }
 	const std::vector<vcd_signal> &get_signals() const noexcept { return signals_; }
+
+	// Direct read-only access to the sorted per-ID transition vector (nullptr if no transitions recorded)
+	const std::vector<vcd_transition> *get_transitions(std::string_view id_code) const noexcept;
+
+	// Format a raw VCD binary string (e.g. "00110110") as canonical hexadecimal ("0x36")
+	static std::string format_binary_as_hex(std::string_view bin);
 
 	// Signal lookups with optional context scope preference for ambiguous suffix/leaf matches
 	const vcd_signal *find_signal(std::string_view name_or_path, std::string_view preferred_scope = "") const;
@@ -140,9 +154,16 @@ class vcd_parser
 	std::map<std::string, std::vector<size_t>> id_to_signals_; // id_code -> list of indices in signals_
 	std::map<std::string, size_t> name_to_signal_idx_;         // full_name -> index in signals_
 
-	// Time-stamped raw value changes: id_code -> map of timestamp -> raw value string
-	// (e.g. "0", "1", "00110110")
-	std::map<std::string, std::map<uint64_t, std::string>> id_transitions_;
+	struct transparent_string_hash {
+		using is_transparent = void;
+		size_t operator()(std::string_view sv) const noexcept { return std::hash<std::string_view>{}(sv); }
+		size_t operator()(const std::string &s) const noexcept { return std::hash<std::string_view>{}(s); }
+		size_t operator()(const char *s) const noexcept { return std::hash<std::string_view>{}(s); }
+	};
+
+	// Time-stamped raw value changes: id_code -> monotonically sorted vector of (timestamp, raw value string).
+	// VCD streams are timestamp-ordered, so contiguous vectors avoid per-transition red-black tree nodes.
+	std::unordered_map<std::string, std::vector<vcd_transition>, transparent_string_hash, std::equal_to<>> id_transitions_;
 	std::vector<uint64_t> timestamps_;
 
 	void parse_header_tokens(std::string_view content, std::string &out_error);

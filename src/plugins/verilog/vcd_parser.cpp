@@ -2,6 +2,7 @@
 #include "mapped_file.h"
 #include "vcd_label_manager.h"
 #include <algorithm>
+#include <charconv>
 #include <fstream>
 #include <format>
 #include <sstream>
@@ -240,6 +241,20 @@ void vcd_parser::parse_header_tokens(std::string_view content, std::string &/*ou
 	}
 }
 
+const std::vector<vcd_transition> *vcd_parser::get_transitions(std::string_view id_code) const noexcept
+{
+	auto it = id_transitions_.find(id_code);
+	if (it == id_transitions_.end()) {
+		return nullptr;
+	}
+	return &it->second;
+}
+
+std::string vcd_parser::format_binary_as_hex(std::string_view bin)
+{
+	return binary_to_hex(bin);
+}
+
 void vcd_parser::parse_body_tokens(std::string_view content)
 {
 	id_transitions_.clear();
@@ -247,29 +262,77 @@ void vcd_parser::parse_body_tokens(std::string_view content)
 
 	// Find the end of definitions
 	size_t pos = content.find("$enddefinitions");
-	if (pos != std::string::npos) {
+	if (pos != std::string_view::npos) {
 		pos = content.find("$end", pos + 15);
-		if (pos != std::string::npos) {
+		if (pos != std::string_view::npos) {
 			pos += 4;
+		} else {
+			pos = content.size();
 		}
 	} else {
 		pos = 0;
 	}
 
+	// Pre-size hash table to avoid rehashing during body scan
+	if (!id_to_signals_.empty()) {
+		id_transitions_.reserve(id_to_signals_.size());
+	}
+
+	auto is_ws = [](char c) noexcept -> bool {
+		return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+	};
+
+	// Zero-copy tokenizer directly over the memory-mapped VCD buffer
+	const size_t n = content.size();
+	auto next_token = [&]() noexcept -> std::string_view {
+		while (pos < n && is_ws(content[pos])) {
+			++pos;
+		}
+		if (pos >= n) {
+			return {};
+		}
+		size_t start = pos;
+		while (pos < n && !is_ws(content[pos])) {
+			++pos;
+		}
+		return content.substr(start, pos - start);
+	};
+
 	uint64_t current_time = 0;
 	bool has_time = false;
+	bool out_of_order = false;
 
-	// Parse simulation tokens
-	std::string remaining_str(content.data() + pos, content.size() - pos);
-	std::istringstream stream(remaining_str);
-	std::string token;
+	auto record_transition = [&](std::string_view id, std::string_view val) {
+		auto it = id_transitions_.find(id);
+		if (it == id_transitions_.end()) {
+			auto [inserted, _] = id_transitions_.emplace(std::string(id), std::vector<vcd_transition>{});
+			it = inserted;
+		}
+		auto &vec = it->second;
+		if (!vec.empty() && vec.back().timestamp == current_time) {
+			vec.back().value.assign(val);
+		} else {
+			if (!vec.empty() && current_time < vec.back().timestamp) {
+				out_of_order = true;
+			}
+			vec.push_back(vcd_transition{current_time, std::string(val)});
+		}
+	};
 
-	while (stream >> token) {
-		if (token.empty()) continue;
+	while (true) {
+		std::string_view token = next_token();
+		if (token.empty()) {
+			break;
+		}
 
-		if (token.front() == '#') {
-			try {
-				current_time = std::stoull(token.substr(1));
+		char first = token.front();
+		if (first == '#') {
+			uint64_t parsed_time = 0;
+			const char *begin = token.data() + 1;
+			const char *end = token.data() + token.size();
+			auto [ptr, ec] = std::from_chars(begin, end, parsed_time);
+			if (ec == std::errc{} && ptr != begin) {
+				current_time = parsed_time;
 				if (!has_time) {
 					start_time_ = current_time;
 					has_time = true;
@@ -278,25 +341,51 @@ void vcd_parser::parse_body_tokens(std::string_view content)
 				if (timestamps_.empty() || timestamps_.back() != current_time) {
 					timestamps_.push_back(current_time);
 				}
-			} catch (...) {}
-		} else if (token.front() == 'b' || token.front() == 'B' || token.front() == 'r' || token.front() == 'R') {
-			// Vector or real format: b0011 <id>
-			std::string val = token.substr(1);
-			std::string id;
-			if (stream >> id) {
-				id_transitions_[id][current_time] = val;
 			}
-		} else if (token.front() == '0' || token.front() == '1' || token.front() == 'x' || token.front() == 'X' || token.front() == 'z' || token.front() == 'Z') {
+		} else if (first == 'b' || first == 'B' || first == 'r' || first == 'R') {
+			// Vector or real format: b0011 <id>
+			std::string_view val = token.substr(1);
+			std::string_view id = next_token();
+			if (!id.empty()) {
+				record_transition(id, val);
+			}
+		} else if (first == '0' || first == '1' || first == 'x' || first == 'X' || first == 'z' || first == 'Z') {
 			if (token.size() > 1) {
 				// Scalar format: 0<id> or 1<id>
-				char val = token[0];
-				std::string id = token.substr(1);
-				id_transitions_[id][current_time] = std::string(1, val);
+				std::string_view val = token.substr(0, 1);
+				std::string_view id = token.substr(1);
+				record_transition(id, val);
 			}
-		} else if (token.front() == '$') {
+		} else if (first == '$') {
 			// Skip dump commands like $dumpvars, $dumpall, $end
-			std::string skip;
-			while (stream >> skip && skip != "$end") {}
+			while (true) {
+				std::string_view skip = next_token();
+				if (skip.empty() || skip == "$end") {
+					break;
+				}
+			}
+		}
+	}
+
+	// Preserve sorted invariant if a non-standard VCD had out-of-order timestamps
+	if (out_of_order) {
+		for (auto &[id, vec] : id_transitions_) {
+			std::ranges::stable_sort(vec, [](const vcd_transition &a, const vcd_transition &b) {
+				return a.timestamp < b.timestamp;
+			});
+			// Deduplicate identical timestamps, keeping the last recorded value
+			auto write = vec.begin();
+			for (auto read = vec.begin(); read != vec.end(); ++read) {
+				if (write != vec.begin() && std::prev(write)->timestamp == read->timestamp) {
+					std::prev(write)->value = std::move(read->value);
+				} else {
+					if (write != read) {
+						*write = std::move(*read);
+					}
+					++write;
+				}
+			}
+			vec.erase(write, vec.end());
 		}
 	}
 }
@@ -540,9 +629,16 @@ std::vector<vcd_sample_point> vcd_parser::sample_wave(
 		const vcd_signal *signal{nullptr};
 		const vcd_signal *qualifier_signal{nullptr};
 		bool qualifier_active_low{false};
+		const std::vector<vcd_transition> *sig_trans{nullptr};
+		size_t sig_idx{0};
+		std::string_view cur_val;
+		const std::vector<vcd_transition> *qual_trans{nullptr};
+		size_t qual_idx{0};
+		std::string_view cur_qual_val;
 	};
 
 	std::vector<requested_desc> reqs;
+	reqs.reserve(requested_signals.size());
 	std::string last_resolved_scope(initial_preferred_scope);
 
 	for (const auto &req_str : requested_signals) {
@@ -559,6 +655,7 @@ std::vector<vcd_sample_point> vcd_parser::sample_wave(
 			return {};
 		}
 		last_resolved_scope = desc.signal->scope;
+		desc.sig_trans = get_transitions(desc.signal->id_code);
 
 		// Check if signal has a qualifier bound in vcd_label_manager
 		auto [qual_name, active_low] = verilog::vcd_label_manager::get_instance().find_qualifier(
@@ -567,9 +664,12 @@ std::vector<vcd_sample_point> vcd_parser::sample_wave(
 		if (!qual_name.empty()) {
 			desc.qualifier_signal = find_signal(qual_name, desc.signal->scope);
 			desc.qualifier_active_low = active_low;
+			if (desc.qualifier_signal) {
+				desc.qual_trans = get_transitions(desc.qualifier_signal->id_code);
+			}
 		}
 
-		reqs.push_back(desc);
+		reqs.push_back(std::move(desc));
 	}
 
 	// Collect sample events (timestamps and edges)
@@ -597,10 +697,6 @@ std::vector<vcd_sample_point> vcd_parser::sample_wave(
 	size_t last_tick = end_tick.value_or(sample_events.size() > 0 ? sample_events.size() - 1 : 0);
 
 	std::vector<vcd_sample_point> results;
-
-	// State tracking for all requested signal IDs
-	std::map<std::string, std::string> current_values; // id_code -> current raw string
-	auto time_it = timestamps_.begin();
 
 	// State tracking for collapsing consecutive identical idle cycles
 	bool has_current_run = false;
@@ -638,31 +734,7 @@ std::vector<vcd_sample_point> vcd_parser::sample_wave(
 	for (size_t i = 0; i < sample_events.size(); ++i) {
 		const auto &event = sample_events[i];
 
-		// Advance state of all signals up to event.timestamp
-		while (time_it != timestamps_.end() && *time_it <= event.timestamp) {
-			uint64_t t = *time_it;
-			for (const auto &r : reqs) {
-				const auto &trans_map = id_transitions_.find(r.signal->id_code);
-				if (trans_map != id_transitions_.end()) {
-					auto v_it = trans_map->second.find(t);
-					if (v_it != trans_map->second.end()) {
-						current_values[r.signal->id_code] = v_it->second;
-					}
-				}
-				if (r.qualifier_signal) {
-					const auto &q_map = id_transitions_.find(r.qualifier_signal->id_code);
-					if (q_map != id_transitions_.end()) {
-						auto v_it = q_map->second.find(t);
-						if (v_it != q_map->second.end()) {
-							current_values[r.qualifier_signal->id_code] = v_it->second;
-						}
-					}
-				}
-			}
-			++time_it;
-		}
-
-		// Filter by tick index
+		// Filter by tick index before advancing per-signal transition cursors
 		if (i < first_tick) continue;
 		if (i > last_tick) break;
 
@@ -675,12 +747,27 @@ std::vector<vcd_sample_point> vcd_parser::sample_wave(
 		pt.timestamp = event.timestamp;
 		pt.edge = event.edge;
 
-		for (const auto &r : reqs) {
+		// Advance monotonic per-signal cursors up to event.timestamp in O(transitions) amortized time
+		for (auto &r : reqs) {
+			if (r.sig_trans) {
+				const auto &vec = *r.sig_trans;
+				while (r.sig_idx < vec.size() && vec[r.sig_idx].timestamp <= event.timestamp) {
+					r.cur_val = vec[r.sig_idx].value;
+					++r.sig_idx;
+				}
+			}
+			if (r.qual_trans) {
+				const auto &qvec = *r.qual_trans;
+				while (r.qual_idx < qvec.size() && qvec[r.qual_idx].timestamp <= event.timestamp) {
+					r.cur_qual_val = qvec[r.qual_idx].value;
+					++r.qual_idx;
+				}
+			}
+
 			// Check qualifier validity if present
 			bool is_valid = true;
 			if (r.qualifier_signal) {
-				std::string q_val = current_values[r.qualifier_signal->id_code];
-				is_valid = verilog::vcd_label_manager::is_qualifier_valid(q_val, r.qualifier_active_low);
+				is_valid = verilog::vcd_label_manager::is_qualifier_valid(r.cur_qual_val, r.qualifier_active_low);
 			}
 
 			if (!is_valid) {
@@ -690,22 +777,21 @@ std::vector<vcd_sample_point> vcd_parser::sample_wave(
 				continue;
 			}
 
-			std::string raw = current_values[r.signal->id_code];
-			if (raw.empty()) raw = "x";
+			std::string_view raw_sv = r.cur_val.empty() ? std::string_view("x") : r.cur_val;
 
 			std::string formatted;
 			char eff_fmt = (r.format_override != ' ')
 				? r.format_override
 				: (r.signal->bit_width > 1 ? default_radix : 'b');
 			if (eff_fmt == 'b') {
-				formatted = raw;
+				formatted = std::string(raw_sv);
 			} else if (eff_fmt == 'd') {
-				formatted = binary_to_dec(raw);
+				formatted = binary_to_dec(raw_sv);
 			} else {
-				formatted = binary_to_hex(raw);
+				formatted = binary_to_hex(raw_sv);
 			}
-			pt.signal_values[r.key] = formatted;
-			pt.signal_raw_values[r.key] = raw;
+			pt.signal_values[r.key] = std::move(formatted);
+			pt.signal_raw_values[r.key] = std::string(raw_sv);
 			pt.signal_full_names[r.key] = r.signal->full_name;
 		}
 
@@ -772,13 +858,13 @@ vcd_signal_stats vcd_parser::compute_signal_stats(
 	bool has_real_toggle = false;
 	uint64_t raw_first_toggle_time = 0;
 	auto trans_it = transitions.begin();
-	std::string initial_val = trans_it->second;
+	std::string_view initial_val = trans_it->value;
 	++trans_it;
 
 	while (trans_it != transitions.end()) {
-		if (trans_it->second != initial_val) {
+		if (trans_it->value != initial_val) {
 			has_real_toggle = true;
-			raw_first_toggle_time = trans_it->first;
+			raw_first_toggle_time = trans_it->timestamp;
 			break;
 		}
 		++trans_it;
@@ -831,18 +917,15 @@ vcd_signal_stats vcd_parser::compute_signal_stats(
 				file_path_, sig.full_name
 			);
 			const vcd_signal *qual_sig = !qual_name.empty() ? find_signal(qual_name, sig.scope) : nullptr;
-			const auto *qual_transitions = (qual_sig && id_transitions_.contains(qual_sig->id_code))
-				? &id_transitions_.at(qual_sig->id_code) : nullptr;
+			const auto *qual_transitions = qual_sig ? get_transitions(qual_sig->id_code) : nullptr;
 
-			// Helper to get signal value at timestamp
-			auto get_val_at = [&](const std::map<uint64_t, std::string> &m, uint64_t target_t) -> std::string {
-				auto up = m.upper_bound(target_t);
-				if (up == m.begin()) return "";
-				--up;
-				return up->second;
-			};
+			// Monotonically advancing cursors over sorted transition vectors (O(cycles + transitions))
+			size_t sig_idx = 0;
+			std::string_view cur_sig_val;
+			size_t qual_idx = 0;
+			std::string_view cur_qual_val;
 
-			std::string prev_val;
+			std::string_view prev_val;
 			size_t valid_cycles = 0;
 			size_t toggled_cycles = 0;
 			bool found_first_tick = false;
@@ -851,8 +934,12 @@ vcd_signal_stats vcd_parser::compute_signal_stats(
 				uint64_t t = posedge_times[tick];
 				bool is_valid = true;
 				if (qual_transitions) {
-					std::string q_val = get_val_at(*qual_transitions, t);
-					is_valid = verilog::vcd_label_manager::is_qualifier_valid(q_val, active_low);
+					const auto &qvec = *qual_transitions;
+					while (qual_idx < qvec.size() && qvec[qual_idx].timestamp <= t) {
+						cur_qual_val = qvec[qual_idx].value;
+						++qual_idx;
+					}
+					is_valid = verilog::vcd_label_manager::is_qualifier_valid(cur_qual_val, active_low);
 				}
 
 				if (!is_valid) {
@@ -861,8 +948,13 @@ vcd_signal_stats vcd_parser::compute_signal_stats(
 					continue;
 				}
 
+				while (sig_idx < transitions.size() && transitions[sig_idx].timestamp <= t) {
+					cur_sig_val = transitions[sig_idx].value;
+					++sig_idx;
+				}
+
 				valid_cycles++;
-				std::string curr_val = get_val_at(transitions, t);
+				std::string_view curr_val = cur_sig_val;
 
 				if (valid_cycles > 1) {
 					if (!prev_val.empty() && prev_val != "-" && curr_val != prev_val) {
@@ -921,19 +1013,22 @@ uint64_t vcd_parser::get_signal_since_time(const vcd_signal &sig, uint64_t targe
 	}
 
 	const auto &transitions = it->second;
-	auto up = transitions.upper_bound(target_time);
+	auto up = std::upper_bound(
+		transitions.begin(), transitions.end(), target_time,
+		[](uint64_t t, const vcd_transition &entry) noexcept { return t < entry.timestamp; }
+	);
 	if (up == transitions.begin()) {
 		return 0;
 	}
 	--up;
 
-	const std::string &val_at_target = up->second;
-	uint64_t change_time = up->first;
+	std::string_view val_at_target = up->value;
+	uint64_t change_time = up->timestamp;
 	auto scan = up;
 	while (scan != transitions.begin()) {
 		auto prev = std::prev(scan);
-		if (prev->second == val_at_target) {
-			change_time = prev->first;
+		if (prev->value == val_at_target) {
+			change_time = prev->timestamp;
 			scan = prev;
 		} else {
 			break;

@@ -779,12 +779,24 @@ tb_run_outcome run_compiled_testbench(
 
 	bool had_prior_lastpass = expects_vcd && fs::exists(vcd_lastpass_full_path, ec) && fs::is_regular_file(vcd_lastpass_full_path, ec);
 	auto files_byte_identical = [](const fs::path &a, const fs::path &b) -> bool {
+		std::error_code sz_ec;
+		const auto sz_a = fs::file_size(a, sz_ec);
+		if (sz_ec) {
+			return false;
+		}
+		const auto sz_b = fs::file_size(b, sz_ec);
+		if (sz_ec || sz_a != sz_b) {
+			return false;
+		}
+		if (sz_a == 0) {
+			return true;
+		}
 		mapped_file mf_a;
 		mapped_file mf_b;
 		std::string err_a;
 		std::string err_b;
-		if (!mf_a.open(a.string(), err_a, /*populate=*/true) ||
-		    !mf_b.open(b.string(), err_b, /*populate=*/true)) {
+		if (!mf_a.open(a.string(), err_a, /*populate=*/false) ||
+		    !mf_b.open(b.string(), err_b, /*populate=*/false)) {
 			return false;
 		}
 		if (mf_a.size() != mf_b.size()) {
@@ -815,15 +827,23 @@ tb_run_outcome run_compiled_testbench(
 				}
 			}
 
-			// Compare against .previous.vcd and prior .lastpass.vcd BEFORE overwriting .lastpass.vcd on PASS
+			// Compare against .previous.vcd and prior .lastpass.vcd BEFORE overwriting .lastpass.vcd on PASS.
+			// Fast path: if the reference VCD is byte-identical to the new VCD, avoid parsing the
+			// reference file or scanning cycles at all.
 			vcd_compare_tool::quick_compare_summary prev_cmp;
 			if (saved_previous) {
-				prev_cmp = vcd_compare_tool::quick_compare(vcd_prev_full_path.string(), vcd_full_path.string(), suggested_scope);
+				if (files_byte_identical(vcd_prev_full_path, vcd_full_path)) {
+					prev_cmp = vcd_compare_tool::make_identical_summary(parser, suggested_scope);
+				} else {
+					prev_cmp = vcd_compare_tool::quick_compare(vcd_prev_full_path.string(), vcd_full_path.string(), suggested_scope);
+				}
 			}
 			vcd_compare_tool::quick_compare_summary lp_cmp;
 			if (had_prior_lastpass) {
 				if (saved_previous && !prev_differs_from_lastpass) {
 					lp_cmp = prev_cmp;
+				} else if (files_byte_identical(vcd_lastpass_full_path, vcd_full_path)) {
+					lp_cmp = vcd_compare_tool::make_identical_summary(parser, suggested_scope);
 				} else {
 					lp_cmp = vcd_compare_tool::quick_compare(vcd_lastpass_full_path.string(), vcd_full_path.string(), suggested_scope);
 				}

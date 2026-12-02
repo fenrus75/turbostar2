@@ -7,6 +7,11 @@
 #include <cstdint>
 #include "agentlib/llm_tool_action.h"
 
+namespace verilog
+{
+class vcd_parser;
+}
+
 namespace tools
 {
 
@@ -52,6 +57,13 @@ class vcd_compare_tool : public agentlib::llm_tool_action
 	static quick_compare_summary quick_compare(
 		std::string_view safe_path_a,
 		std::string_view safe_path_b,
+		std::string_view scope = ""
+	);
+
+	// Fast-path summary when two VCD files are already known to be byte-identical,
+	// avoiding a redundant parse of the reference file and any cycle-by-cycle scan.
+	static quick_compare_summary make_identical_summary(
+		const verilog::vcd_parser &parser,
 		std::string_view scope = ""
 	);
 
