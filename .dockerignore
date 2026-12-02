@@ -7,6 +7,10 @@
 !meson_options.txt
 !agents/
 !agents/**
+!artwork/
+!artwork/**
+!docs/
+!docs/**
 !include/
 !include/**
 !scripts/
@@ -19,8 +23,6 @@
 !system/**
 !templates/
 !templates/**
-!docs/
-!docs/*.md
 
 # Still exclude stray editor backups or compiled objects inside source trees
 **/*~

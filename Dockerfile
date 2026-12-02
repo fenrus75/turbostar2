@@ -54,13 +54,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /src
 COPY meson.build meson_options.txt ./
 COPY agents ./agents
+COPY artwork ./artwork
+COPY docs ./docs
 COPY include ./include
 COPY scripts ./scripts
 COPY src ./src
 COPY subprojects ./subprojects
 COPY system ./system
 COPY templates ./templates
-COPY docs/*.md ./docs/
 
 RUN meson setup build \
       --prefix=/usr/local \
