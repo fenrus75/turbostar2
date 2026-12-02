@@ -8,7 +8,8 @@ This document outlines the architecture, styling conventions, layout patterns, a
 
 The website is implemented as a static site hosted from the `docs/` directory:
 - **Pages**:
-  - [index.html](file:///home/arjan/git/turbostar2/docs/index.html): Website homepage, highlighting core capabilities (TUI, LSP/Git, Agent, Command Center, MCP Server, FPGA & Verilog) and installation quickstart.
+  - [index.html](file:///home/arjan/git/turbostar2/docs/index.html): Multi-facet website homepage positioning Turbostar's three pillars (Classic Terminal IDE, Agentic Coding Framework, and Verilog/FPGA + Systems MCP Servers) with JSON-LD structured data, feature cards, and installation quickstart.
+  - [llms.txt](file:///home/arjan/git/turbostar2/docs/llms.txt) & [sitemap.xml](file:///home/arjan/git/turbostar2/docs/sitemap.xml): Machine-readable site indexes for AI agents and search engine crawlers.
   - [editor.html](file:///home/arjan/git/turbostar2/docs/editor.html): Deep dive into developer-native features (Multi-Window layout, GDB Debugging, Crash Catcher, and Integrated Hex Editor), plus keyboard shortcut reference.
   - [ai.html](file:///home/arjan/git/turbostar2/docs/ai.html): Details regarding agentic workspace integrations, virtual context paging, undo history, and subagent controls.
   - [mcp.html](file:///home/arjan/git/turbostar2/docs/mcp.html): Model Context Protocol (MCP) server guide, showcasing how to expose Turbostar's 60+ native systems programming tools to external agent CLIs (Gemini, Claude, Antigravity, Cursor) with installation and configuration walkthroughs.

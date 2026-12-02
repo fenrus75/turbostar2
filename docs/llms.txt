@@ -1,0 +1,19 @@
+# Turbostar
+
+> Turbostar is an open-source C++23 developer platform uniting three capabilities: (1) a classic Turbo Pascal / WordStar terminal IDE, (2) an autonomous multi-agent coding framework for C/C++ and Linux kernel development, and (3) a specialized Model Context Protocol (MCP) server and standalone CLI (`turbostar-verilog`) for agentic Verilog, SystemVerilog, and FPGA hardware engineering.
+
+## Core Pages
+
+- [Home](https://www.turbostar.ai/): Overview of Turbostar's three pillars (Terminal IDE, Agentic Framework, and Verilog/FPGA + Systems MCP Servers) and quick installation.
+- [FPGA & Verilog AI Tooling](https://www.turbostar.ai/fpga.html): Complete guide to Turbostar's 16-tool Verilog/SystemVerilog MCP server (`turbostar-verilog mcp`) and standalone CLI covering Verilator/Yosys lint & synthesis triage, parallel bottom-up simulation with auto-diffing VCD waveforms, enum-aware VCD waveform inspection, SymbiYosys formal verification & mutation testing, RTL/gate-level switching-activity power profiling, LUT logic depth analysis, and `nextpnr` physical place-and-route timing closure.
+- [Standalone `turbostar-verilog` CLI Tutorial](https://www.turbostar.ai/turbostar-verilog.html): Full subcommand walkthrough for human engineers and CLI agents using `turbostar-verilog` (`config`, `compile`, `sim`, `formal`, `timing`, `vcd-info`, `vcd-wave`, `vcd-compare`, `vcd-search`, `mcp`).
+- [SystemVerilog Agent Playbook (`AGENTS.md`)](https://www.turbostar.ai/systemverilog-agents.md): Ready-to-use SystemVerilog & FPGA agent workflow guide (same-origin copy of `templates/systemverilog/AGENTS.md`).
+- [Systems MCP Server Guide](https://www.turbostar.ai/mcp.html): How to connect `turbostar-mcp` (60+ tools: LSP X-ray codemaps, Semcode Linux kernel indexing, GDB crashdump analysis, CPU `perf` profiling, ELF/hex inspection) to Claude Code, Gemini CLI, Cursor, and Antigravity.
+- [AI Agentic Framework](https://www.turbostar.ai/ai.html): Embedded multi-agent orchestration, Agent Command Center, virtual context paging, and undo history.
+- [Terminal IDE Features](https://www.turbostar.ai/editor.html): Classic Turbo Pascal / WordStar TUI editor, split windows, live LSP diagnostics, interactive GDB debugger, crash catcher, and hex editor.
+- [Technical Details](https://www.turbostar.ai/details.html): Architecture and implementation details.
+
+## Source & Reference
+
+- [GitHub Repository](https://github.com/fenrus75/turbostar2)
+- [Full Tools Reference](https://github.com/fenrus75/turbostar2/blob/main/docs/tools.md)

@@ -3,11 +3,36 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="description" content="Turbostar is a responsive, modern terminal-based IDE featuring WordStar keybindings, live LSP diagnostics, Git integration, and native AI capabilities.">
-  <title>Turbostar - The Editor Designed for Agentic Coding</title>
+  <meta name="description" content="Turbostar is a C++23 developer platform uniting a classic Turbo Pascal-style terminal IDE, an autonomous agentic coding framework, and a specialized MCP server &amp; CLI for C/C++ systems programming and Verilog/SystemVerilog FPGA engineering (Verilator, Yosys, SymbiYosys, nextpnr, VCD waveforms).">
+  <meta name="keywords" content="Turbostar, Verilog MCP server, SystemVerilog AI coding, FPGA agentic coding, Verilator, Yosys, SymbiYosys, nextpnr, VCD waveform analysis, C++ MCP server, terminal IDE, WordStar keybindings, agentic coding framework">
+  <meta property="og:title" content="Turbostar — Terminal IDE, Agentic Coding Framework &amp; Verilog/FPGA MCP Server">
+  <meta property="og:description" content="A classic terminal IDE, autonomous agentic coding framework, and purpose-built MCP server &amp; CLI for C/C++ systems engineering and Verilog/SystemVerilog FPGA design.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://www.turbostar.ai/">
+  <link rel="canonical" href="https://www.turbostar.ai/">
+  <title>Turbostar — Terminal IDE, Agentic Coding Framework &amp; Verilog/FPGA MCP Server</title>
   <link rel="stylesheet" href="style.css">
   <link rel="shortcut icon" href="assets/logo.jpg" type="image/x-icon">
   <script src="./overlay.js" defer></script>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "Turbostar",
+    "url": "https://www.turbostar.ai/",
+    "codeRepository": "https://github.com/fenrus75/turbostar2",
+    "applicationCategory": "DeveloperApplication",
+    "operatingSystem": "Linux",
+    "license": "https://www.gnu.org/licenses/gpl-3.0.html",
+    "description": "C++23 terminal IDE, autonomous agentic coding framework, and Model Context Protocol (MCP) server for C/C++ systems programming and Verilog/SystemVerilog FPGA hardware design (Verilator, Yosys, SymbiYosys, nextpnr, VCD waveform inspection).",
+    "featureList": [
+      "Classic Turbo Pascal and WordStar terminal IDE with LSP and Git integration",
+      "Autonomous multi-agent coding framework with GDB crash analysis and CPU perf profiling",
+      "Headless MCP server exposing 60+ C/C++ and Linux kernel Semcode indexing tools",
+      "Verilog and SystemVerilog MCP server and CLI (turbostar-verilog) with Verilator/Yosys lint, parallel simulation, auto-diffing VCD waveforms, SymbiYosys formal verification, switching-activity power profiling, and nextpnr physical timing closure"
+    ]
+  }
+  </script>
 </head>
 <body>
 
@@ -34,14 +59,53 @@
   <!-- Hero Section -->
   <main>
     <section class="hero" id="hero-section">
-      <span class="hero-tag">IDE for the Agentic Era</span>
-      <h1>A Modern Terminal Workspace with a classic look and feel</h1>
+      <span class="hero-tag">Terminal IDE &middot; Agentic Framework &middot; Verilog &amp; Systems MCP Server</span>
+      <h1>Built for Agentic Systems &amp; Hardware Engineering</h1>
       <p class="hero-subtitle">
-        Turbostar is a terminal-based (TUI) text editor designed with the classic look and feel of Turbo Pascal and Turbo C++, with WordStar keybindings, language server support, and full AI integration.
+        Turbostar unites three tools in one fast C++23 codebase: a classic Turbo Pascal&ndash;inspired terminal IDE, an autonomous multi-agent coding framework, and a specialized MCP server &amp; CLI for C/C++ systems programming and Verilog/SystemVerilog FPGA design.
       </p>
       <div class="cta-group">
         <a href="#quickstart" class="btn btn-primary" id="cta-get-started">Get Started</a>
-        <a href="editor.html" class="btn btn-secondary" id="cta-learn-more">Explore Features</a>
+        <a href="fpga.html" class="btn btn-secondary" id="cta-fpga-verilog">Verilog &amp; FPGA MCP</a>
+        <a href="mcp.html" class="btn btn-secondary" id="cta-mcp-server">Systems MCP Server</a>
+        <a href="editor.html" class="btn btn-secondary" id="cta-learn-more">Explore the IDE</a>
+      </div>
+    </section>
+
+    <!-- Three Pillars Overview -->
+    <section class="features-section" id="three-pillars">
+      <div class="section-header">
+        <h2 class="section-title">One Platform. Three Ways to Work.</h2>
+        <p>Use Turbostar as your daily terminal IDE, let its embedded agent framework orchestrate complex tasks, or plug its headless MCP servers directly into Claude Code, Gemini CLI, Cursor, or Antigravity.</p>
+      </div>
+
+      <div class="grid">
+        <article class="card" id="pillar-editor">
+          <span class="card-icon">⌨️</span>
+          <h3 class="card-title">1. Classic Terminal IDE</h3>
+          <p class="card-desc">A responsive TUI workspace with Turbo Pascal &amp; WordStar keybindings, visual split windows, live LSP diagnostics, Semcode Linux-kernel indexing, interactive GDB debugging, crash catcher, and built-in hex editor.</p>
+          <a href="editor.html" class="card-link" id="link-pillar-editor">Explore the Editor &rarr;</a>
+        </article>
+
+        <article class="card" id="pillar-agentic">
+          <span class="card-icon">🤖</span>
+          <h3 class="card-title">2. Agentic Coding Framework</h3>
+          <p class="card-desc">Built on the premise that an N-1 model with purpose-built native tools outperforms a frontier model with raw bash. Includes subagent orchestration, Agent Command Center, LSP X-ray codemaps, coredump GDB analysis, and cycle-accurate CPU profiling.</p>
+          <div style="display: flex; gap: 1.25rem; flex-wrap: wrap;">
+            <a href="ai.html" class="card-link" id="link-pillar-ai">Explore AI Framework &rarr;</a>
+            <a href="ai.html#see-also" class="card-link" id="link-pillar-presentations">Presentations &rarr;</a>
+          </div>
+        </article>
+
+        <article class="card" id="pillar-verilog-mcp">
+          <span class="card-icon">⚡</span>
+          <h3 class="card-title">3. Verilog/FPGA &amp; Systems MCP Server</h3>
+          <p class="card-desc">Bring 60+ systems tools and the 16-tool Verilog/SystemVerilog hardware suite into any MCP-compatible AI CLI—covering Verilator/Yosys lint &amp; synthesis, parallel simulation with auto-diffing VCD waveforms, SymbiYosys formal verification &amp; mutation testing, switching-activity power profiling, and <code>nextpnr</code> timing closure.</p>
+          <div style="display: flex; gap: 1.25rem; flex-wrap: wrap;">
+            <a href="fpga.html" class="card-link" id="link-pillar-fpga">Verilog &amp; FPGA MCP &rarr;</a>
+            <a href="mcp.html" class="card-link" id="link-pillar-mcp">Systems MCP Guide &rarr;</a>
+          </div>
+        </article>
       </div>
     </section>
 
@@ -113,9 +177,12 @@
         <!-- Feature Card 6 -->
         <article class="card" id="card-fpga-verilog">
           <span class="card-icon">⚡</span>
-          <h3 class="card-title">FPGA &amp; Verilog Engineering</h3>
-          <p class="card-desc">The missing glue between AI agents and digital hardware design—hierarchy-scoped Verilator/Yosys synthesis triage, tiered testbench simulation with automatic waveform diffing, enum-aware VCD inspection, LUT area &amp; logic depth analysis, and physical place-and-route timing closure.</p>
-          <a href="fpga.html" class="card-link" id="link-fpga-more">Explore FPGA tools &rarr;</a>
+          <h3 class="card-title">Verilog &amp; FPGA Agentic Engineering</h3>
+          <p class="card-desc">A dedicated MCP server and standalone CLI (<code>turbostar-verilog</code>) for AI-assisted RTL design—hierarchy-scoped Verilator/Yosys lint &amp; synthesis, parallel simulation with auto-diffing VCD waveforms, SymbiYosys formal proofs &amp; mutation testing, RTL/gate-level switching-activity power profiling, LUT logic depth, and physical <code>nextpnr</code> timing closure.</p>
+          <div style="display: flex; gap: 1.25rem; flex-wrap: wrap;">
+            <a href="fpga.html" class="card-link" id="link-fpga-more">Explore FPGA tools &rarr;</a>
+            <a href="turbostar-verilog.html" class="card-link" id="link-fpga-cli">CLI Tutorial &rarr;</a>
+          </div>
         </article>
       </div>
     </section>
@@ -135,19 +202,20 @@
           </p>
           <ul class="detail-list">
             <li><strong>Debian/Ubuntu:</strong> Install dependencies via <code>apt install g++ meson ninja-build libncursesw5-dev libpcre2-dev nlohmann-json3-dev libcurl4-openssl-dev libsqlite3-dev</code></li>
-            <li><strong>LSP Helpers:</strong> Install <code>clangd</code> (C++), <code>pylsp</code> (Python), <code>semcode</code> / <code>semcode-lsp</code> (for Linux kernel trees), and <code>gdb</code> for terminal debugger integrations.</li>
+            <li><strong>LSP &amp; Systems Helpers:</strong> Install <code>clangd</code> (C++), <code>pylsp</code> (Python), <code>semcode</code> / <code>semcode-lsp</code> (for Linux kernel trees), and <code>gdb</code> for terminal debugger integrations.</li>
+            <li><strong>Verilog / FPGA Toolchain:</strong> Install <code>verilator</code>, <code>yosys</code>, <code>sby</code> (SymbiYosys), and <code>nextpnr-ice40</code> / <code>nextpnr-ecp5</code> (or <a href="fpga.html#quickstart">OSS CAD Suite</a>) for full RTL simulation, formal verification, and PnR timing closure.</li>
           </ul>
         </div>
         
         <div class="detail-visual">
-          <pre><code><span class="comment"># 1. Setup build directory</span>
+          <pre><code><span class="comment"># 1. Setup &amp; build</span>
 <span class="keyword">meson</span> setup build
-
-<span class="comment"># 2. Compile and install</span>
 <span class="keyword">meson</span> install -C build
 
-<span class="comment"># 3. Launch Turbostar</span>
-turbostar</code></pre>
+<span class="comment"># 2. Launch the TUI IDE, Systems MCP server, or Verilog MCP/CLI</span>
+turbostar                     <span class="comment"># Terminal IDE + built-in AI agent</span>
+turbostar-mcp                 <span class="comment"># Headless MCP server (60+ tools)</span>
+turbostar-verilog mcp         <span class="comment"># Verilog/SystemVerilog &amp; FPGA MCP server</span></code></pre>
         </div>
       </div>
     </section>
