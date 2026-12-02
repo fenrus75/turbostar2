@@ -52,7 +52,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
-COPY . .
+COPY meson.build meson_options.txt ./
+COPY agents ./agents
+COPY include ./include
+COPY scripts ./scripts
+COPY src ./src
+COPY subprojects ./subprojects
+COPY system ./system
+COPY templates ./templates
+COPY docs/systemverilog-agents.md ./docs/systemverilog-agents.md
 
 RUN meson setup build \
       --prefix=/usr/local \

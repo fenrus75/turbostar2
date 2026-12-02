@@ -1,26 +1,31 @@
-# Build & VCS artifacts
-.git
-build/
-builddir/
-*.o
-*.a
-*.so
-*.tmp
-*.log
-*.vcd
-*.bak
-*~
+# Allowlist-style .dockerignore: ignore everything by default so untracked
+# scratch files, FIFOs, perf.data, and local build directories never enter
+# the container build context.
+*
 
-# Large website/media assets not needed for building binaries
-docs/*.gif
-docs/*.svg
-docs/*.png
+!meson.build
+!meson_options.txt
+!agents/
+!agents/**
+!include/
+!include/**
+!scripts/
+!scripts/**
+!src/
+!src/**
+!subprojects/
+!subprojects/**
+!system/
+!system/**
+!templates/
+!templates/**
+!docs/
+!docs/systemverilog-agents.md
 
-# Local scratch / stray files
-bugreport.md
-config.ini
-notes
-log2
-libtasn1.pdf
-testtar.tar.gz
-tests/unit/tmp_*
+# Still exclude stray editor backups or compiled objects inside source trees
+**/*~
+**/*.o
+**/*.a
+**/*.so
+**/*.tmp
+**/*.vcd
