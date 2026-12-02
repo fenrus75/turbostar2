@@ -1,32 +1,22 @@
-# Turbostar MCP Server (`turbostar-verilog` & `turbostar-mcp`)
+# Turbostar Verilog MCP Server (`turbostar-verilog mcp`)
 
-**Native C++23 Model Context Protocol (MCP) servers for agentic Verilog/SystemVerilog FPGA hardware design and C/C++ systems engineering.**
+**A native C++23 Model Context Protocol (MCP) server for agentic Verilog, SystemVerilog, and FPGA hardware engineering.**
 
-Most EDA and developer MCP servers are thin wrappers that shell out to CLI tools and dump raw logs back into the LLM's context window. **Turbostar is built from the ground up around the agentic inner loop**—running native C++23 post-tool analysis after every EDA or compiler invocation to transform gigabyte VCD waveforms, mangled netlists, formal proofs, place-and-route timing graphs, and compiler diagnostics into compact, line-attributed, agent-ready engineering views.
-
----
-
-## Two Focused Entry Points
-
-| Server Command | Scope | Tools | Best For |
-|---|---|---|---|
-| `turbostar-verilog mcp` | **Verilog, SystemVerilog & FPGA** | 16 hardware/VCD tools + 5 minimal read/task companions | External AI CLIs (Claude Code, Gemini CLI, Cursor, Antigravity) working on RTL & FPGA repositories without cluttering native file/git tools |
-| `turbostar-mcp` | **Full Systems + Hardware Suite** | 60+ tools (LSP X-ray codemaps, Semcode Linux kernel indexing, GDB crashdump analysis, CPU `perf` profiling, ELF/hex inspection, plus all Verilog/FPGA tools) | Deep C/C++, embedded, Linux kernel, and hardware/software co-design |
-
-Both servers speak local **`stdio` JSON-RPC 2.0**, auto-detect client parameter conventions (`snake_case`, `camelCase`, or `PascalCase` from MCP `clientInfo`), and also double as standalone human/script CLIs (`turbostar-verilog`) and a classic Turbo Pascal–inspired terminal IDE (`turbostar`).
+Most EDA MCP servers are thin wrappers that shell out to Verilator or Yosys and hand raw logs back to the LLM. **`turbostar-verilog` is built from the ground up around the agentic inner loop**—running native C++23 post-tool analysis after every EDA invocation to turn gigabyte VCD waveforms, mangled netlists, formal proofs, and place-and-route timing graphs into compact, line-attributed, agent-ready engineering views.
 
 ---
 
-## Why Turbostar for Agentic Hardware Engineering
+## Why `turbostar-verilog`
 
 - **VCD & Waveform Intelligence:** Native C++23 VCD engine with enum state decoding, qualifier-masked bus views, automatic `.previous.vcd` / `.lastpass.vcd` regression diffing, AXI/handshake protocol checking, and sub-100 ms streaming comparison across 50k+ cycles.
 - **Timing & Power Closure:** Pre-PnR LUT depth cones, in-place port timing annotations (`// [timing: ...]`), multi-seed `nextpnr` correlation mapped back to exact RTL source lines, and dual-view **switching-activity power profiling** (RTL `coverage=true` + post-synthesis gate-level `gate_toggles=true` with `$mem_v2` BRAM preservation).
 - **Verification Rigor:** SymbiYosys formal verification (`prove`, `bmc`, `cover`) with vacuity detection and **automated formal mutation testing** (`mode="mutate"` / `mode="gaps"`), FSM `.mermaid` extraction & sidecars, and parallel bottom-up Verilator testbench regressions.
 - **Built-In SystemVerilog Playbook (`AGENTS.md`):** Ships with a battle-tested hardware engineering guide served live over MCP Resources (`system://verilog/AGENTS.md`) alongside clean BRAM and formal property templates (`bram_template.sv`, `formal_template.sv`), encoding real silicon lessons on control-set homogeneity, contract-vs-implementation proofs, and multi-seed median $F_{\max}$ sign-off.
+- **Focused 21-Tool Surface:** Exposes 16 hardware/VCD tools plus 5 minimal read/task companions so it never clutters or conflicts with your host agent's native file, git, or shell tools. Auto-adapts parameter naming (`snake_case`, `camelCase`, `PascalCase`) from MCP `clientInfo`.
 
 ---
 
-## Available Tools (`turbostar-verilog mcp`)
+## Available Tools (16 Hardware/VCD + 5 Companions)
 
 ### Project Mapping, Lint & Toolchain Status
 | Tool | What It Does |
@@ -117,22 +107,21 @@ claude mcp add turbostar-verilog -- turbostar-verilog mcp --project-dir /path/to
 }
 ```
 
-*(Optionally install the SystemVerilog playbook into your repository with `turbostar-verilog config --init-agents-md`.)*
+*(Install the SystemVerilog playbook into any repository with `turbostar-verilog config --init-agents-md`, or use `turbostar-verilog` directly as a standalone human CLI.)*
 
 ---
 
 ## Security & Runtime Model
 
-- **Local-Only `stdio` Transport:** Zero network sockets, zero telemetry, and zero cloud API keys required.
-- **Strict Workspace Sandboxing:** All file reads and EDA outputs are canonicalized and confined to the configured `--project-dir` root; regular-file checks block FIFOs, sockets, and device nodes.
-- **Safe Subprocess Execution:** All tool arguments and CLI overrides are validated against shell metacharacters and path traversal before invoking Verilator, Yosys, SymbiYosys, or `nextpnr`.
+- **Local-Only `stdio` Transport:** Zero network sockets, zero telemetry, zero cloud API keys, and zero networking/SQLite/YAML runtime dependencies.
+- **Strict Workspace Sandboxing:** All file reads and EDA outputs are canonicalized and confined to `--project-dir`; regular-file checks block FIFOs, sockets, and device nodes.
+- **Safe Subprocess Execution:** Tool arguments and CLI overrides are validated against shell metacharacters and path traversal before invoking Verilator, Yosys, SymbiYosys, or `nextpnr`.
 - **Bounded-Wait Async Execution:** Long simulations, formal proofs, and multi-seed PnR runs automatically background cleanly without hanging the MCP transport.
 
 ---
 
 ## Links & License
 
-- **Website:** [https://www.turbostar.ai/](https://www.turbostar.ai/)
 - **FPGA & Verilog Deep Dive:** [https://www.turbostar.ai/fpga.html](https://www.turbostar.ai/fpga.html)
 - **SystemVerilog Agent Playbook (`AGENTS.md`):** [https://www.turbostar.ai/systemverilog-agents.md](https://www.turbostar.ai/systemverilog-agents.md)
 - **Standalone CLI Tutorial:** [https://www.turbostar.ai/turbostar-verilog.html](https://www.turbostar.ai/turbostar-verilog.html)
