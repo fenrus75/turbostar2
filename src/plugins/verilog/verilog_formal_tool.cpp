@@ -623,6 +623,117 @@ bool verilog_formal_tool::has_assumes_without_covers(std::span<const std::string
 	return has_assume && !has_cover;
 }
 
+std::vector<std::string> verilog_formal_tool::find_always_comb_missing_defaults(std::string_view module_name,
+                                                                                std::span<const std::string> rtl_files)
+{
+	std::vector<std::string> findings;
+	auto discovered = verilog::verilog_module_scanner::discover_modules_in_files(rtl_files);
+	std::string src_file;
+	for (const auto &dm : discovered) {
+		if (dm.module_name == module_name && !dm.source_file.empty()) {
+			src_file = dm.source_file;
+			break;
+		}
+	}
+	if (src_file.empty()) {
+		return findings;
+	}
+
+	std::string err;
+	auto mf = mapped_file::get_cached(src_file, err, /*populate=*/false);
+	if (!mf) {
+		return findings;
+	}
+	std::string clean = verilog::verilog_module_scanner::strip_comments(mf->string_view());
+	std::string_view sv = clean;
+
+	auto count_line = [&](size_t offset) -> size_t {
+		size_t ln = 1;
+		for (size_t i = 0; i < offset && i < sv.size(); ++i) {
+			if (sv[i] == '\n') {
+				++ln;
+			}
+		}
+		return ln;
+	};
+
+	std::set<std::string> reported;
+	size_t pos = 0;
+	while (pos < sv.size()) {
+		auto am = ctre::search<R"(\balways_comb\s+begin\b)">(sv.data() + pos, sv.data() + sv.size());
+		if (!am) {
+			break;
+		}
+		size_t block_start = static_cast<size_t>(am.data() - sv.data()) + am.size();
+		size_t scan = block_start;
+		int depth = 1;
+		size_t block_end = sv.size();
+		while (scan < sv.size() && depth > 0) {
+			auto kw = ctre::search<R"(\b(?:begin|end)\b)">(sv.data() + scan, sv.data() + sv.size());
+			if (!kw) {
+				break;
+			}
+			size_t kw_off = static_cast<size_t>(kw.data() - sv.data());
+			if (kw.to_view() == "begin") {
+				++depth;
+			} else {
+				--depth;
+				if (depth == 0) {
+					block_end = kw_off;
+					break;
+				}
+			}
+			scan = kw_off + kw.size();
+		}
+
+		std::string_view block = sv.substr(block_start, block_end - block_start);
+		// Find the first `case`/`casez`/`casex` or `if` keyword in this always_comb block
+		auto first_branch = ctre::search<R"(\b(?:case[zx]?|if)\b)">(block.data(), block.data() + block.size());
+		if (first_branch) {
+			size_t branch_off = static_cast<size_t>(first_branch.data() - block.data());
+			std::string_view preamble = block.substr(0, branch_off);
+			std::string_view branched = block.substr(branch_off);
+
+			std::set<std::string> defaulted_lhs;
+			{
+				const char *p = preamble.data();
+				const char *end = preamble.data() + preamble.size();
+				while (p < end) {
+					auto m = ctre::search<R"(\b([a-zA-Z_][a-zA-Z_0-9]*)\s*(?:\[[^\]]*\]\s*)?=(?!=)\s*[^;]+;)">(p, end);
+					if (!m) break;
+					defaulted_lhs.insert(m.get<1>().to_string());
+					p = m.data() + m.size();
+				}
+			}
+
+			// Any variable assigned inside the branched region without a top-of-block default
+			{
+				const char *p = branched.data();
+				const char *end = branched.data() + branched.size();
+				while (p < end) {
+					auto m = ctre::search<R"(\b([a-zA-Z_][a-zA-Z_0-9]*)\s*(?:\[[^\]]*\]\s*)?=(?!=)\s*[^;]+;)">(p, end);
+					if (!m) break;
+					std::string lhs = m.get<1>().to_string();
+					if (lhs != "assert" && lhs != "assume" && lhs != "cover" &&
+					    lhs != "if" && lhs != "else" && lhs != "localparam" &&
+					    lhs != "integer" && lhs != "int" &&
+					    !defaulted_lhs.contains(lhs) && !reported.contains(lhs)) {
+						reported.insert(lhs);
+						size_t abs_off = block_start + branch_off + static_cast<size_t>(m.data() - branched.data());
+						findings.push_back(std::format("`{}` (`{}:{}`)",
+						                               lhs, fs::path(src_file).filename().string(), count_line(abs_off)));
+					}
+					p = m.data() + m.size();
+				}
+			}
+		}
+
+		pos = (block_end < sv.size()) ? block_end + 3 : sv.size();
+	}
+
+	return findings;
+}
+
 std::vector<unpaired_assume_finding> verilog_formal_tool::audit_assume_guarantee_pairs(
 	std::string_view consumer_module,
 	std::span<const std::string> rtl_files,
@@ -2214,6 +2325,22 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 					} else {
 						fail_sec << std::format("- **Inspect Counterexample**: `vcd_wave(path=\"{}\", instance=\"{}\")`\n",
 						                        t.counterexample_vcd_rel, mo.module_name);
+					}
+				}
+				if (t.task == "prove" || t.task == "bmc") {
+					auto missing_defs = find_always_comb_missing_defaults(mo.module_name, rtl_files);
+					if (!missing_defs.empty()) {
+						std::string joined;
+						size_t show = std::min<size_t>(missing_defs.size(), 6);
+						for (size_t k = 0; k < show; ++k) {
+							if (k > 0) joined += ", ";
+							joined += missing_defs[k];
+						}
+						if (missing_defs.size() > show) {
+							joined += std::format(" (+{} more)", missing_defs.size() - show);
+						}
+						fail_sec << std::format("- **Potential Unconstrained SMT Bits (`always_comb`)**: {} assigned inside `case`/`if` without a top-of-block default. Under `read_slang` + `smtbmc`, add top-of-block defaults before `case`/`if` to avoid unconstrained `$anyconst` values during k-induction.\n",
+						                        joined);
 					}
 				}
 				report << fail_sec.str();

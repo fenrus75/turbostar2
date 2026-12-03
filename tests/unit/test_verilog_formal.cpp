@@ -304,6 +304,29 @@ static void test_unchecked_output_ports_audit()
 	assert(cone_unchecked.size() == 1);
 	assert(cone_unchecked[0] == "unused_out");
 
+	// Verify always_comb missing top-of-block default diagnostic
+	fs::path comb_rtl = tmp_proj / "src" / "decode_comb.sv";
+	{
+		std::ofstream ofs(comb_rtl);
+		ofs << "module decode_comb (\n"
+		    << "    input  logic [2:0] sel,\n"
+		    << "    output logic [3:0] good_op,\n"
+		    << "    output logic [3:0] bad_op\n"
+		    << ");\n"
+		    << "    always_comb begin\n"
+		    << "        good_op = 4'd0;\n"
+		    << "        case (sel)\n"
+		    << "            3'd0: begin good_op = 4'd1; bad_op = 4'd2; end\n"
+		    << "            default: begin good_op = 4'd3; bad_op = 4'd4; end\n"
+		    << "        endcase\n"
+		    << "    end\n"
+		    << "endmodule\n";
+	}
+	std::vector<std::string> comb_rtls = {comb_rtl.string()};
+	auto comb_findings = tools::verilog_formal_tool::find_always_comb_missing_defaults("decode_comb", comb_rtls);
+	assert(comb_findings.size() == 1);
+	assert(comb_findings[0].find("bad_op") != std::string::npos);
+
 	// `// formal: ignore_outputs=err` suppresses `err` while still flagging `busy`
 	{
 		std::ofstream ofs(props_file, std::ios::trunc);

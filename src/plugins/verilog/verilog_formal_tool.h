@@ -87,6 +87,12 @@ class verilog_formal_tool : public agentlib::llm_tool_action
 	// constraint but zero `cover` reachability statements (risk of undetected vacuous proofs).
 	static bool has_assumes_without_covers(std::span<const std::string> formal_files);
 
+	// Static diagnostic: scans module_name's RTL source for `always_comb begin ... end` blocks
+	// where signals are assigned inside `case`/`if` branches without a top-of-block default assignment
+	// (which under read_slang + smtbmc can leave unconstrained SMT bits during k-induction).
+	static std::vector<std::string> find_always_comb_missing_defaults(std::string_view module_name,
+	                                                                  std::span<const std::string> rtl_files);
+
 	// Static audit: traces non-reset `assume(...)` constraints on consumer_module's input ports through
 	// parent RTL instantiations back to driving producer modules and reports any assume lacking a matching
 	// producer `assert(...)` guarantee.
