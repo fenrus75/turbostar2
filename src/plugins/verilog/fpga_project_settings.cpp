@@ -351,6 +351,9 @@ bool fpga_project_settings::load_from_project(std::string_view project_root, fpg
 		ti = "coverage";
 	}
 	out_cfg.toggle_info = std::move(ti);
+	if (fpga.contains("port_depth_goal") && fpga["port_depth_goal"].is_number_integer()) {
+		out_cfg.port_depth_goal = std::clamp(fpga["port_depth_goal"].get<int>(), 0, 100);
+	}
 	return true;
 }
 
@@ -406,6 +409,9 @@ bool fpga_project_settings::save_to_project(std::string_view project_root, const
 		fpga_obj["toggle_info"] = cfg.toggle_info;
 	} else if (fpga_obj.contains("toggle_info")) {
 		fpga_obj["toggle_info"] = "coverage";
+	}
+	if (cfg.port_depth_goal != 20 || fpga_obj.contains("port_depth_goal")) {
+		fpga_obj["port_depth_goal"] = cfg.port_depth_goal;
 	}
 
 	j["fpga"] = fpga_obj;
@@ -463,6 +469,11 @@ std::string fpga_project_settings::format_summary(const fpga_target_config &cfg,
 	}
 	md += std::format("- **Toggle Activity Reporting (`toggle_info`)**: `{}`\n",
 	                  cfg.toggle_info.empty() ? "coverage" : cfg.toggle_info);
+	md += std::format("- **Port Depth Annotation Goal (`port_depth_goal`)**: {}\n",
+	                  cfg.port_depth_goal > 0
+	                      ? std::format("`{}` (ports 1..{} show `comb`, >{} show exact depth with `!`)",
+	                                    cfg.port_depth_goal, cfg.port_depth_goal, cfg.port_depth_goal)
+	                      : "`0` (always show exact depth)");
 
 	auto fmt_tool_entry = [](std::string_view path, std::string_view version) -> std::string {
 		if (path.empty()) {

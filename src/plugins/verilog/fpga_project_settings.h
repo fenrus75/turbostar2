@@ -23,6 +23,7 @@ struct fpga_target_config {
 	std::string nextpnr_args;     // Additional nextpnr PnR args, e.g. "--placer-heap-timingweight 30"
 	std::string sby_path;         // Optional explicit path to SymbiYosys (sby) executable
 	std::string toggle_info{"coverage"}; // Toggle-activity reporting: "always", "coverage" (default), or "never"
+	int port_depth_goal{20};             // Max port-boundary LUT depth before showing exact count (0 = always exact)
 	std::string active_config_file; // Source file path loaded from or written to
 };
 

@@ -20,6 +20,7 @@ struct verilog_project_settings_args {
 	std::optional<std::string> nextpnr_args;     // "" clears
 	std::optional<std::string> sby_path;         // "" clears
 	std::string toggle_info; // "", "always", "coverage", or "never"
+	std::optional<int> port_depth_goal; // 0 = always exact depth; >0 = show `comb` for 1..goal and `N!` for >goal
 };
 
 class verilog_project_settings_tool : public agentlib::llm_tool_action

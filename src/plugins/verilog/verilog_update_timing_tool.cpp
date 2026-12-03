@@ -157,7 +157,7 @@ std::string verilog_update_timing_tool::execute_with_handle(agentlib::tool_conte
 			std::string sec_err;
 			if (ctx.fs_security.validate_access(st.source_file, agentlib::access_type::write, safe_out_path, sec_err)) {
 				std::string up_err;
-				if (analyzer.update_verilog_file_annotations(safe_out_path, st.annotated_ports, up_err)) {
+				if (analyzer.update_verilog_file_annotations(safe_out_path, st.annotated_ports, up_err, cfg.port_depth_goal)) {
 					st.success = true;
 				} else {
 					st.err = up_err;

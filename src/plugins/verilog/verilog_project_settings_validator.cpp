@@ -75,6 +75,10 @@ nlohmann::json verilog_project_settings_validator::get_parameters_schema() const
 				{"type", "string"},
 				{"enum", {"always", "coverage", "never"}},
 				{"description", "Switching-activity / toggle-count reporting mode for verilog_simulate: 'coverage' (default, collected whenever coverage=true at zero extra cost), 'always' (instrument every sim run), or 'never' (disable)."}
+			}},
+			{"port_depth_goal", {
+				{"type", "integer"},
+				{"description", "Max port-boundary LUT depth for // [timing: ...] annotations (default: 20). Ports with 0 layers show '0', 1..goal show stable 'comb' (preventing jitter/edit churn), and >goal show exact depth with '!'. Set 0 to always show exact depths."}
 			}}
 		}},
 		{"required", nlohmann::json::array()}
@@ -157,6 +161,9 @@ bool verilog_project_settings_validator::validate_args_impl(const nlohmann::json
 			return false;
 		}
 		args_.toggle_info = untrusted_ti;
+	}
+	if (untrusted_args.contains("port_depth_goal") && untrusted_args["port_depth_goal"].is_number_integer()) {
+		args_.port_depth_goal = std::clamp(untrusted_args["port_depth_goal"].get<int>(), 0, 100);
 	}
 
 	return true;

@@ -2,6 +2,7 @@
 #include "agentlib/tool_context.h"
 #include "fs_utils.h"
 #include "plugins/verilog/fpga_project_settings.h"
+#include "plugins/verilog/netlist_graph_analyzer.h"
 #include "plugins/verilog/verilog_formal_tool.h"
 #include "plugins/verilog/verilog_formal_validator.h"
 #include "plugins/verilog/verilog_project_settings_validator.h"
@@ -190,6 +191,48 @@ static void test_sby_path_settings_roundtrip()
 		assert(after_clear.nextpnr_args.empty());
 		assert(after_clear.yosys_synth_args.empty());
 		assert(after_clear.sby_path.empty());
+		assert(after_clear.port_depth_goal == 20); // default
+
+		// Verify port_depth_goal persistence and format_port_timing_tag bucketing
+		nlohmann::json goal_args = {{"action", "set"}, {"port_depth_goal", 12}};
+		assert(vps.validate_args(goal_args, clear_ctx, err));
+		vps.create_tool(goal_args)->execute(clear_ctx);
+		verilog::fpga_target_config after_goal;
+		assert(verilog::fpga_project_settings::load_from_project(tmp_proj.string(), after_goal, err));
+		assert(after_goal.port_depth_goal == 12);
+
+		verilog::port_timing_info p_in_reg{};
+		p_in_reg.name = "a";
+		p_in_reg.direction = "input";
+		p_in_reg.layers = 0;
+		p_in_reg.endpoint = verilog::endpoint_kind::register_cell;
+		p_in_reg.endpoint_desc = "Register";
+		assert(verilog::netlist_graph_analyzer::format_port_timing_tag(p_in_reg, 20) == "0 -> Reg");
+		p_in_reg.layers = 12;
+		assert(verilog::netlist_graph_analyzer::format_port_timing_tag(p_in_reg, 20) == "comb -> Reg");
+		assert(verilog::netlist_graph_analyzer::format_port_timing_tag(p_in_reg, 0) == "12 -> Reg");
+		p_in_reg.layers = 23;
+		assert(verilog::netlist_graph_analyzer::format_port_timing_tag(p_in_reg, 20) == "23 -> Reg!");
+
+		verilog::port_timing_info p_in_out{};
+		p_in_out.name = "b";
+		p_in_out.direction = "input";
+		p_in_out.layers = 15;
+		p_in_out.endpoint = verilog::endpoint_kind::output_port;
+		p_in_out.endpoint_desc = "Output";
+		assert(verilog::netlist_graph_analyzer::format_port_timing_tag(p_in_out, 20) == "comb -> Out");
+		p_in_out.layers = 21;
+		assert(verilog::netlist_graph_analyzer::format_port_timing_tag(p_in_out, 20) == "21 -> Out (comb)!");
+
+		verilog::port_timing_info p_out_reg{};
+		p_out_reg.name = "y";
+		p_out_reg.direction = "output";
+		p_out_reg.layers = 7;
+		p_out_reg.endpoint = verilog::endpoint_kind::register_cell;
+		p_out_reg.endpoint_desc = "Register";
+		assert(verilog::netlist_graph_analyzer::format_port_timing_tag(p_out_reg, 20) == "comb <- Reg");
+		p_out_reg.layers = 25;
+		assert(verilog::netlist_graph_analyzer::format_port_timing_tag(p_out_reg, 20) == "25 <- Reg!");
 	}
 
 	fs::remove_all(tmp_proj);

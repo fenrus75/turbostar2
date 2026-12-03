@@ -131,9 +131,9 @@ class netlist_graph_analyzer
 	                                                 int show_code = 1,
 	                                                 std::string_view base_dir = "") const;
 	std::string format_area_markdown(std::string_view target_mode = "Generic LUT4") const;
-	static std::string format_port_timing_tag(const port_timing_info &port);
-	std::string annotate_verilog_source(std::string_view untrusted_sv_content, size_t &out_ports_annotated) const;
-	bool update_verilog_file_annotations(std::string_view safe_sv_path, size_t &out_ports_annotated, std::string &out_error) const;
+	static std::string format_port_timing_tag(const port_timing_info &port, int port_depth_goal = 0);
+	std::string annotate_verilog_source(std::string_view untrusted_sv_content, size_t &out_ports_annotated, int port_depth_goal = 0) const;
+	bool update_verilog_file_annotations(std::string_view safe_sv_path, size_t &out_ports_annotated, std::string &out_error, int port_depth_goal = 0) const;
 
 	// Helper to check if a cell type is a sequential element
 	static bool is_sequential_cell_type(std::string_view type) noexcept;

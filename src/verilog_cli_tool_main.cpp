@@ -563,6 +563,7 @@ int main(int argc, char **argv)
 	sub_config->fallthrough();
 	std::string cfg_target, cfg_device, cfg_package, cfg_top, cfg_pcf, cfg_sv_path, cfg_yosys_args, cfg_nextpnr_args, cfg_sby_path, cfg_toggle_info;
 	double cfg_freq = 0.0;
+	int cfg_port_depth_goal = -1;
 	std::string cfg_tb, cfg_tb_level;
 	std::vector<std::string> cfg_tb_modules;
 	bool cfg_tb_hier = false;
@@ -582,6 +583,7 @@ int main(int argc, char **argv)
 	sub_config->add_option("--nextpnr-args", cfg_nextpnr_args, "Optional extra nextpnr PnR arguments (e.g. '--placer-heap-timingweight 30')");
 	sub_config->add_option("--sby-path", cfg_sby_path, "Optional explicit path to SymbiYosys (sby) executable");
 	sub_config->add_option("--toggle-info", cfg_toggle_info, "Toggle activity reporting mode: 'always', 'coverage' (default), or 'never'");
+	sub_config->add_option("--port-depth-goal", cfg_port_depth_goal, "Max port-boundary LUT depth before showing exact count in // [timing: ...] (default: 20, 0 = always exact)");
 	sub_config->add_option("-b,--tb,--testbench", cfg_tb, "Testbench file to associate in turbostar.json (e.g. 'tb/tb_alu.sv')");
 	sub_config->add_option("--modules", cfg_tb_modules, "RTL module(s) verified by --tb (comma-separated or repeatable)");
 	sub_config->add_option("--level", cfg_tb_level, "Testbench tier ('quick', 'comprehensive', 'extreme')");
@@ -958,7 +960,7 @@ int main(int argc, char **argv)
 		bool has_fpga_opts = !cfg_target.empty() || !cfg_device.empty() || !cfg_package.empty() ||
 		                     !cfg_top.empty() || (cfg_freq > 0.0) || !cfg_pcf.empty() ||
 		                     !cfg_sv_path.empty() || !cfg_yosys_args.empty() || !cfg_nextpnr_args.empty() ||
-		                     !cfg_sby_path.empty() || !cfg_toggle_info.empty();
+		                     !cfg_sby_path.empty() || !cfg_toggle_info.empty() || (cfg_port_depth_goal >= 0);
 		bool has_tb_opts = !cfg_tb.empty() || !cfg_tb_modules.empty() || !cfg_tb_level.empty() ||
 		                   cfg_tb_hier || cfg_tb_no_hier || cfg_tb_remove || cfg_tb_list || cfg_tb_scan;
 
@@ -977,6 +979,7 @@ int main(int argc, char **argv)
 			if (!cfg_nextpnr_args.empty()) j["nextpnr_args"] = cfg_nextpnr_args;
 			if (!cfg_sby_path.empty()) j["sby_path"] = cfg_sby_path;
 			if (!cfg_toggle_info.empty()) j["toggle_info"] = cfg_toggle_info;
+			if (cfg_port_depth_goal >= 0) j["port_depth_goal"] = cfg_port_depth_goal;
 			rc = run_validator_tool<tools::verilog_project_settings_validator>(j, cwd_str, framed_tables);
 		}
 		if (has_tb_opts) {
@@ -1667,7 +1670,7 @@ int main(int argc, char **argv)
 					res.success = true;
 				} else {
 					std::string up_err;
-					if (analyzer.update_verilog_file_annotations(res.source_file, res.annotated_ports, up_err)) {
+					if (analyzer.update_verilog_file_annotations(res.source_file, res.annotated_ports, up_err, cfg.port_depth_goal)) {
 						res.success = true;
 					} else {
 						res.err = up_err;

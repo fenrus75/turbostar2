@@ -1580,30 +1580,39 @@ std::string netlist_graph_analyzer::generate_timing_markdown(std::string_view ta
 	return md;
 }
 
-std::string netlist_graph_analyzer::format_port_timing_tag(const port_timing_info &port)
+std::string netlist_graph_analyzer::format_port_timing_tag(const port_timing_info &port, int port_depth_goal)
 {
 	int layers = std::max(0, port.layers);
+	// When port_depth_goal > 0:
+	//   layers == 0           -> "0 -> Reg" / "0 <- Reg" (registered boundary, zero jitter)
+	//   1 <= layers <= goal   -> "comb -> Reg" / "comb <- Reg" (within budget, zero jitter)
+	//   layers > goal         -> "N -> Reg!" / "N <- Reg!" (exact depth alarm)
+	const bool bucket_comb = (port_depth_goal > 0 && layers > 0 && layers <= port_depth_goal);
+	const bool over_goal = (port_depth_goal > 0 && layers > port_depth_goal);
+	const std::string_view bang = over_goal ? "!" : "";
+
 	if (port.direction == "input") {
 		switch (port.endpoint) {
 		case endpoint_kind::clock:
 			return "clock";
 		case endpoint_kind::register_cell:
-			return std::format("{} -> Reg", layers);
+			return bucket_comb ? "comb -> Reg" : std::format("{} -> Reg{}", layers, bang);
 		case endpoint_kind::output_port:
-			return std::format("{} -> Out (comb)", layers);
+			return bucket_comb ? "comb -> Out" : std::format("{} -> Out (comb){}", layers, bang);
 		case endpoint_kind::unconnected:
 		case endpoint_kind::floating:
 			return "unused";
 		default:
 			if (port.layers < 0) return "unused";
-			return std::format("{} -> {}", layers, port.endpoint_desc);
+			return bucket_comb ? std::format("comb -> {}", port.endpoint_desc)
+			                   : std::format("{} -> {}{}", layers, port.endpoint_desc, bang);
 		}
 	} else {
 		switch (port.endpoint) {
 		case endpoint_kind::register_cell:
-			return std::format("{} <- Reg", layers);
+			return bucket_comb ? "comb <- Reg" : std::format("{} <- Reg{}", layers, bang);
 		case endpoint_kind::input_port:
-			return std::format("{} <- In (comb)", layers);
+			return bucket_comb ? "comb <- In" : std::format("{} <- In (comb){}", layers, bang);
 		case endpoint_kind::constant:
 			return "const";
 		case endpoint_kind::floating:
@@ -1612,12 +1621,13 @@ std::string netlist_graph_analyzer::format_port_timing_tag(const port_timing_inf
 			return "unused";
 		default:
 			if (port.layers < 0) return "unused";
-			return std::format("{} <- {}", layers, port.endpoint_desc);
+			return bucket_comb ? std::format("comb <- {}", port.endpoint_desc)
+			                   : std::format("{} <- {}{}", layers, port.endpoint_desc, bang);
 		}
 	}
 }
 
-std::string netlist_graph_analyzer::annotate_verilog_source(std::string_view untrusted_sv_content, size_t &out_ports_annotated) const
+std::string netlist_graph_analyzer::annotate_verilog_source(std::string_view untrusted_sv_content, size_t &out_ports_annotated, int port_depth_goal) const
 {
 	out_ports_annotated = 0;
 	if (untrusted_sv_content.empty() || module_name_.empty()) {
@@ -1920,12 +1930,12 @@ std::string netlist_graph_analyzer::annotate_verilog_source(std::string_view unt
 		}
 
 		if (ports_vec.size() == 1) {
-			info.tag_str = std::format("[timing: {}]", format_port_timing_tag(*ports_vec[0]));
+			info.tag_str = std::format("[timing: {}]", format_port_timing_tag(*ports_vec[0], port_depth_goal));
 		} else {
 			std::string joined;
 			for (size_t p_i = 0; p_i < ports_vec.size(); ++p_i) {
 				if (p_i > 0) joined += ", ";
-				joined += std::format("{}: {}", ports_vec[p_i]->name, format_port_timing_tag(*ports_vec[p_i]));
+				joined += std::format("{}: {}", ports_vec[p_i]->name, format_port_timing_tag(*ports_vec[p_i], port_depth_goal));
 			}
 			info.tag_str = std::format("[timing: {}]", joined);
 		}
@@ -1969,7 +1979,7 @@ std::string netlist_graph_analyzer::annotate_verilog_source(std::string_view unt
 	return result;
 }
 
-bool netlist_graph_analyzer::update_verilog_file_annotations(std::string_view safe_sv_path, size_t &out_ports_annotated, std::string &out_error) const
+bool netlist_graph_analyzer::update_verilog_file_annotations(std::string_view safe_sv_path, size_t &out_ports_annotated, std::string &out_error, int port_depth_goal) const
 {
 	out_ports_annotated = 0;
 	std::string err;
@@ -1979,7 +1989,7 @@ bool netlist_graph_analyzer::update_verilog_file_annotations(std::string_view sa
 		return false;
 	}
 	std::string_view original_sv = mf->string_view();
-	std::string updated = annotate_verilog_source(original_sv, out_ports_annotated);
+	std::string updated = annotate_verilog_source(original_sv, out_ports_annotated, port_depth_goal);
 	if (updated != original_sv) {
 		mf.reset();
 		std::filesystem::path p(safe_sv_path);
