@@ -1,19 +1,123 @@
-# Turbostar
+# Turbostar — Verilog/FPGA & Systems MCP Servers, Agentic Framework & Terminal IDE
 
-Turbostar is a terminal-based (TUI) text editor designed with the classic look and feel of Turbo Pascal, but modernized with WordStar keybindings (specifically the "joe" dialect).
+Turbostar is an open-source **C++23** developer platform uniting three tightly integrated workflows in one codebase:
 
-It is built for speed, responsiveness, and seamless integration with modern development workflows, featuring built-in Language Server Protocol (LSP) support, Git integration, and LLM agent capabilities.
+1. **Verilog, SystemVerilog & FPGA MCP Server (`turbostar-verilog mcp`)** — A focused 21-tool Model Context Protocol (MCP) server and standalone CLI built around the **agentic hardware inner loop** (Verilator, Yosys, SymbiYosys, `nextpnr`, VCD waveforms, formal mutation testing, timing closure, and switching-activity power profiling).
+2. **C/C++ & Linux Kernel Systems MCP Server (`turbomcp`)** — A 60+ tool MCP server bringing LSP X-ray codemaps, Semcode B-tree kernel indexing, automated GDB coredump analysis, cycle-accurate CPU `perf` profiling, and ELF/hex inspection into Claude Code, Gemini CLI, Cursor, VS Code, and Antigravity.
+3. **Classic Terminal IDE & Built-In Agent Workspace (`turbostar`)** — A Turbo Pascal–inspired TUI editor with WordStar/Joe keybindings, live LSP diagnostics, Git integration, virtual paged AI context, and atomic undo/redo.
+
+- **Website:** [https://www.turbostar.ai/](https://www.turbostar.ai/)
+- **FPGA & Verilog Deep Dive:** [https://www.turbostar.ai/fpga.html](https://www.turbostar.ai/fpga.html)
+- **SystemVerilog Agent Playbook (`AGENTS.md`):** [https://www.turbostar.ai/systemverilog-agents.md](https://www.turbostar.ai/systemverilog-agents.md)
+- **Systems MCP Server Guide:** [https://www.turbostar.ai/mcp.html](https://www.turbostar.ai/mcp.html)
+
+---
+
+## Model Context Protocol (MCP) Implementation
+
+Turbostar implements the **Model Context Protocol (JSON-RPC 2.0 over `stdio`)** natively in C++23 with zero Node.js or Python runtime dependencies:
+
+| Component | Source Files | Capabilities |
+|---|---|---|
+| **Core MCP Protocol Engine** | [`src/mcp/mcp_stdio_server.h`](src/mcp/mcp_stdio_server.h), [`src/mcp/mcp_stdio_server.cpp`](src/mcp/mcp_stdio_server.cpp) | Handles `initialize` (with workflow `instructions`), `notifications/initialized`, `tools/list`, `tools/call`, `resources/list`, `resources/read`, and `ping`. Auto-adapts tool parameter casing (`snake_case`, `camelCase`, `PascalCase`) from MCP `clientInfo`. |
+| **Verilog / FPGA MCP Server (`turbostar-verilog mcp`)** | [`src/verilog_cli_tool_main.cpp`](src/verilog_cli_tool_main.cpp), [`src/plugins/verilog/`](src/plugins/verilog/) | Statically linked 21-tool stdio MCP server (16 hardware/VCD tools + 5 read/task companions) and MCP Resource provider (`system://verilog/*`). |
+| **Systems MCP Server (`turbomcp` / `turbostar --mcp`)** | [`src/mcp/turbomcp_server.h`](src/mcp/turbomcp_server.h), [`src/mcp/turbomcp_server.cpp`](src/mcp/turbomcp_server.cpp) | Full 60+ tool stdio MCP server with LSP X-ray, Semcode indexing, GDB crashdump analysis, CPU `perf` profiling, ELF/hex tools, and dynamic plugin families. |
+| **MCP Client Setup Wizard** | [`src/mcp/mcp_client_setup.h`](src/mcp/mcp_client_setup.h), [`src/mcp/mcp_client_setup.cpp`](src/mcp/mcp_client_setup.cpp) | `turbostar-verilog setup` and `turbomcp setup` auto-detect and safely merge configs for Claude Code, Claude Desktop, Gemini CLI, Antigravity, Cursor, and VS Code. |
+| **Container & Registry Manifests** | [`Dockerfile`](Dockerfile), [`glama.json`](glama.json), [`server.json`](server.json), [`server-turbomcp.json`](server-turbomcp.json) | Pure Debian Trixie multi-stage OCI build (default `ENTRYPOINT ["turbostar-verilog", "mcp"]`) and official MCP Registry manifests (`ai.turbostar/*`). |
+
+---
+
+## 1. Verilog, SystemVerilog & FPGA MCP Server (`turbostar-verilog mcp`)
+
+Most EDA MCP servers are thin CLI wrappers that shell out to Verilator or Yosys and dump raw logs into the LLM's context. **`turbostar-verilog` is built around the three primitives every agentic hardware loop needs**:
+
+1. **Objective Measurement (Scoreboard):** Fast, low-noise metrics against explicit goals — multi-seed median $F_{\max}$ vs. target MHz, line coverage %, Formal % / Combined % mutation kill rates, post-synthesis weighted toggles/cycle, and functional PASS/FAIL + `.lastpass.vcd` diffs.
+2. **Actionable Breadcrumbs (Direction):** Native C++23 post-tool analysis turns raw waveforms, netlists, and timing graphs into exact `file.sv:line` RTL snippets, LUT depth cones, routed wire hotspots, enum-decoded VCD tables, and surviving-mutant gap lists.
+3. **Proactive Guardrails (Tripwires):** Routine calls automatically detect regressions and trigger the right fix loop — reporting $F_{\max}$ during compile/synthesis, auditing formal suites for vacuous `assume`-without-`cover` or unchecked outputs, and auto-diffing every simulation against `.lastpass.vcd` with AXI/handshake protocol checks.
+
+### MCP Tools Exposed by `turbostar-verilog mcp` (16 Hardware/VCD + 5 Companions)
+
+| Category | Tool | Description |
+|---|---|---|
+| **Config & Mapping** | `verilog_project_settings` | Inspects host EDA toolchain status (`verilator`, `verilator_coverage`, `yosys` + `slang` plugin, `nextpnr-*`, `sby`, SMT solvers, versions, paths, setup hints) and reads/updates `turbostar.json`. |
+| **Config & Mapping** | `verilog_project_map` | Maps the RTL module instantiation hierarchy, ports/parameters, `.mermaid` FSM diagrams, testbench bindings, and formal status. |
+| **Config & Mapping** | `verilog_configure_testbench` | Scans and binds testbenches to RTL modules with test tiers (`quick`, `comprehensive`, `extreme`) and hierarchical defaults. |
+| **Lint & Synthesis** | `verilog_compile` | Hierarchy-scoped Verilator static lint (`lint_only=true`, ~0.13s) and Yosys synthesis + `nextpnr` check, separating correctness hazards from style notes. |
+| **Simulation & Power** | `verilog_simulate` | Parallel bottom-up Verilator regression with automatic `.previous.vcd` / `.lastpass.vcd` streaming diffing, RTL line/port/toggle coverage (`coverage=true`), and post-synthesis gate-level switching-activity power profiling (`gate_toggles=true`). |
+| **Formal & Mutation** | `verilog_formal` | Runs SymbiYosys (`prove`, `bmc`, `cover`) on `formal/*_props.sv` `bind` modules with vacuity/unchecked-output audits, counterexample VCDs, and native Yosys mutation testing (`mode="mutate"` / `mode="gaps"`). |
+| **Timing & PnR** | `verilog_logic_depth` | Pre-PnR combinational LUT depth cones (`Reg -> Reg`, `In -> Reg`, `Reg -> Out`), carry chains, and cell area attributed to exact `file.sv:line` RTL statements. |
+| **Timing & PnR** | `verilog_update_timing` | Writes aligned, in-place `// [timing: ...]` port delay annotations directly into `.sv` module headers. |
+| **Timing & PnR** | `verilog_pnr_timing` | Runs multi-seed `nextpnr` physical place-and-route (`ice40`, `ecp5`, `generic`), reports median $F_{\max}$ and slack, and correlates routed critical paths back to RTL source lines. |
+| **VCD Waveforms** | `vcd_file_info` | Inspects VCD scopes, timescale, detected clocks, and flags zero-toggle (`**`) inactive nets. |
+| **VCD Waveforms** | `vcd_wave` | Clock-aligned Markdown waveform tables with live `typedef enum` decoding, qualifier masking, and idle-cycle collapsing. |
+| **VCD Waveforms** | `vcd_search` | Searches traces for multi-signal boolean expressions or edge conditions. |
+| **VCD Waveforms** | `vcd_compare` | Sub-100 ms streaming cycle-accurate diff between two VCDs with first-divergence tick and protocol violation context. |
+| **VCD Waveforms** | `vcd_signal_labels` | Maps raw bus/state values to readable enum names or instruction mnemonics. |
+| **VCD Waveforms** | `vcd_signal_qualifier` | Masks invalid bus cycles (e.g. `valid == 0`) so tables and diffs focus only on active transactions. |
+| **VCD Waveforms** | `vcd_signal_to_code` | Traces any VCD signal back to its RTL drivers and sinks. |
+| **Companions (5)** | `manage_task`, `fs_read_lines`, `fs_batch_read`, `fs_list_dir`, `fs_grep_files` | Bounded-wait async task control (`wait_any`) and minimal read-only workspace inspection without conflicting with host agent tools. |
+
+### MCP Resources Exposed (`resources/list` & `resources/read`)
+- `system://verilog/AGENTS.md` — Battle-tested SystemVerilog & FPGA agent workflow playbook (also installable via `turbostar-verilog config --init-agents-md` and readable at [docs/systemverilog-agents.md](docs/systemverilog-agents.md)).
+- `system://verilog/bram_template.sv` & `system://verilog/formal_template.sv` — Clean synchronous BRAM and `bind` formal property templates.
+- Live post-run reports: `system://verilog/coverage.md`, `system://verilog/toggles.md`, `system://verilog/gate_toggles.md`, `system://verilog/formal.md`, `system://verilog/formal_mutation.md`, `system://verilog/synthesis.log`, and `system://tasks/index.md`.
+
+### Quick Start: `turbostar-verilog mcp`
+
+```bash
+# Option A: Build locally and run the interactive MCP client setup wizard
+meson setup build && meson install -C build
+turbostar-verilog setup            # registers Claude Code, Gemini CLI, Antigravity, Cursor, VS Code
+turbostar-verilog tool-status      # verify installed Verilator, Yosys, nextpnr, sby, SMT solvers
+
+# Option B: Run via Docker / Podman
+podman build -t turbostar-verilog .
+podman run -i --rm -v "$PWD:/workspace" turbostar-verilog
+```
+
+Manual MCP client config (`mcp.json` / `claude_desktop_config.json` / `~/.gemini/config/mcp_config.json`):
+```json
+{
+  "mcpServers": {
+    "turbostar-verilog": {
+      "command": "turbostar-verilog",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+---
+
+## 2. C/C++ & Linux Kernel Systems MCP Server (`turbomcp`)
+
+`turbomcp` (or `turbostar --mcp`) exposes **60+ native systems engineering tools** over stdio JSON-RPC 2.0:
+
+- **LSP X-Ray & Instant Codemaps:** `fs_read_lines`, `fs_read_symbol`, `fs_file_codemap`, and `fs_grep_files` surface enclosing symbols, called dependencies, and companion header definitions automatically.
+- **Semcode Linux Kernel Indexing:** Sub-10 ms SQLite B-tree symbol and call-graph queries on monolithic repositories.
+- **Automated Crash & Live GDB Debugging:** `crashdump_get_info` extracts symbolicated backtraces and faulting instructions; `run_executable(debugger=true)` drives live interactive GDB sessions.
+- **Cycle-Accurate CPU Profiling & Binary Tools:** `perf_profile_summary`, `perf_profile_detail`, `elf_list_symbols`, `elf_list_sections`, `hexdump`, and `hexinspect`.
+- **On-Demand Plugin Families:** Activate the full Verilog/FPGA suite (`activate_tool_family("verilog")`) or security scanners dynamically.
+
+```bash
+# Register turbomcp with your AI coding client
+turbomcp setup
+```
+
+See [docs/one-pager-mcp.md](docs/one-pager-mcp.md), [docs/one-pager-verilog.md](docs/one-pager-verilog.md), and [docs/tools.md](docs/tools.md) for the complete tool reference.
+
+---
+
+## 3. Terminal IDE & Built-In Agentic Workspace (`turbostar`)
+
+Turbostar also runs as a responsive terminal-based (TUI) IDE with the classic look and feel of Turbo Pascal, modernized with WordStar/Joe keybindings, live LSP diagnostics, Git integration, and an embedded multi-agent workspace (`^K A`).
 
 ![Turbostar Welcome Screenshot](docs/screenshot-welcome.png)
 
-## Editor Features
-
-Turbostar aims to provide a distraction-free, highly responsive editing experience in the terminal. It combines a nostalgic, tiled window interface with powerful features:
-
-*   **Classic UI:** Turbo Pascal aesthetics with double-line borders, drop shadows, and a global menu bar.
-*   **WordStar/Joe Keybindings:** Persistent marker selection (`^KB`, `^KK`), stateful prefix keys (`^K`), and standard navigation.
-*   **LSP Integration:** Live diagnostics, hover information, and semantic highlighting via `clangd` (for C/C++) and others.
-*   **Git Integration:** Real-time branch and dirty status in window titles, and an integrated `Compile Output` / `Test Output` split view.
+### Key Highlights
+- **Classic TUI Workspace:** Turbo Pascal aesthetics, visual split windows, WordStar/Joe keybindings (`^KB`/`^KK`, `^KO`, `^KS`, `^KH`), live LSP (`clangd`, `pylsp`/`pyright`), and Git branch/dirty status in window titles.
+- **Virtual Paged AI Context:** Dynamically pages context in and out at multiple fidelity levels (full, think-removed, tool-call reduced) rather than discarding history via lossy compaction.
+- **Atomic Undo/Redo & Security Sandbox:** Every AI edit is reviewable in the [undo history view](docs/screenshot-agent-undo-view.png) and undoable atomically; all tools run under strict path canonicalization, regular-file checks, shell-argument escaping, and optional `bandit` Python scanning.
 
 ### Key Quick Reference
 
@@ -24,84 +128,10 @@ Turbostar aims to provide a distraction-free, highly responsive editing experien
 | **Save Current File** | `^K S` | `F2` |
 | **Open Agent Chat** | `^K A` | — |
 | **Open Diff / Undo View** | `^K H` | — |
-| **Mark Block Start** | `^K B` | — |
-| **Mark Block End** | `^K K` | — |
+| **Mark Block Start / End** | `^K B` / `^K K` | — |
 | **Exit Editor** | `^K Q` | `Alt+X` |
 
-### LSP Setup
-
-Turbostar automatically detects and launches the appropriate LSP server based on the file type:
-*   **C/C++**: Uses `clangd`. 
-*   **Python**: Uses `pylsp` or `pyright`.
-
-## AI Agentic Features
-
-Equipped with native AI Agentic capabilities tailored for modern development workflows in 2026.
-
-*  **Built-in LLM Agent:** A dedicated Agent window (`^KA`) that can read your workspace, compile code, and suggest surgical edits using a tool-based sandbox.
-*  **In-editor shortcuts** for common Agent tasks (e.g., "Complete TODOs in this function", "Spell check the comments", etc.) for distraction-free operation.
-*  **Atomic Undo/Redo**: AI Agentic edits show up as standard undo actions — reviewable in the [undo history view](docs/screenshot-agent-undo-view.png) and undoable as a single atomic operation (including "follow-along" mode).
-
-### Paged AI Context
-
-`Compacting` — the most dreaded word for agentic coders today, as it implies an impending memory loss event.
-LLM context is finite. While modern models sometimes support very large contexts (1 million tokens or more), these often come at a premium cost and still run out.
-Rather than discarding old context as the buffer fills up, Turbostar uses an infinitely sized "virtual context" and pages pieces of context in and out dynamically, mimicking how an operating system pages memory to disk (using swap files, etc.).
-Because disk space is virtually unlimited, this gives the impression of an unlimited context.
-
-
-#### Paging Levels
-While an operating system uses a binary setup (a page is either in memory or on disk), Turbostar implements multiple intermediate paging levels:
-*   **Full Content**: Zero loss of context.
-*   **"Think-Removed" Content**: Reasoning sections are condensed within the page, but all other content remains present.
-*   **"Tool-Call Reduced" Content**: The output of some tool calls is reduced. For example, if a "read file" tool call is made, and later in the context the same file is read again, the first "read file" is reduced in the output.
-
-All reductions are *in memory only*; the full context is always available on disk. When context is reduced, it is replaced with an instruction for the agent on how to request expansion of the context (an "upgrade" in paging level).
-
-
-#### Page Size
-The AI agent will "close a page" between logically distinct operations (as determined by the LLM), or when a maximum size is reached. 
-
-#### Paging In
-Every paged-out section gets an (LLM-determined) "when to page me in" sentence in the context. The agent is instructed to request relevant old context back in when starting on new tasks.
-
-### Developer-Oriented Tools
-Turbostar is unapologetically a coding agent, so the available tools are geared towards this. While AI models have no trouble running `git` inside a shell command to perform repository operations, in the Turbostar model this is discouraged due to security and efficiency concerns. Shell commands have unknown security properties, so Turbostar provides a rich set of options to the agent with precise security controls (which, in turn, reduces unnecessary user permission prompts).
-
-For performance, several of the longer-running operations have an async option, allowing the agent to run them in the background.
-
-Examples include:
-*   **Git Operations**: All common Git operations have dedicated, direct tools.
-*   **Python Snippets**: No need for the agent to write a script file to execute Python via a shell; instead, they can directly run Python snippets (which are automatically security-scanned using `bandit`).
-*   **"Run my application"**: Executes the program inside a `gdb` session; the agent has separate access to both the program and the debugger, enabling interactive debugging sessions.
-*   **"compile my project"**: Saves LLM context by automatically parsing common Meson (and other build system) output patterns, reducing the compiler output to relevant warnings and errors only.
-*   **Key Files & Directories**: The agent starts up with a filesystem map of the most important parts of your project already in the context—it does not need to search to know about your project.
-*   **Key Data Structures & Functions**: The agent starts up with key functions and classes, and their locations, already in the context—no manual searching required.
-*   **Crash Dump Awareness**: All test and application runs are executed with a crash-catching preload that reports diagnostic information in an AI-friendly Markdown table to the agent.
-*   **Virtual Filesystem**: The agent has access to a Virtual Filesystem (VFS) to query virtual resources as if they were physical files, including a `github://username/project/` prefix that exposes public GitHub repositories directly to the agent.
-
-A full list of the available tools is documented in [docs/tools.md](docs/tools.md).
-
-### Security Model
-Agent security is a rich field of research, and Turbostar tries to implement basic, common-sense protections:
-*   **Per-Project Security**: Security settings and preferences are defined *per project* (e.g., you may fully trust your own repository, but require strict prompts for a third-party project cloned from the internet).
-*   **Sandboxing**: Everything runs inside a namespaced sandbox by default, which restricts access to the filesystem and mounts the workspace as read-only where appropriate.
-*   **Separation of Concerns**: Security checks are isolated from tool implementation. A tool's logic is never invoked unless the central security policy is fully satisfied.
-*   **Code Scanning**: Runs `bandit` scans on Python code snippets before execution. While not a complete security guarantee, it is a significant improvement over running Python directly in a shell.
-
-### Configuring the AI Agent
-
-To enable the built-in LLM Agent (`^K A`), export your API key before running Turbostar:
-
-```bash
-# For Gemini models (default)
-export GEMINI_API_KEY="your-api-key-here"
-
-# For other supported providers, configure them in your user preferences config file.
-```
-
-
-## Image Gallery
+### Image Gallery
 
 <a href="docs/screenshot-editfile.png"><img src="docs/screenshot-editfile.png" width="230" alt="Multi-Window Editing" /></a>
 <a href="docs/screenshot-debugger.png"><img src="docs/screenshot-debugger.png" width="230" alt="Interactive Debugger" /></a>
@@ -113,83 +143,49 @@ export GEMINI_API_KEY="your-api-key-here"
 <a href="docs/screenshot-agent-runs-the-testsuite.png"><img src="docs/screenshot-agent-runs-the-testsuite.png" width="230" alt="Agent Running Test Suite" /></a>
 <a href="docs/screenshot-agent-reviewed-the-screenshot.png"><img src="docs/screenshot-agent-reviewed-the-screenshot.png" width="230" alt="Agent Reviewing Screenshot" /></a>
 
-## How to build
+---
 
-Turbostar is written in C++23 and uses the Meson build system. 
+## Building from Source
 
-### Build-time Prerequisites
+Turbostar is written in **C++23** (GCC 14+ / Clang 17+) and uses **Meson** and **Ninja**.
 
-You will need the following installed to build Turbostar:
-*   A recent version of `g++` (or `clang++`) with C++23 support
-*   `meson` and `ninja`
-*   `pkg-config`
-*   `libncursesw5-dev` (ncurses with wide-character support)
-*   `libpcre2-dev` (PCRE2 regular expression library)
-*   `ctre` (Compile-time regular expressions library, e.g. via system package or header)
-*   `nlohmann-json3-dev`
-*   `libcpp-httplib-dev`
-*   `libyaml-cpp-dev` (YAML parser and emitter)
-*   `libcurl4-openssl-dev`
-*   `libsqlite3-dev`
-*   `libdtl-dev` (Diff Template Library)
-*   `libunwind-dev` (For stack unwinding)
-*   `libmagic-dev` (Optional, for rich file type detection)
-*   `liblexbor-dev` (Optional, for HTML table/text extraction tools)
-*   `libgraphicsmagick++1-dev` (Optional, for basic image manipulation tools)
-
-On Debian/Ubuntu-based systems, you can install the build dependencies with:
+### Debian / Ubuntu Dependencies
 ```bash
+# Build dependencies
 sudo apt update
-sudo apt install g++ meson ninja-build pkg-config libncursesw5-dev libpcre2-dev nlohmann-json3-dev libcpp-httplib-dev libyaml-cpp-dev libcurl4-openssl-dev libsqlite3-dev libdtl-dev libunwind-dev libmagic-dev liblexbor-dev libgraphicsmagick++1-dev libctre-dev
+sudo apt install g++ meson ninja-build pkg-config libncursesw5-dev libpcre2-dev \
+  nlohmann-json3-dev libcpp-httplib-dev libyaml-cpp-dev libcurl4-openssl-dev \
+  libsqlite3-dev libdtl-dev libunwind-dev libmagic-dev liblexbor-dev \
+  libgraphicsmagick++1-dev libctre-dev
+
+# Optional Verilog / FPGA EDA runtime toolchain
+sudo apt install verilator yosys nextpnr-ice40 fpga-icestorm z3 make
+
+# Optional C/C++ systems runtime helpers
+sudo apt install clangd clang-format gdb gdbserver python3-bandit elfutils cppcheck tidy
 ```
 
-### Runtime Prerequisites
-
-The following dependencies are needed at runtime for various diagnostic and helper features:
-*   `clangd` (For LSP/Language Server Protocol support)
-*   `clang-format` (For code formatting)
-*   `gdbserver` (For debugging run targets)
-*   `gdb` (For debugging run targets)
-*   `python3-bandit` (For Python security validation)
-*   `elfutils` (For `eu-addr2line` crash backtraces)
-*   `cppcheck` (For C/C++ security scanning and diagnostics)
-*   `tidy` (For HTML verification and syntax checking)
-
-
+### Compile & Install
 ```bash
-sudo apt install clangd clang-format gdbserver gdb python3-bandit elfutils cppcheck tidy
+git clone https://github.com/fenrus75/turbostar2.git
+cd turbostar2
+git submodule update --init --recursive
+
+meson setup build
+meson compile -C build
+meson install -C build
 ```
 
-### Build Instructions
-
-1.  Clone the repository and initialize submodules (for the LSP framework):
-    ```bash
-    git clone https://github.com/yourusername/turbostar.git
-    cd turbostar
-    git submodule update --init --recursive
-    ```
-
-2.  Set up the build directory:
-    ```bash
-    meson setup build
-    ```
-
-3.  Compile the project:
-    ```bash
-    meson compile -C build -j4
-    ```
-
-4.  Run the executable:
-    ```bash
-    ./build/turbostar
-    ```
-
-*(Optional)* Run the end-to-end test suite:
+Run the test suite (optional):
 ```bash
 MESON_TESTTHREADS=2 meson test -C build
 ```
 
-## Known Quirks and behaviors
+## Known Quirks
 
-*   **Mouse Paste in X11:** Turbostar hijacks the mouse cursor to support clicking menus and window borders. If you want to use your terminal emulator's native middle-click paste or highlight-to-copy, you must **hold the Shift key** while clicking or dragging.
-*   **Windows Colors:** If you are running Turbostar on Windows (e.g., via WSL or SSH) and get "black on black" rendering issues, you need to change your terminal emulator. `xterm` often fails to render the Turbo Pascal palette correctly on Windows; using **Windows Terminal (`ms-terminal`)** resolves the issue.
+- **Mouse Paste in X11:** Hold **Shift** while clicking or dragging to use your terminal emulator's native middle-click paste or highlight-to-copy.
+- **Windows Colors:** Under WSL/SSH, use **Windows Terminal (`ms-terminal`)** rather than legacy `xterm` for accurate Turbo Pascal palette rendering.
+
+## License
+
+GPLv3 — see [COPYING-GPLv3](COPYING-GPLv3).
