@@ -404,6 +404,121 @@ void collect_formal_dependencies(std::string_view clean_sv,
 			pos = after;
 		}
 	}
+
+	// Helper: record `cond_ids` as control-cone dependencies of every assignment LHS inside `body`
+	auto add_control_deps_for_body = [&](std::string_view body, const std::set<std::string> &cond_ids) {
+		if (cond_ids.empty() || body.empty()) {
+			return;
+		}
+		const char *bp = body.data();
+		const char *bend = body.data() + body.size();
+		while (bp < bend) {
+			auto am = ctre::search<R"(\b([a-zA-Z_][a-zA-Z_0-9]*)\s*(?:\[[^\]]*\]\s*)?(?:<=|=(?!=))\s*[^;]+;)">(bp, bend);
+			if (!am) {
+				break;
+			}
+			std::string lhs = am.get<1>().to_string();
+			if (lhs != "assert" && lhs != "assume" && lhs != "cover" && lhs != "if" && lhs != "else") {
+				deps[lhs].insert(cond_ids.begin(), cond_ids.end());
+			}
+			bp = am.data() + am.size();
+		}
+	};
+
+	// 3. Control-cone dependencies from `case`/`casez`/`casex (<expr>) ... endcase`
+	{
+		size_t pos = 0;
+		while (pos < clean_sv.size()) {
+			auto cm = ctre::search<R"(\bcase[zx]?\s*\()">(clean_sv.data() + pos, clean_sv.data() + clean_sv.size());
+			if (!cm) {
+				break;
+			}
+			size_t match_off = static_cast<size_t>(cm.data() - clean_sv.data());
+			size_t paren_pos = match_off + cm.size() - 1;
+			size_t body_start = clean_sv.size();
+			std::string_view sel_expr = extract_balanced_parens(clean_sv, paren_pos, body_start);
+			// Find matching `endcase` (tracking nested case blocks)
+			size_t scan = body_start;
+			int depth = 1;
+			size_t body_end = clean_sv.size();
+			while (scan < clean_sv.size() && depth > 0) {
+				auto kw = ctre::search<R"(\b(?:case[zx]?|endcase)\b)">(clean_sv.data() + scan, clean_sv.data() + clean_sv.size());
+				if (!kw) {
+					break;
+				}
+				size_t kw_off = static_cast<size_t>(kw.data() - clean_sv.data());
+				if (kw.to_view() == "endcase") {
+					--depth;
+					if (depth == 0) {
+						body_end = kw_off;
+						break;
+					}
+				} else {
+					++depth;
+				}
+				scan = kw_off + kw.size();
+			}
+			if (!sel_expr.empty() && body_start < body_end) {
+				std::set<std::string> sel_ids;
+				collect_identifiers(sel_expr, sel_ids);
+				add_control_deps_for_body(clean_sv.substr(body_start, body_end - body_start), sel_ids);
+			}
+			pos = body_start;
+		}
+	}
+
+	// 4. Control-cone dependencies from `if (<cond>) <stmt | begin ... end>`
+	{
+		size_t pos = 0;
+		while (pos < clean_sv.size()) {
+			auto im = ctre::search<R"(\bif\s*\()">(clean_sv.data() + pos, clean_sv.data() + clean_sv.size());
+			if (!im) {
+				break;
+			}
+			size_t match_off = static_cast<size_t>(im.data() - clean_sv.data());
+			size_t paren_pos = match_off + im.size() - 1;
+			size_t after_cond = clean_sv.size();
+			std::string_view cond_expr = extract_balanced_parens(clean_sv, paren_pos, after_cond);
+			size_t body_start = after_cond;
+			while (body_start < clean_sv.size() && std::isspace(static_cast<unsigned char>(clean_sv[body_start]))) {
+				++body_start;
+			}
+			size_t body_end = body_start;
+			if (body_start < clean_sv.size() && clean_sv.substr(body_start).starts_with("begin") &&
+			    (body_start + 5 == clean_sv.size() || !std::isalnum(static_cast<unsigned char>(clean_sv[body_start + 5])))) {
+				size_t scan = body_start + 5;
+				int depth = 1;
+				while (scan < clean_sv.size() && depth > 0) {
+					auto kw = ctre::search<R"(\b(?:begin|end)\b)">(clean_sv.data() + scan, clean_sv.data() + clean_sv.size());
+					if (!kw) {
+						break;
+					}
+					size_t kw_off = static_cast<size_t>(kw.data() - clean_sv.data());
+					if (kw.to_view() == "begin") {
+						++depth;
+					} else {
+						--depth;
+						if (depth == 0) {
+							body_end = kw_off;
+							break;
+						}
+					}
+					scan = kw_off + kw.size();
+				}
+			} else {
+				size_t semi = clean_sv.find(';', body_start);
+				if (semi != std::string_view::npos) {
+					body_end = semi + 1;
+				}
+			}
+			if (!cond_expr.empty() && body_start < body_end) {
+				std::set<std::string> cond_ids;
+				collect_identifiers(cond_expr, cond_ids);
+				add_control_deps_for_body(clean_sv.substr(body_start, body_end - body_start), cond_ids);
+			}
+			pos = after_cond;
+		}
+	}
 }
 
 } // namespace

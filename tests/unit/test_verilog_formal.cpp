@@ -252,6 +252,58 @@ static void test_unchecked_output_ports_audit()
 	assert(unchecked[0] == "err");
 	assert(unchecked[1] == "busy");
 
+	// Transitive control-cone check: output ports driving helper vars via `case (port)` or `if (port)`
+	// inside always_comb, where the helper is asserted, must be recognized as checked.
+	fs::path cone_rtl = tmp_proj / "src" / "fetch_cone.sv";
+	{
+		std::ofstream ofs(cone_rtl);
+		ofs << "module fetch_cone (\n"
+		    << "    input  logic       clk,\n"
+		    << "    output logic [7:0] opcode,\n"
+		    << "    output logic       opcode_ready,\n"
+		    << "    output logic       prefix_seen,\n"
+		    << "    output logic       unused_out\n"
+		    << ");\n"
+		    << "    assign opcode = 8'h90;\n"
+		    << "    assign opcode_ready = 1'b1;\n"
+		    << "    assign prefix_seen = 1'b0;\n"
+		    << "    assign unused_out = 1'b0;\n"
+		    << "endmodule\n";
+	}
+	fs::path cone_props = tmp_proj / "formal" / "fetch_cone_props.sv";
+	{
+		std::ofstream ofs(cone_props);
+		ofs << "module fetch_cone_props (\n"
+		    << "    input logic       clk,\n"
+		    << "    input logic [7:0] opcode,\n"
+		    << "    input logic       opcode_ready,\n"
+		    << "    input logic       prefix_seen,\n"
+		    << "    input logic       unused_out\n"
+		    << ");\n"
+		    << "    logic f_is_prefix;\n"
+		    << "    logic f_seen;\n"
+		    << "    always_comb begin\n"
+		    << "        f_is_prefix = 1'b0;\n"
+		    << "        case (opcode)\n"
+		    << "            8'hF2, 8'hF3: f_is_prefix = 1'b1;\n"
+		    << "            default: ;\n"
+		    << "        endcase\n"
+		    << "        f_seen = 1'b0;\n"
+		    << "        if (prefix_seen) f_seen = 1'b1;\n"
+		    << "    end\n"
+		    << "    always @(posedge clk) begin\n"
+		    << "        assert (opcode_ready == !f_is_prefix);\n"
+		    << "        assert (!f_seen);\n"
+		    << "    end\n"
+		    << "endmodule\n"
+		    << "bind fetch_cone fetch_cone_props u_props (.*);\n";
+	}
+	std::vector<std::string> cone_rtls = {cone_rtl.string()};
+	std::vector<std::string> cone_formals = {cone_props.string()};
+	auto cone_unchecked = tools::verilog_formal_tool::find_unchecked_output_ports("fetch_cone", cone_rtls, cone_formals);
+	assert(cone_unchecked.size() == 1);
+	assert(cone_unchecked[0] == "unused_out");
+
 	// `// formal: ignore_outputs=err` suppresses `err` while still flagging `busy`
 	{
 		std::ofstream ofs(props_file, std::ios::trunc);
