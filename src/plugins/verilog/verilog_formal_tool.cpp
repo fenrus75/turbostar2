@@ -1556,15 +1556,27 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 		}
 
 		// Resolve target modules:
-		// - Explicit module: run on that module (even if it has no *_props.sv -> reports 0.0%)
-		// - Omitted + mode="mutate": overview across ALL discovered RTL modules
-		// - Omitted + mode="gaps": all modules with formal bindings (or all discovered if none)
+		// - Explicit module: run on that module (even if it has no *_props.sv -> reports 0.0% formal + sim screening)
+		// - Omitted + bindings exist + !include_unverified: run on formal-bound modules only (fast project sweep)
+		// - Omitted + (include_unverified or no bindings): run across ALL discovered RTL modules
 		std::vector<std::string> mut_targets;
+		std::vector<std::string> skipped_unverified_mods;
 		if (!args_.requested_module.empty()) {
 			std::string resolved_mod =
 			    verilog::verilog_module_scanner::resolve_module_name(args_.requested_module, "", rtl_files);
 			mut_targets.push_back(resolved_mod.empty() ? args_.requested_module : resolved_mod);
-		} else if (!gaps_mode || bindings.empty()) {
+		} else if (!bindings.empty() && !args_.include_unverified) {
+			for (const auto &[m, _] : bindings) {
+				mut_targets.push_back(m);
+			}
+			for (const auto &dm : discovered_mods) {
+				if (!bindings.contains(dm.module_name) &&
+				    std::find(skipped_unverified_mods.begin(), skipped_unverified_mods.end(), dm.module_name) ==
+				        skipped_unverified_mods.end()) {
+					skipped_unverified_mods.push_back(dm.module_name);
+				}
+			}
+		} else {
 			for (const auto &dm : discovered_mods) {
 				if (std::find(mut_targets.begin(), mut_targets.end(), dm.module_name) == mut_targets.end()) {
 					mut_targets.push_back(dm.module_name);
@@ -1574,10 +1586,6 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 				if (std::find(mut_targets.begin(), mut_targets.end(), m) == mut_targets.end()) {
 					mut_targets.push_back(m);
 				}
-			}
-		} else {
-			for (const auto &[m, _] : bindings) {
-				mut_targets.push_back(m);
 			}
 		}
 
@@ -1653,18 +1661,27 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 			}
 			mcfg.rtl_files = std::move(mod_rtl);
 
-			// Attach matching testbenches for Stage 3 simulation screening
+			// Attach matching testbenches for Stage 3 simulation screening, filtered by `level` (default: quick)
+			// so long comprehensive/extreme benchmarks are not re-run per mutant. Falls back to all benches for
+			// this module only if none match at the requested level.
+			const int max_tb_rank = verilog::fpga_project_settings::test_level_rank(args_.level);
+			std::vector<std::string> level_matched_tbs;
+			std::vector<std::string> all_mod_tbs;
 			for (const auto &tb : configured_tbs) {
 				if (std::find(tb.modules.begin(), tb.modules.end(), mod) != tb.modules.end()) {
 					fs::path tb_abs = fs::path(tb.testbench).is_absolute()
 					                      ? fs::path(tb.testbench)
 					                      : (root_path / tb.testbench);
 					if (fs::is_regular_file(tb_abs, ec)) {
-						mcfg.testbench_files.push_back(tb_abs.string());
+						all_mod_tbs.push_back(tb_abs.string());
+						if (verilog::fpga_project_settings::test_level_rank(tb.level) <= max_tb_rank) {
+							level_matched_tbs.push_back(tb_abs.string());
+						}
 					}
 					ec.clear();
 				}
 			}
+			mcfg.testbench_files = !level_matched_tbs.empty() ? std::move(level_matched_tbs) : std::move(all_mod_tbs);
 
 			// Apply per-module // formal: pragmas (depth, solver, timeout, mutations)
 			int mod_depth = args_.depth;
@@ -1748,6 +1765,20 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 		} else if (mut_sidecar_uris.size() > 1) {
 			inline_out << "\n> [!TIP] Full project mutation report: `fs_read_lines(path=\"system://verilog/formal_mutation.md\")` "
 			              "or browse per-module reports with `fs_list_dir(path=\"system://verilog/design/\")`.\n";
+		}
+		if (!skipped_unverified_mods.empty()) {
+			std::string skipped_list;
+			size_t show = std::min<size_t>(skipped_unverified_mods.size(), 5);
+			for (size_t k = 0; k < show; ++k) {
+				if (k > 0) skipped_list += ", ";
+				skipped_list += std::format("`{}`", skipped_unverified_mods[k]);
+			}
+			if (skipped_unverified_mods.size() > show) {
+				skipped_list += std::format(" (+{} more)", skipped_unverified_mods.size() - show);
+			}
+			inline_out << std::format(
+			    "\n*Skipped {} module(s) without `formal/*_props.sv` ({}); pass `module=\"<name>\"` or `include_unverified=true` to include them. Stage-3 sim screening used `level=\"{}\"` testbenches.*\n",
+			    skipped_unverified_mods.size(), skipped_list, args_.level);
 		}
 
 		out_ok = true;

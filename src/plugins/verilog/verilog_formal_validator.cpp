@@ -80,6 +80,15 @@ nlohmann::json verilog_formal_validator::get_parameters_schema() const
 			{"include_submodules", {
 				{"type", "boolean"},
 				{"description", "When true, also mutate child submodules that already have their own *_props.sv or unit testbenches (default: false, which scopes mutations to the target module's own logic, submodule glue/muxes, and unverified helpers)."}
+			}},
+			{"level", {
+				{"type", "string"},
+				{"enum", {"quick", "comprehensive", "extreme"}},
+				{"description", "Maximum testbench tier used for Stage-3 simulation screening in mode='mutate'/'gaps' (default: 'quick' so long comprehensive/extreme benchmarks are not run per mutant; falls back if a module has no quick testbench)."}
+			}},
+			{"include_unverified", {
+				{"type", "boolean"},
+				{"description", "When true, project-wide mode='mutate' (with module omitted) also mutates RTL modules that have no formal/*_props.sv binding (default: false, skipping prop-less wrappers like 'top' unless explicitly requested via module='...')."}
 			}}
 		}},
 		{"required", nlohmann::json::array()}
@@ -209,6 +218,19 @@ bool verilog_formal_validator::validate_args_impl(const nlohmann::json &untruste
 
 	if (untrusted_args.contains("include_submodules") && untrusted_args["include_submodules"].is_boolean()) {
 		args_.include_submodules = untrusted_args["include_submodules"].get<bool>();
+	}
+
+	if (untrusted_args.contains("level") && untrusted_args["level"].is_string()) {
+		std::string untrusted_lvl = untrusted_args["level"].get<std::string>();
+		if (untrusted_lvl != "quick" && untrusted_lvl != "comprehensive" && untrusted_lvl != "extreme") {
+			out_error = "Parameter 'level' must be one of: 'quick', 'comprehensive', 'extreme'";
+			return false;
+		}
+		args_.level = untrusted_lvl;
+	}
+
+	if (untrusted_args.contains("include_unverified") && untrusted_args["include_unverified"].is_boolean()) {
+		args_.include_unverified = untrusted_args["include_unverified"].get<bool>();
 	}
 
 	return true;

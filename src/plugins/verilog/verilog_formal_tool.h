@@ -31,6 +31,8 @@ struct verilog_formal_args {
 	int seed{1};                                // Deterministic PRNG seed for `yosys mutate -list`
 	bool skip_sim{false};                       // When true, skip Verilator testbench screening in mode="mutate"/"gaps"
 	bool include_submodules{false};             // When true, also mutate child submodules that have their own *_props.sv or unit TBs
+	std::string level{"quick"};                 // Max testbench tier for Stage-3 sim screening in mode="mutate"/"gaps" ("quick", "comprehensive", "extreme")
+	bool include_unverified{false};             // When true, project-wide mode="mutate" also includes RTL modules without formal/*_props.sv
 };
 
 // Optional per-module overrides parsed from `// formal: key=value ...` comment pragmas in formal/*_props.sv.
