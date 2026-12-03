@@ -1,6 +1,8 @@
 // Tested source file: src/plugins/verilog/verilog_sim_build_cache.cpp, src/project_manager.cpp
 #include "plugins/verilog/fpga_project_settings.h"
 #include "plugins/verilog/verilog_sim_build_cache.h"
+#include "plugins/verilog/vcd_parser_cache.h"
+#include "mapped_file.h"
 #include "project_manager.h"
 #include "test_watchdog.h"
 
@@ -190,6 +192,47 @@ static void test_immediate_binary_invalidation_on_edit()
 	fs::remove_all(tmp);
 }
 
+static void test_timing_comment_does_not_invalidate_build_or_vcd()
+{
+	fs::path tmp = fs::temp_directory_path() / ("test_timing_comment_cache_" + std::to_string(getpid()));
+	fs::remove_all(tmp);
+	fs::create_directories(tmp / "src");
+	fs::create_directories(tmp / "wave");
+
+	fs::path sv = tmp / "src" / "alu.sv";
+	fs::path vcd = tmp / "wave" / "dump_alu.vcd";
+	write_text(sv, "module alu (\n    input logic clk,\n    input logic [7:0] a,\n    output logic [7:0] y\n);\n    assign y = a;\nendmodule\n");
+	write_text(vcd, "$timescale 1ns $end\n$enddefinitions $end\n#0\n");
+
+	std::vector<std::string> srcs = {sv.string()};
+	std::string sig_before = verilog::verilog_sim_build_cache::compute_build_signature(srcs, "alu", false, false);
+
+	// Adding `// [timing: ...]` annotations must NOT change the build signature
+	write_text(sv, "module alu (\n    input logic clk,       // [timing: clock]\n    input logic [7:0] a,   // [timing: 0 -> Reg]\n    output logic [7:0] y   // [timing: 4 <- Reg]\n);\n    assign y = a;\nendmodule\n");
+	mapped_file::notify_changed(sv.string());
+
+	// Bump sv mtime ahead of vcd and record comment-only edit -> no Stale VCD warning
+	auto vcd_t = fs::last_write_time(vcd);
+	fs::last_write_time(sv, vcd_t + std::chrono::seconds(2));
+	verilog::vcd_parser_cache::record_comment_only_edit(sv.string());
+
+	std::string sig_after_timing = verilog::verilog_sim_build_cache::compute_build_signature(srcs, "alu", false, false);
+	assert(sig_before == sig_after_timing);
+	assert(verilog::vcd_parser_cache::check_stale_rtl_warning(vcd.string()).empty());
+
+	// A real RTL edit (and newer mtime) MUST change signature AND trigger Stale VCD warning
+	write_text(sv, "module alu (\n    input logic clk,       // [timing: clock]\n    input logic [7:0] a,   // [timing: 0 -> Reg]\n    output logic [7:0] y   // [timing: 4 <- Reg]\n);\n    assign y = a + 8'd1;\nendmodule\n");
+	mapped_file::notify_changed(sv.string());
+	fs::last_write_time(sv, vcd_t + std::chrono::seconds(4));
+
+	std::string sig_after_rtl = verilog::verilog_sim_build_cache::compute_build_signature(srcs, "alu", false, false);
+	assert(sig_before != sig_after_rtl);
+	assert(verilog::vcd_parser_cache::check_stale_rtl_warning(vcd.string()).find("Stale VCD") != std::string::npos);
+
+	verilog::vcd_parser_cache::get_instance().clear();
+	fs::remove_all(tmp);
+}
+
 int main()
 {
 	test_watchdog::setup_watchdog(30);
@@ -197,6 +240,7 @@ int main()
 	test_signature_and_cache();
 	test_aot_session_gate_and_listener();
 	test_immediate_binary_invalidation_on_edit();
+	test_timing_comment_does_not_invalidate_build_or_vcd();
 
 	std::cout << "PASS: test_verilog_sim_build_cache\n";
 	return 0;

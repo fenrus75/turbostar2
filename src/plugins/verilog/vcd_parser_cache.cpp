@@ -76,6 +76,22 @@ void vcd_parser_cache::clear()
 {
 	std::lock_guard<std::mutex> lock(mutex_);
 	entries_.clear();
+	comment_only_mtimes_.clear();
+}
+
+void vcd_parser_cache::record_comment_only_edit(std::string_view safe_sv_path)
+{
+	std::error_code ec;
+	auto canon = std::filesystem::weakly_canonical(safe_sv_path, ec);
+	std::string key = ec ? std::string(safe_sv_path) : canon.string();
+	ec.clear();
+	auto mtime = std::filesystem::last_write_time(safe_sv_path, ec);
+	if (ec) {
+		return;
+	}
+	auto &inst = get_instance();
+	std::lock_guard<std::mutex> lock(inst.mutex_);
+	inst.comment_only_mtimes_[std::move(key)] = mtime;
 }
 
 size_t vcd_parser_cache::size() const
@@ -140,8 +156,22 @@ std::string vcd_parser_cache::check_stale_rtl_warning(std::string_view safe_vcd_
 				if (ext == ".sv" || ext == ".v") {
 					auto f_mtime = it->last_write_time(ec);
 					if (!ec && f_mtime > newest_mtime) {
-						newest_mtime = f_mtime;
-						newest_rtl = it->path().filename().string();
+						bool is_comment_only = false;
+						{
+							std::error_code cec;
+							auto canon = std::filesystem::weakly_canonical(it->path(), cec);
+							std::string key = cec ? it->path().string() : canon.string();
+							auto &inst = get_instance();
+							std::lock_guard<std::mutex> lock(inst.mutex_);
+							auto mit = inst.comment_only_mtimes_.find(key);
+							if (mit != inst.comment_only_mtimes_.end() && mit->second == f_mtime) {
+								is_comment_only = true;
+							}
+						}
+						if (!is_comment_only) {
+							newest_mtime = f_mtime;
+							newest_rtl = it->path().filename().string();
+						}
 					}
 				}
 			}

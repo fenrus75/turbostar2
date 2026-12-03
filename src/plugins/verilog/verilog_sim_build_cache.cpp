@@ -81,6 +81,51 @@ uint64_t fnv1a_hash_update(uint64_t h, std::string_view data) noexcept
 	return h;
 }
 
+// Hash RTL source content while ignoring in-place `// [timing: ...]` port annotation comments
+// (and any spaces immediately preceding them) so `verilog_update_timing()` never triggers
+// unnecessary Verilator recompiles while preserving all `verilator`/`formal` pragmas.
+uint64_t hash_rtl_ignoring_timing_comments(std::string_view content) noexcept
+{
+	uint64_t h = 14695981039346656037ULL;
+	size_t pos = 0;
+	while (pos < content.size()) {
+		size_t nl = content.find('\n', pos);
+		std::string_view line = (nl == std::string_view::npos)
+			? content.substr(pos)
+			: content.substr(pos, nl - pos);
+		size_t tpos = line.find("// [timing:");
+		if (tpos != std::string_view::npos) {
+			std::string_view prefix = line.substr(0, tpos);
+			while (!prefix.empty() && (prefix.back() == ' ' || prefix.back() == '\t')) {
+				prefix.remove_suffix(1);
+			}
+			// Preserve any user comment that followed the `]` of `[timing: ...]`
+			size_t close_br = line.find(']', tpos);
+			std::string_view suffix;
+			if (close_br != std::string_view::npos && close_br + 1 < line.size()) {
+				suffix = line.substr(close_br + 1);
+				while (!suffix.empty() && (suffix.front() == ' ' || suffix.front() == '\t')) {
+					suffix.remove_prefix(1);
+				}
+			}
+			h = fnv1a_hash_update(h, prefix);
+			if (!suffix.empty()) {
+				h = fnv1a_hash_update(h, " // ");
+				h = fnv1a_hash_update(h, suffix);
+			}
+		} else {
+			h = fnv1a_hash_update(h, line);
+		}
+		if (nl != std::string_view::npos) {
+			h = fnv1a_hash_update(h, "\n");
+			pos = nl + 1;
+		} else {
+			break;
+		}
+	}
+	return h;
+}
+
 } // namespace
 
 verilog_sim_build_cache &verilog_sim_build_cache::get_instance()
@@ -234,6 +279,12 @@ std::string verilog_sim_build_cache::compute_build_signature(std::span<const std
 		std::string canon = ec ? raw_path.string() : p.string();
 		ec.clear();
 		if (!seen_canon.insert(canon).second) {
+			return;
+		}
+		std::string map_err;
+		if (auto mf = mapped_file::get_cached(canon, map_err, /*populate=*/false)) {
+			uint64_t content_hash = hash_rtl_ignoring_timing_comments(mf->string_view());
+			entries.push_back(std::format("{}|{:016x}", canon, content_hash));
 			return;
 		}
 		uintmax_t sz = fs::file_size(p, ec);

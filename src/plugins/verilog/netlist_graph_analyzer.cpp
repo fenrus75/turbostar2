@@ -1,4 +1,5 @@
 #include "plugins/verilog/netlist_graph_analyzer.h"
+#include "plugins/verilog/vcd_parser_cache.h"
 #include "plugins/verilog/verilog_sim_build_cache.h"
 #include "plugins/verilog/yosys_netlist_reader.h"
 #include "plugins/verilog/nextpnr_timing_analyzer.h"
@@ -1990,6 +1991,7 @@ bool netlist_graph_analyzer::update_verilog_file_annotations(std::string_view sa
 		ofs << updated;
 		ofs.close();
 		mapped_file::notify_changed(safe_sv_path);
+		vcd_parser_cache::record_comment_only_edit(safe_sv_path);
 	}
 	return true;
 }
