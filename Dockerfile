@@ -106,6 +106,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=builder /staging/usr/local /usr/local
 RUN ldconfig
 
+# Official MCP Registry (registry.modelcontextprotocol.io) OCI ownership label.
+# Override at build time for the full systems server:
+#   podman build --build-arg MCP_SERVER_NAME=ai.turbostar/turbomcp -t ghcr.io/fenrus75/turbomcp:0.1.0 .
+ARG MCP_SERVER_NAME=ai.turbostar/turbostar-verilog
+LABEL io.modelcontextprotocol.server.name="${MCP_SERVER_NAME}" \
+      org.opencontainers.image.source="https://github.com/fenrus75/turbostar2" \
+      org.opencontainers.image.licenses="GPL-3.0-or-later"
+
 WORKDIR /workspace
 
 # Default entrypoint runs the focused Verilog/SystemVerilog/FPGA MCP server over stdio.

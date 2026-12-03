@@ -1,0 +1,21 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "ai.turbostar/turbostar-verilog",
+  "title": "Turbostar Verilog & FPGA MCP Server",
+  "description": "Agent-loop Verilog/SystemVerilog & FPGA MCP server: lint, sim, VCD diff, formal, timing, power.",
+  "websiteUrl": "https://www.turbostar.ai/fpga.html",
+  "version": "0.1.0",
+  "repository": {
+    "url": "https://github.com/fenrus75/turbostar2",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/fenrus75/turbostar-verilog:0.1.0",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}
