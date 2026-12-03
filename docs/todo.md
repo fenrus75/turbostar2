@@ -20,6 +20,16 @@ remember to describe features in terms of the benefit to the user or the agent, 
 
 # short term fixes -- not in priority order, agents can add and remove items as they come up (do not delete this header line)
 
+- Verilog / FPGA MCP ideas:
+	- Formal equivalence checking (`verilog_formal` `mode="equiv"`): drive `eqy` (or Yosys sequential miter) to prove refactored RTL modules (e.g. timing/power optimizations) are bit-for-bit equivalent to a golden/previous version.
+	- Cocotb support: allow `verilog_simulate` to detect and run Python `cocotb` testbenches alongside SystemVerilog testbenches.
+	- Hardware-in-the-loop board bring-up & Xilinx support: bitstream assembly (`icepack`/`ecppack`/`fpga-as`), flashing via `openFPGALoader` (`program_device`), UART output capture (`capture_serial`), and optional `openXC7` (`nextpnr-xilinx`) target.
+	- Optional alternative linters/simulators: Verible, `svlint`, and Icarus Verilog (`iverilog`) support when present on `PATH`.
+
+- openAI api calls -- set temperature?
+	- for coding, a temperature upto 0.2 is ok
+	- for general -- go to 1.0
+
 
 - if command file has a : at the end and does not exist, strip the : 
 	(usecase: cut and paste from grep result)
