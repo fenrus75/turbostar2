@@ -50,16 +50,17 @@
     <!-- Philosophy Callout -->
     <section class="detail-split" id="fpga-philosophy" style="background: rgba(0, 0, 0, 0.2); padding: 3rem; border-radius: 8px; margin-bottom: 2.5rem;">
       <div class="detail-info" style="max-width: 100%;">
-        <h2 class="detail-subtitle">The Two Things Every Agentic Hardware Loop Needs</h2>
+        <h2 class="detail-subtitle">The Three Things Every Agentic Hardware Loop Needs</h2>
         <p class="detail-text" style="font-size: 1.1rem; color: #fff;">
-          <strong>Coding agents already know how to plan, edit, and iterate. What makes an autonomous hardware loop succeed&mdash;instead of flailing on raw CLI logs&mdash;are two tool primitives:</strong>
+          <strong>Coding agents already know how to plan, edit, and iterate. What makes an autonomous hardware loop succeed&mdash;instead of flailing on raw CLI logs&mdash;are three tool primitives:</strong>
         </p>
         <ul class="detail-list">
           <li><strong>1. Objective Measurement (the Scoreboard):</strong> A fast, low-noise metric against an explicit goal&mdash;target MHz vs. multi-seed median F<sub>max</sub>, line coverage %, formal mutation kill %, post-synthesis toggle rate, or functional pass/fail&mdash;so the agent knows unambiguously whether an experiment helped or regressed.</li>
-          <li><strong>2. Actionable Breadcrumbs (the Direction):</strong> A bare score (<em>&ldquo;42&nbsp;MHz, FAILED&rdquo;</em> or <em>&ldquo;68% coverage&rdquo;</em>) leaves the agent guessing blindly. Every Turbostar tool performs native C++23 post-tool analysis to emit line-attributed breadcrumbs pointing straight at <em>what to change next</em>&mdash;the critical LUT cone, routed wire hotspot, uncovered branch, surviving mutant, or hottest toggling register.</li>
+          <li><strong>2. Actionable Breadcrumbs (the Direction):</strong> A bare score (<em>&ldquo;42&nbsp;MHz, FAILED&rdquo;</em> or <em>&ldquo;68% coverage&rdquo;</em>) leaves the agent guessing blindly. Every Turbostar tool runs native C++23 post-tool analysis to emit line-attributed breadcrumbs pointing straight at <em>what to change next</em>&mdash;the critical LUT cone, routed wire hotspot, uncovered branch, surviving mutant, or hottest toggling register.</li>
+          <li><strong>3. Proactive Guardrails (the Tripwires):</strong> Tools don&rsquo;t wait for the human to spot a regression. Routine calls automatically check key invariants&mdash;reporting F<sub>max</sub> during compile/synthesis to trigger the timing-tuning loop when frequency drops below target, auditing formal suites for vacuous <code>assume</code>-without-<code>cover</code> or unchecked-output tripwires to trigger a formal-fix loop, and auto-diffing waveforms against <code>.lastpass.vcd</code> with protocol checks to trigger waveform triage.</li>
         </ul>
         <p class="detail-text">
-          Thin MCP wrappers just shell out to Verilator or Yosys and hand raw stdout back to the model. Every tool below is engineered as a paired <strong>Measure + Breadcrumbs</strong> engine, backed by the built-in <a href="systemverilog-agents.md"><code>AGENTS.md</code></a> playbook.
+          Thin MCP wrappers just shell out to Verilator or Yosys and hand raw stdout back to the model. Every tool below combines <strong>Measure + Breadcrumbs + Guardrails</strong>, backed by the built-in <a href="systemverilog-agents.md"><code>AGENTS.md</code></a> playbook.
         </p>
       </div>
       <div class="detail-visual">
@@ -88,47 +89,54 @@
       </div>
     </section>
 
-    <!-- Measure + Breadcrumbs Matrix -->
+    <!-- Measure + Breadcrumbs + Guardrails Matrix -->
     <section class="features-section" id="measure-breadcrumbs" style="padding-top: 0; margin-bottom: 3rem;">
       <div class="table-container">
         <table>
           <thead>
             <tr>
               <th>Hardware Goal</th>
-              <th>Step 1: Objective Measurement</th>
-              <th>Step 2: Actionable Breadcrumbs</th>
+              <th>1. Objective Measurement</th>
+              <th>2. Actionable Breadcrumbs</th>
+              <th>3. Proactive Guardrail Trigger</th>
             </tr>
           </thead>
           <tbody>
             <tr>
               <td><strong><a href="#synthesis-triage">Lint &amp; Synthesis</a></strong></td>
-              <td>Pass/fail verdict, correctness warning count, synthesized cell area</td>
-              <td><code>file.sv:line</code> synthesis hazards separated from style notes; latch &amp; comb-loop flags</td>
+              <td>Pass/fail verdict, correctness warning count, cell area, achieved F<sub>max</sub></td>
+              <td><code>file.sv:line</code> hazards separated from style notes; latch &amp; comb-loop flags</td>
+              <td>Frequency drop during compile/synthesis triggers the timing-tuning loop</td>
             </tr>
             <tr>
               <td><strong><a href="#tiered-simulation">Simulation &amp; Coverage</a></strong></td>
               <td>Tiered PASS/FAIL, <code>.lastpass.vcd</code> diff status, per-module line/port coverage %</td>
-              <td>First diverging clock tick &amp; signal; ranked uncovered line/branch gap list (<code>coverage.md</code>)</td>
+              <td>First diverging tick &amp; signal; ranked uncovered line/branch gap list (<code>coverage.md</code>)</td>
+              <td>Auto-diff vs. <code>.lastpass.vcd</code> &amp; AXI/handshake checks trigger waveform debug</td>
             </tr>
             <tr>
               <td><strong><a href="#formal-verification">Formal &amp; Mutation</a></strong></td>
               <td>Unbounded <code>prove</code>/<code>cover</code> verdict; Formal % &amp; Combined % mutation kill rates</td>
-              <td>Counterexample VCDs, vacuity flags, and <code>mode=&quot;gaps&quot;</code> surviving-mutant blind spots with RTL lines</td>
+              <td>Counterexample VCDs &amp; <code>mode=&quot;gaps&quot;</code> surviving-mutant blind spots with RTL lines</td>
+              <td>Audits for vacuous <code>assume</code>-without-<code>cover</code> &amp; unchecked outputs trigger FV-fix loop</td>
             </tr>
             <tr>
               <td><strong><a href="#vcd-intelligence">Waveform Debug</a></strong></td>
               <td>Zero-toggle inactive net counts &amp; streaming cycle-accurate diffs</td>
-              <td>Enum-decoded FSM states, strobe-qualified buses, opcode labels, and <code>vcd_signal_to_code</code> drivers/sinks</td>
+              <td>Enum-decoded FSM states, strobe-qualified buses, opcode labels, <code>vcd_signal_to_code</code></td>
+              <td><code>**</code> dead-net flags &amp; protocol violations immediately spotlight broken wiring</td>
             </tr>
             <tr>
               <td><strong><a href="#pnr-timing">Timing Closure</a></strong></td>
               <td>Target MHz vs. multi-seed median F<sub>max</sub>, setup slack, and max LUT depth</td>
-              <td>Two complementary views: pre-PnR LUT depth cones + port annotations, and post-route critical paths mapped to RTL lines</td>
+              <td>Pre-PnR LUT depth cones + port annotations, and post-route critical paths mapped to RTL</td>
+              <td>Negative slack or seed-median regression keeps the agent iterating until MET</td>
             </tr>
             <tr>
               <td><strong><a href="#power-toggles">Dynamic Power</a></strong></td>
               <td>Post-synthesis <code>gate_toggles=true</code> weighted tog/cyc (Comb vs. FF)</td>
-              <td>RTL fanout-weighted culprit ranking (<code>Hot Bits</code>) + post-synth per-module &amp; hot-line attribution</td>
+              <td>RTL fanout-weighted culprit ranking (<code>Hot Bits</code>) + post-synth hot-line attribution</td>
+              <td>Comb-vs-FF breakdown catches fake &ldquo;RTL wins&rdquo; that actually increase gate switching</td>
             </tr>
           </tbody>
         </table>
