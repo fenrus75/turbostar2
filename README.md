@@ -29,6 +29,8 @@ Turbostar implements the **Model Context Protocol (JSON-RPC 2.0 over `stdio`)** 
 
 ## 1. Verilog, SystemVerilog & FPGA MCP Server (`turbostar-verilog mcp`)
 
+> **Full Guide & Walkthroughs:** [https://www.turbostar.ai/fpga.html](https://www.turbostar.ai/fpga.html) · [Standalone CLI Tutorial](https://www.turbostar.ai/turbostar-verilog.html) · [SystemVerilog `AGENTS.md` Playbook](https://www.turbostar.ai/systemverilog-agents.md)
+
 Most EDA MCP servers are thin CLI wrappers that shell out to Verilator or Yosys and dump raw logs into the LLM's context. **`turbostar-verilog` is built around the three primitives every agentic hardware loop needs**:
 
 1. **Objective Measurement (the Scoreboard):** Fast, low-noise metrics against explicit goals — multi-seed median $F_{\max}$ vs. target MHz, line coverage %, Formal % / Combined % mutation kill rates, post-synthesis weighted toggles/cycle, and functional PASS/FAIL + `.lastpass.vcd` diffs.
