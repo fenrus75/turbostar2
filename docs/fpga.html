@@ -48,23 +48,19 @@
     </section>
 
     <!-- Philosophy Callout -->
-    <section class="detail-split" id="fpga-philosophy" style="background: rgba(0, 0, 0, 0.2); padding: 3rem; border-radius: 8px; margin-bottom: 4rem;">
+    <section class="detail-split" id="fpga-philosophy" style="background: rgba(0, 0, 0, 0.2); padding: 3rem; border-radius: 8px; margin-bottom: 2.5rem;">
       <div class="detail-info" style="max-width: 100%;">
-        <h2 class="detail-subtitle">Why Post-Tool Analysis Matters More Than Tool Wrappers</h2>
+        <h2 class="detail-subtitle">The Two Things Every Agentic Hardware Loop Needs</h2>
         <p class="detail-text" style="font-size: 1.1rem; color: #fff;">
-          <strong>Wrapping a CLI command is easy. Transforming raw EDA artifacts into high-signal decisions for an LLM is the hard part.</strong>
-        </p>
-        <p class="detail-text">
-          Ask a coding agent to build or optimize a CPU core using raw shell commands or thin wrappers: a single simulation dumps a 500&nbsp;MB <code>.vcd</code> that blows out context, Yosys netlist cell names bear no resemblance to RTL source lines, and a single lucky <code>nextpnr</code> seed can fool the agent into keeping a regression.
-        </p>
-        <p class="detail-text">
-          <code>turbostar-verilog</code> runs native post-tool analysis after every EDA invocation to reshape the output for agentic reasoning:
+          <strong>Coding agents already know how to plan, edit, and iterate. What makes an autonomous hardware loop succeed&mdash;instead of flailing on raw CLI logs&mdash;are two tool primitives:</strong>
         </p>
         <ul class="detail-list">
-          <li><strong>VCD &amp; Waveform Intelligence:</strong> Enum state decoding, qualifier-masked bus views, automatic <code>.previous.vcd</code> / <code>.lastpass.vcd</code> regression diffing, AXI/handshake protocol checking, and sub-100&nbsp;ms streaming comparison across 50k+ cycles.</li>
-          <li><strong>Timing &amp; Power Closure:</strong> Pre-PnR LUT depth cones, in-place port timing annotations, multi-seed <code>nextpnr</code> correlation back to exact RTL lines, and dual-view RTL + post-synthesis gate-level switching-activity power profiling.</li>
-          <li><strong>Verification Rigor &amp; Guidance:</strong> SymbiYosys formal verification with automated formal mutation testing (<code>mode=&quot;mutate&quot;</code>), FSM <code>.mermaid</code> extraction &amp; sidecars, and the built-in <a href="systemverilog-agents.md"><code>AGENTS.md</code></a> hardware engineering playbook.</li>
+          <li><strong>1. Objective Measurement (the Scoreboard):</strong> A fast, low-noise metric against an explicit goal&mdash;target MHz vs. multi-seed median F<sub>max</sub>, line coverage %, formal mutation kill %, post-synthesis toggle rate, or functional pass/fail&mdash;so the agent knows unambiguously whether an experiment helped or regressed.</li>
+          <li><strong>2. Actionable Breadcrumbs (the Direction):</strong> A bare score (<em>&ldquo;42&nbsp;MHz, FAILED&rdquo;</em> or <em>&ldquo;68% coverage&rdquo;</em>) leaves the agent guessing blindly. Every Turbostar tool performs native C++23 post-tool analysis to emit line-attributed breadcrumbs pointing straight at <em>what to change next</em>&mdash;the critical LUT cone, routed wire hotspot, uncovered branch, surviving mutant, or hottest toggling register.</li>
         </ul>
+        <p class="detail-text">
+          Thin MCP wrappers just shell out to Verilator or Yosys and hand raw stdout back to the model. Every tool below is engineered as a paired <strong>Measure + Breadcrumbs</strong> engine, backed by the built-in <a href="systemverilog-agents.md"><code>AGENTS.md</code></a> playbook.
+        </p>
       </div>
       <div class="detail-visual">
         <pre><code><span class="comment"># The Sub-Second Hardware Agent Inner Loop</span>
@@ -92,12 +88,62 @@
       </div>
     </section>
 
+    <!-- Measure + Breadcrumbs Matrix -->
+    <section class="features-section" id="measure-breadcrumbs" style="padding-top: 0; margin-bottom: 3rem;">
+      <div class="table-container">
+        <table>
+          <thead>
+            <tr>
+              <th>Hardware Goal</th>
+              <th>Step 1: Objective Measurement</th>
+              <th>Step 2: Actionable Breadcrumbs</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong><a href="#synthesis-triage">Lint &amp; Synthesis</a></strong></td>
+              <td>Pass/fail verdict, correctness warning count, synthesized cell area</td>
+              <td><code>file.sv:line</code> synthesis hazards separated from style notes; latch &amp; comb-loop flags</td>
+            </tr>
+            <tr>
+              <td><strong><a href="#tiered-simulation">Simulation &amp; Coverage</a></strong></td>
+              <td>Tiered PASS/FAIL, <code>.lastpass.vcd</code> diff status, per-module line/port coverage %</td>
+              <td>First diverging clock tick &amp; signal; ranked uncovered line/branch gap list (<code>coverage.md</code>)</td>
+            </tr>
+            <tr>
+              <td><strong><a href="#formal-verification">Formal &amp; Mutation</a></strong></td>
+              <td>Unbounded <code>prove</code>/<code>cover</code> verdict; Formal % &amp; Combined % mutation kill rates</td>
+              <td>Counterexample VCDs, vacuity flags, and <code>mode=&quot;gaps&quot;</code> surviving-mutant blind spots with RTL lines</td>
+            </tr>
+            <tr>
+              <td><strong><a href="#vcd-intelligence">Waveform Debug</a></strong></td>
+              <td>Zero-toggle inactive net counts &amp; streaming cycle-accurate diffs</td>
+              <td>Enum-decoded FSM states, strobe-qualified buses, opcode labels, and <code>vcd_signal_to_code</code> drivers/sinks</td>
+            </tr>
+            <tr>
+              <td><strong><a href="#pnr-timing">Timing Closure</a></strong></td>
+              <td>Target MHz vs. multi-seed median F<sub>max</sub>, setup slack, and max LUT depth</td>
+              <td>Two complementary views: pre-PnR LUT depth cones + port annotations, and post-route critical paths mapped to RTL lines</td>
+            </tr>
+            <tr>
+              <td><strong><a href="#power-toggles">Dynamic Power</a></strong></td>
+              <td>Post-synthesis <code>gate_toggles=true</code> weighted tog/cyc (Comb vs. FF)</td>
+              <td>RTL fanout-weighted culprit ranking (<code>Hot Bits</code>) + post-synth per-module &amp; hot-line attribution</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
     <!-- Feature 1: Hierarchy-Scoped Compilation & Synthesis Triage -->
     <section class="detail-split" id="synthesis-triage">
       <div class="detail-info">
         <h2 class="detail-subtitle">Dual-Engine Lint &amp; Synthesis Triage</h2>
         <p class="detail-text">
           Catch hardware bugs before a single clock cycle is simulated. <code>verilog_compile</code> combines ultra-fast Verilator static linting (<code>lint_only=true</code> in ~0.13s) with full Yosys RTL synthesis checks in a single unified tool.
+        </p>
+        <p class="detail-text">
+          <strong>Measure:</strong> Pass/fail verdict, correctness warning count, and synthesized cell area. <strong>Breadcrumbs:</strong> Exact <code>file.sv:line</code> synthesis hazards (latches, width mismatches, combinational loops) separated cleanly from style notes.
         </p>
         <ul class="detail-list">
           <li><strong>Automatic Hierarchy Isolation:</strong> Pass <code>module="cpu"</code> and Turbostar automatically scopes the module's hierarchy across the RTL tree, resolves dependencies, and excludes unrelated testbenches—preventing duplicate symbol errors.</li>
@@ -127,7 +173,10 @@
       <div class="detail-info">
         <h2 class="detail-subtitle">Tiered Simulation &amp; Auto-Diffing Waveforms</h2>
         <p class="detail-text">
-          Hardware verification requires fast inner loops during active debugging and exhaustive sweeps before sign-off. <code>verilog_simulate</code> and <code>verilog_configure_testbench</code> manage testbench execution and waveform history automatically.
+          Hardware verification requires fast inner loops during active debugging and exhaustive sweeps before sign-off. <code>verilog_simulate</code> and <code>verilog_configure_testbench</code> manage testbench execution, line coverage, and waveform history automatically.
+        </p>
+        <p class="detail-text">
+          <strong>Measure:</strong> Tiered PASS/FAIL counts, <code>.lastpass.vcd</code> identical/diverged status, and per-module line/port coverage % (<code>coverage=true</code>). <strong>Breadcrumbs:</strong> Exact first diverging clock tick &amp; signal plus a ranked gap list of uncovered lines and branches in <code>system://verilog/coverage.md</code>.
         </p>
         <ul class="detail-list">
           <li><strong>Quick, Comprehensive &amp; Extreme Levels:</strong> Classify testbenches by level (<code>level="quick"</code>) so the agent runs sub-second unit tests after every edit and full instruction-set regressions before committing.</li>
@@ -158,6 +207,9 @@
         <h2 class="detail-subtitle">SymbiYosys Formal Verification &amp; Vacuity Checks</h2>
         <p class="detail-text">
           Go beyond directed testbenches with <code>verilog_formal</code>, which runs SymbiYosys (<code>sby</code>) bounded model checking, k-induction proofs, and coverability checks directly against SystemVerilog <code>bind</code> property modules in <code>formal/*_props.sv</code>.
+        </p>
+        <p class="detail-text">
+          <strong>Measure:</strong> Unbounded <code>prove</code>/<code>bmc</code>/<code>cover</code> pass/fail verdicts and coverpoint hit counts. <strong>Breadcrumbs:</strong> Inline <code>--&gt;</code> failing assertion source context, automatic vacuity warnings, and ready-to-inspect counterexample VCDs.
         </p>
         <ul class="detail-list">
           <li><strong>Zero-Boilerplate Setup:</strong> Auto-discovers <code>bind &lt;module&gt;</code> targets in <code>formal/*.sv</code>, resolves transitive RTL submodule hierarchies, stages <code>$readmemh</code>/<code>$readmemb</code> data files, uses Yosys <code>read_slang</code> when available, and auto-detects the fastest installed SMT solver (<code>bitwuzla</code> &rarr; <code>yices</code> &rarr; <code>z3</code>).</li>
@@ -191,6 +243,9 @@
         <p class="detail-text">
           Passing assertions don&rsquo;t guarantee your properties actually pin down every bug. <code>verilog_formal</code> includes a native Yosys mutation-testing engine&mdash;zero <code>config.mcy</code> boilerplate and no external <code>mcy</code> dependency&mdash;that measures both <strong>Formal %</strong> and <strong>Combined %</strong> coverage and hands your agent concrete blind spots to fix.
         </p>
+        <p class="detail-text">
+          <strong>Measure:</strong> Noise-filtered <strong>Formal %</strong> and <strong>Combined %</strong> mutation kill rates (with Stage-4 equivalence filtering). <strong>Breadcrumbs:</strong> <code>mode=&quot;gaps&quot;</code> early-stops on confirmed non-equivalent surviving mutants with inline <code>file.sv:line</code> RTL snippets.
+        </p>
         <ul class="detail-list">
           <li><strong>Statistical Overview (<code>mode=&quot;mutate&quot;</code>) &amp; Smart Submodule Scoping:</strong> Injects source-tagged faults via <code>yosys mutate -list</code>, screens them in parallel against <code>sby</code> (<code>assert</code> failures <em>or</em> unreachable <code>cover</code> points both count as formal kills), and auto-scales per-module sample sizes from a persisted timing cache (overridable via <code>// formal: mutations=N</code>). By default, verified child submodules are excluded so parent scores measure the parent&rsquo;s own logic and submodule glue without double-counting; pass <code>include_submodules=true</code> (or <code>--include-submodules</code>) for full-hierarchy screening, including sim-only top-level CPUs with no <code>*_props.sv</code>.</li>
           <li><strong>Compile-Once Verilator &amp; Lazy Equivalence Filtering:</strong> Formal survivors are screened in parallel by your testbenches compiled <em>once</em> via <code>yosys mutate -ctrl</code> + <code>+MUTSEL=k</code> (prioritizing the highest-yield historical killer testbench first, catching assertion failures, VCD waveform diffs, and stdout diffs), and only remaining survivors go through a bounded <code>miter -equiv</code> check so dead/equivalent mutants never waste agent turns.</li>
@@ -223,6 +278,9 @@
         <p class="detail-text">
           Instead of dumping megabyte VCD text into the model's prompt, Turbostar's 7-tool VCD suite gives the agent an interactive logic analyzer tailored specifically for LLM context windows.
         </p>
+        <p class="detail-text">
+          <strong>Measure:</strong> Zero-toggle inactive net counts, protocol violation counts, and streaming cycle-accurate diffs. <strong>Breadcrumbs:</strong> Enum-decoded FSM states, strobe-qualified bus tables, opcode mnemonics, and <code>vcd_signal_to_code</code> RTL driver/sink traces.
+        </p>
         <ul class="detail-list">
           <li><strong>Live SystemVerilog Enum Discovery:</strong> Automatically parses RTL <code>typedef enum</code> declarations—rendering state machines as <code>0x1 (FETCH)</code>, <code>0x6 (STORE16_1)</code>, or <code>0x8 (RETIRE)</code> instead of cryptic raw numbers.</li>
           <li><strong>Zero-Toggle Inactive Net Detection:</strong> <code>vcd_file_info</code> flags signals with zero transitions with <code>**</code>, immediately surfacing stuck resets, unwired nets, or dead control logic without manual inspection.</li>
@@ -253,6 +311,9 @@ Sampled on: `clk` (posedge) | Timescale: 1ps | Rows: 8
         <h2 class="detail-subtitle">Logic Depth, LUT Area &amp; In-Place Port Annotations</h2>
         <p class="detail-text">
           Agents optimizing purely for clock frequency often duplicate logic cones until FPGA resource utilization explodes. <code>verilog_logic_depth</code> and <code>verilog_update_timing</code> give the agent simultaneous visibility into combinational depth and resource area in seconds.
+        </p>
+        <p class="detail-text">
+          <strong>Measure:</strong> Max <code>Reg &rarr; Reg</code>, <code>In &rarr; Reg</code>, and <code>Reg &rarr; Out</code> LUT depth plus synthesized LUT/FF/Carry cell counts. <strong>Breadcrumbs:</strong> Bottleneck-sink-grouped critical cones with inline RTL lines and in-place <code>// [timing: ...]</code> port annotations.
         </p>
         <ul class="detail-list">
           <li><strong>Bottleneck Sink Grouping &amp; Inline RTL:</strong> Critical paths are grouped by destination sink with project-relative <code>file.sv:line</code> coordinates and inline 1-line SystemVerilog statements (<code>show_code=1</code> default), decomposing each stage into LUT levels and carry chain hops.</li>
@@ -292,6 +353,9 @@ Max Internal Reg -&gt; Reg Depth: 25
         <p class="detail-text">
           Pre-synthesis logic depth is only half the story—on real FPGAs, long Manhattan wire routes and high-fanout control nets often dominate the critical path. Together, <code>verilog_logic_depth</code> and <code>verilog_pnr_timing</code> form a tight bottleneck-chasing loop: when an RTL edit shrinks LUT area without moving P&amp;R F<sub>max</sub>, <code>verilog_logic_depth</code> immediately reveals whether a new <code>In &rarr; Reg</code> decode cone took over, while <code>verilog_pnr_timing</code> shows when the physical critical path jumps to a different module (e.g., ALU &rarr; BRAM or decoder)—enabling agents to drive a design from <strong>50&nbsp;MHz to 75&nbsp;MHz F<sub>max</sub> (+50%) in a couple of hours</strong>.
         </p>
+        <p class="detail-text">
+          <strong>Measure:</strong> Achieved multi-seed median F<sub>max</sub> and setup slack against your target clock constraint. <strong>Breadcrumbs:</strong> Post-route critical paths (logic vs. wire delay, tile span, and fanout) correlated back to exact RTL lines and register names.
+        </p>
         <ul class="detail-list">
           <li><strong>Multi-Seed Fmax &amp; Submodule PnR:</strong> Evaluates real post-routing setup slack across placement seeds against your target clock constraint, or runs unconstrained out-of-context PnR on individual submodules (<code>module="alu8"</code>).</li>
           <li><strong>Wire-Driver Disambiguation &amp; Inline Code:</strong> Resolves shared <code>always_ff</code> blocks and multi-instance submodules to their exact register names via Yosys wire connectivity, displaying the offending RTL statement inline at every hop without extra <code>read_file</code> round-trips.</li>
@@ -324,6 +388,9 @@ Max Internal Reg -&gt; Reg Depth: 25
         <h2 class="detail-subtitle">Dual-View Switching-Activity &amp; Power Optimization</h2>
         <p class="detail-text">
           Just as timing closure needs both structural depth and physical P&amp;R, power optimization needs both <strong>Action</strong> (which named RTL signals to gate or redesign) and <strong>Judgment</strong> (an ungameable post-synthesis switching score). Together, <code>verilog_simulate(coverage=true)</code> and <code>verilog_simulate(gate_toggles=true)</code> close the loop—guiding an agent on a 469k-cycle 8086 C prime-sieve workload to replace a shift-register prefetch FIFO with a circular ring buffer for <strong>-9.9% chip-wide gate-level switching</strong> (<strong>-34.9%</strong> FF toggling, <strong>-43 LUT4s</strong>) with zero F<sub>max</sub> or formal regression.
+        </p>
+        <p class="detail-text">
+          <strong>Measure:</strong> Ungameable post-synthesis <code>gate_toggles=true</code> chip-wide weighted tog/cyc (Comb vs. FF). <strong>Breadcrumbs:</strong> Fanout-weighted RTL culprit rankings (<code>Hot Bits</code> in <code>toggles.md</code>) paired with post-synthesis per-module and hot-line attribution in <code>gate_toggles.md</code>.
         </p>
         <ul class="detail-list">
           <li><strong>Action Loop (<code>coverage=true</code> &rarr; <code>system://verilog/toggles.md</code>):</strong> Piggybacks on Verilator <code>--coverage-toggle</code> at zero extra compile/sim cost (configurable via <code>toggle_info</code>: <code>"coverage"</code> / <code>"always"</code> / <code>"never"</code>), ranking modules by fanout-weighted Power Share alongside Avg Activity (&alpha;), bit-skew profiles (<code>uniform</code> vs. <code>LSB-heavy</code>), and inline RTL lines.</li>
