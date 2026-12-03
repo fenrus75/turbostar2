@@ -1,6 +1,7 @@
 #pragma once
 
 #include "agentlib/llm_tool_action.h"
+#include <optional>
 #include <string>
 
 namespace tools
@@ -10,14 +11,14 @@ struct verilog_project_settings_args {
 	std::string action{"get"}; // "get" or "set"
 	std::string target;        // "ice40", "generic", "ecp5"
 	std::string device;        // "hx8k"
-	std::string package;       // "cb132"
+	std::optional<std::string> package;          // "cb132" (or "" to clear)
 	std::string top_module;    // "main"
 	double freq_mhz{0.0};
-	std::string pcf_file;
-	std::string sv_path;
-	std::string yosys_synth_args;
-	std::string nextpnr_args;
-	std::string sby_path;
+	std::optional<std::string> pcf_file;         // "" clears
+	std::optional<std::string> sv_path;          // "" clears
+	std::optional<std::string> yosys_synth_args; // "" clears
+	std::optional<std::string> nextpnr_args;     // "" clears
+	std::optional<std::string> sby_path;         // "" clears
 	std::string toggle_info; // "", "always", "coverage", or "never"
 };
 

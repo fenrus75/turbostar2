@@ -132,11 +132,13 @@ bool verilog_project_settings_validator::validate_args_impl(const nlohmann::json
 	}
 	if (untrusted_args.contains("nextpnr_args") && untrusted_args["nextpnr_args"].is_string()) {
 		std::string untrusted_pnr = untrusted_args["nextpnr_args"].get<std::string>();
-		std::string safe_pnr;
-		std::string cli_err;
-		if (!verilog::fpga_project_settings::format_safe_cli_args(untrusted_pnr, safe_pnr, cli_err)) {
-			out_error = std::format("Invalid 'nextpnr_args': {}", cli_err);
-			return false;
+		if (!untrusted_pnr.empty()) {
+			std::string safe_pnr;
+			std::string cli_err;
+			if (!verilog::fpga_project_settings::format_safe_cli_args(untrusted_pnr, safe_pnr, cli_err)) {
+				out_error = std::format("Invalid 'nextpnr_args': {}", cli_err);
+				return false;
+			}
 		}
 		args_.nextpnr_args = untrusted_pnr;
 	}

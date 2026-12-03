@@ -35,31 +35,31 @@ std::string verilog_project_settings_tool::execute(agentlib::tool_context &ctx)
 	bool is_set_action = (args_.action == "set") ||
 	                     !args_.target.empty() ||
 	                     !args_.device.empty() ||
-	                     !args_.package.empty() ||
+	                     args_.package.has_value() ||
 	                     !args_.top_module.empty() ||
 	                     (args_.freq_mhz > 0.0) ||
-	                     !args_.pcf_file.empty() ||
-	                     !args_.sv_path.empty() ||
-	                     !args_.yosys_synth_args.empty() ||
-	                     !args_.nextpnr_args.empty() ||
-	                     !args_.sby_path.empty() ||
+	                     args_.pcf_file.has_value() ||
+	                     args_.sv_path.has_value() ||
+	                     args_.yosys_synth_args.has_value() ||
+	                     args_.nextpnr_args.has_value() ||
+	                     args_.sby_path.has_value() ||
 	                     !args_.toggle_info.empty();
 
 	if (is_set_action) {
 		if (!args_.target.empty()) cfg.target = args_.target;
 		if (!args_.device.empty()) cfg.device = args_.device;
-		if (!args_.package.empty()) cfg.package = args_.package;
+		if (args_.package.has_value()) cfg.package = *args_.package;
 		if (!args_.top_module.empty()) cfg.top_module = args_.top_module;
 		if (args_.freq_mhz > 0.0) cfg.freq_mhz = args_.freq_mhz;
-		if (!args_.pcf_file.empty()) cfg.pcf_file = args_.pcf_file;
-		if (!args_.sv_path.empty()) cfg.sv_path = args_.sv_path;
-		if (!args_.yosys_synth_args.empty()) cfg.yosys_synth_args = args_.yosys_synth_args;
-		if (!args_.nextpnr_args.empty()) cfg.nextpnr_args = args_.nextpnr_args;
-		if (!args_.sby_path.empty()) cfg.sby_path = args_.sby_path;
+		if (args_.pcf_file.has_value()) cfg.pcf_file = *args_.pcf_file;
+		if (args_.sv_path.has_value()) cfg.sv_path = *args_.sv_path;
+		if (args_.yosys_synth_args.has_value()) cfg.yosys_synth_args = *args_.yosys_synth_args;
+		if (args_.nextpnr_args.has_value()) cfg.nextpnr_args = *args_.nextpnr_args;
+		if (args_.sby_path.has_value()) cfg.sby_path = *args_.sby_path;
 		if (!args_.toggle_info.empty()) cfg.toggle_info = args_.toggle_info;
 
-		// Default PCF if not set and exactly one is present
-		if (cfg.pcf_file.empty() && pcfs.size() == 1) {
+		// Default PCF if not explicitly cleared and not set when exactly one is present
+		if (!args_.pcf_file.has_value() && cfg.pcf_file.empty() && pcfs.size() == 1) {
 			cfg.pcf_file = pcfs.front();
 		}
 

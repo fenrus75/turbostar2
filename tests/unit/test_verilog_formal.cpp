@@ -158,6 +158,40 @@ static void test_sby_path_settings_roundtrip()
 	std::string complete_summary = verilog::fpga_project_settings::format_summary(loaded, sys_tools, {});
 	assert(complete_summary.find("Missing EDA tools:") == std::string::npos);
 
+	// Verify explicit empty string ("") clears optional settings (nextpnr_args, yosys_synth_args, sby_path)
+	{
+		verilog::fpga_target_config seed_cfg;
+		seed_cfg.target = "ice40";
+		seed_cfg.device = "hx8k";
+		seed_cfg.top_module = "main";
+		seed_cfg.freq_mhz = 50.0;
+		seed_cfg.nextpnr_args = "--opt-timing";
+		seed_cfg.yosys_synth_args = "-abc9";
+		seed_cfg.sby_path = "~/external/oss-cad-suite/bin/sby";
+		std::string saved_path;
+		assert(verilog::fpga_project_settings::save_to_project(tmp_proj.string(), seed_cfg, saved_path, err));
+
+		agentlib::tool_context clear_ctx;
+		clear_ctx.fs_security.set_working_directory(tmp_proj.string());
+		clear_ctx.fs_security.add_allowed_root(tmp_proj, agentlib::access_type::write);
+		nlohmann::json clear_args = {
+			{"action", "set"},
+			{"nextpnr_args", ""},
+			{"yosys_synth_args", ""},
+			{"sby_path", ""},
+		};
+		assert(vps.validate_args(clear_args, clear_ctx, err));
+		auto tool = vps.create_tool(clear_args);
+		tool->execute(clear_ctx);
+
+		verilog::fpga_target_config after_clear;
+		assert(verilog::fpga_project_settings::load_from_project(tmp_proj.string(), after_clear, err));
+		assert(after_clear.target == "ice40");
+		assert(after_clear.nextpnr_args.empty());
+		assert(after_clear.yosys_synth_args.empty());
+		assert(after_clear.sby_path.empty());
+	}
+
 	fs::remove_all(tmp_proj);
 }
 

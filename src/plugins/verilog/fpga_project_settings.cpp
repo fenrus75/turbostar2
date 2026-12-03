@@ -385,16 +385,23 @@ bool fpga_project_settings::save_to_project(std::string_view project_root, const
 	}
 
 	nlohmann::json fpga_obj = j.value("fpga", nlohmann::json::object());
+	auto set_or_erase = [&](const char *key, const std::string &val) {
+		if (!val.empty()) {
+			fpga_obj[key] = val;
+		} else {
+			fpga_obj.erase(key);
+		}
+	};
 	if (!cfg.target.empty()) fpga_obj["target"] = cfg.target;
 	if (!cfg.device.empty()) fpga_obj["device"] = cfg.device;
-	if (!cfg.package.empty()) fpga_obj["package"] = cfg.package;
+	set_or_erase("package", cfg.package);
 	if (!cfg.top_module.empty()) fpga_obj["top_module"] = cfg.top_module;
 	if (cfg.freq_mhz > 0.0) fpga_obj["freq_mhz"] = cfg.freq_mhz;
-	if (!cfg.pcf_file.empty()) fpga_obj["pcf_file"] = cfg.pcf_file;
-	if (!cfg.sv_path.empty()) fpga_obj["sv_path"] = cfg.sv_path;
-	if (!cfg.yosys_synth_args.empty()) fpga_obj["yosys_synth_args"] = cfg.yosys_synth_args;
-	if (!cfg.nextpnr_args.empty()) fpga_obj["nextpnr_args"] = cfg.nextpnr_args;
-	if (!cfg.sby_path.empty()) fpga_obj["sby_path"] = cfg.sby_path;
+	set_or_erase("pcf_file", cfg.pcf_file);
+	set_or_erase("sv_path", cfg.sv_path);
+	set_or_erase("yosys_synth_args", cfg.yosys_synth_args);
+	set_or_erase("nextpnr_args", cfg.nextpnr_args);
+	set_or_erase("sby_path", cfg.sby_path);
 	if (!cfg.toggle_info.empty() && cfg.toggle_info != "coverage") {
 		fpga_obj["toggle_info"] = cfg.toggle_info;
 	} else if (fpga_obj.contains("toggle_info")) {
