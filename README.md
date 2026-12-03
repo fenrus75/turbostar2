@@ -31,9 +31,26 @@ Turbostar implements the **Model Context Protocol (JSON-RPC 2.0 over `stdio`)** 
 
 Most EDA MCP servers are thin CLI wrappers that shell out to Verilator or Yosys and dump raw logs into the LLM's context. **`turbostar-verilog` is built around the three primitives every agentic hardware loop needs**:
 
-1. **Objective Measurement (Scoreboard):** Fast, low-noise metrics against explicit goals — multi-seed median $F_{\max}$ vs. target MHz, line coverage %, Formal % / Combined % mutation kill rates, post-synthesis weighted toggles/cycle, and functional PASS/FAIL + `.lastpass.vcd` diffs.
-2. **Actionable Breadcrumbs (Direction):** Native C++23 post-tool analysis turns raw waveforms, netlists, and timing graphs into exact `file.sv:line` RTL snippets, LUT depth cones, routed wire hotspots, enum-decoded VCD tables, and surviving-mutant gap lists.
-3. **Proactive Guardrails (Tripwires):** Routine calls automatically detect regressions and trigger the right fix loop — reporting $F_{\max}$ during compile/synthesis, auditing formal suites for vacuous `assume`-without-`cover` or unchecked outputs, and auto-diffing every simulation against `.lastpass.vcd` with AXI/handshake protocol checks.
+1. **Objective Measurement (the Scoreboard):** Fast, low-noise metrics against explicit goals — multi-seed median $F_{\max}$ vs. target MHz, line coverage %, Formal % / Combined % mutation kill rates, post-synthesis weighted toggles/cycle, and functional PASS/FAIL + `.lastpass.vcd` diffs.
+2. **Actionable Breadcrumbs (the Direction):** Native C++23 post-tool analysis turns raw waveforms, netlists, and timing graphs into exact `file.sv:line` RTL snippets, LUT depth cones, routed wire hotspots, enum-decoded VCD tables, and surviving-mutant gap lists.
+3. **Proactive Guardrails (the Tripwires):** Routine calls automatically detect regressions and trigger the right fix loop — reporting $F_{\max}$ during compile/synthesis to trigger timing closure, auditing formal suites for vacuous `assume`-without-`cover` or unchecked outputs to trigger a formal-fix loop, and auto-diffing every simulation against `.lastpass.vcd` with AXI/handshake protocol checks.
+
+| Hardware Goal | 1. Objective Measurement | 2. Actionable Breadcrumbs | 3. Proactive Guardrail Trigger |
+|---|---|---|---|
+| **Lint & Synthesis** | Pass/fail verdict, correctness warning count, cell area, achieved $F_{\max}$ | `file.sv:line` hazards separated from style notes; latch & comb-loop flags | Frequency drop during compile/synthesis triggers the timing-tuning loop |
+| **Simulation & Coverage** | Tiered PASS/FAIL, `.lastpass.vcd` diff status, per-module line/port coverage % | First diverging tick & signal; ranked uncovered line/branch gap list (`coverage.md`) | Auto-diff vs. `.lastpass.vcd` & AXI/handshake checks trigger waveform debug |
+| **Formal & Mutation** | Unbounded `prove`/`cover` verdict; Formal % & Combined % mutation kill rates | Counterexample VCDs & `mode="gaps"` surviving-mutant blind spots with RTL lines | Audits for vacuous `assume`-without-`cover` & unchecked outputs trigger FV-fix loop |
+| **Waveform Debug** | Zero-toggle inactive net counts & sub-100 ms streaming cycle-accurate diffs | Enum-decoded FSM states, strobe-qualified buses, opcode labels, `vcd_signal_to_code` | `**` dead-net flags & protocol violations immediately spotlight broken wiring |
+| **Timing Closure** | Target MHz vs. multi-seed median $F_{\max}$, setup slack, and max LUT depth | Pre-PnR LUT depth cones + port annotations, and post-route critical paths mapped to RTL | Negative slack or seed-median regression keeps the agent iterating until MET |
+| **Dynamic Power** | Post-synthesis `gate_toggles=true` weighted tog/cyc (Comb vs. FF) | RTL fanout-weighted culprit ranking (`Hot Bits`) + post-synth hot-line attribution | Comb-vs-FF breakdown catches fake "RTL wins" that actually increase gate switching |
+
+### Formal Mutation Coverage (`mode="mutate"` & `mode="gaps"`)
+Passing assertions don't guarantee your formal suite actually catches bugs. `verilog_formal` includes a **native Yosys mutation-testing engine** (zero `config.mcy` boilerplate, no external `mcy` dependency) that injects source-tagged faults, screens them in parallel against SymbiYosys (`sby`) and compile-once Verilator testbenches (`+MUTSEL=k`), and filters equivalent/dead mutants via a Stage-4 equivalence miter. `mode="mutate"` scores **Formal %** and **Combined %** coverage per module, while `mode="gaps"` early-stops on confirmed non-equivalent surviving mutants with inline `file.sv:line` RTL snippets.
+
+### Dual-View Switching-Activity & Power Optimization (`coverage=true` & `gate_toggles=true`)
+Power optimization pairs **Action** with **Judgment**:
+- **Action (`verilog_simulate(coverage=true)` → `system://verilog/toggles.md`):** Zero-extra-cost Verilator toggle profiling weighted by Yosys fanout, ranking RTL modules and signals by Power Share alongside Avg Activity ($\alpha$) and `Hot Bits` skew profiles.
+- **Judgment (`verilog_simulate(gate_toggles=true)` → `system://verilog/gate_toggles.md`):** Synthesizes the DUT via Yosys to LUT4/DFFs (preserving `$mem_v2` BRAMs as behavioral RTL) and measures an ungameable post-synthesis **Comb vs. FF weighted toggles/cycle** score with hot-line RTL attribution — proven end-to-end on a 469k-cycle 16-bit CPU workload to guide a shift-register → circular ring buffer refactor for **-9.9% chip-wide gate-level switching** (**-34.9%** FF toggling, **-43 LUT4s**) with zero $F_{\max}$ or formal regression.
 
 ### MCP Tools Exposed by `turbostar-verilog mcp` (16 Hardware/VCD + 5 Companions)
 
