@@ -589,7 +589,7 @@ tb_run_outcome run_compiled_testbench(
 	std::error_code ec;
 
 	// 3. Stage any $readmemh / $readmemb initialization files into project_root
-	std::vector<std::string> staged_files = verilog::verilog_module_scanner::stage_readmem_files(all_sources, root_path);
+	std::vector<std::string> staged_files = verilog::verilog_module_scanner::stage_readmem_files(all_sources, root_path, root_path);
 
 	// 4. Validate VCD output path(s) if the testbench declares a VCD dump
 	bool expects_vcd = !plan.effective_dump_rel.empty();

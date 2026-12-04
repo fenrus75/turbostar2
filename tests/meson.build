@@ -198,6 +198,12 @@ test_vcd_quick_compare = executable('test_vcd_quick_compare',
   include_directories: inc)
 test('unit_vcd_quick_compare', test_vcd_quick_compare, suite: 'plugins')
 
+test_verilog_security = executable('test_verilog_security',
+  ['unit/test_verilog_security.cpp'],
+  dependencies : [verilog_core_dep],
+  include_directories: inc)
+test('unit_verilog_security', test_verilog_security, suite: 'plugins')
+
 test_mcp_client_setup = executable('test_mcp_client_setup',
   ['unit/test_mcp_client_setup.cpp'],
   dependencies : [agent_dep],

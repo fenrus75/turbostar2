@@ -1924,7 +1924,7 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 		fs::create_directories(mod_work, lec);
 
 		// Stage $readmemh/$readmemb data files referenced by transitive RTL
-		verilog::verilog_module_scanner::stage_readmem_files(mod_sources, mod_work);
+		verilog::verilog_module_scanner::stage_readmem_files(mod_sources, mod_work, root_path);
 
 		// Check if a checked-in formal/<mod>.sby exists on disk so we can note provenance in the report
 		{

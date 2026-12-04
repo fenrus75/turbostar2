@@ -93,8 +93,12 @@ public:
 
 	/**
 	 * @brief Scans source files for $readmemh / $readmemb literals and symlinks or stages missing data files into work_dir.
+	 *        All candidate files are strictly clamped to canonical @p project_root (defaulting to @p work_dir if empty)
+	 *        so ancestor walks or symlinks cannot stage files outside the workspace.
 	 */
-	static std::vector<std::string> stage_readmem_files(std::span<const std::string> source_files, const std::filesystem::path &work_dir);
+	static std::vector<std::string> stage_readmem_files(std::span<const std::string> source_files,
+	                                                    const std::filesystem::path &work_dir,
+	                                                    const std::filesystem::path &project_root = {});
 
 	/**
 	 * @brief Extracts the VCD filename from $dumpfile("...") in a testbench file, returns "dump.vcd" if

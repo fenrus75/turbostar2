@@ -330,7 +330,7 @@ std::vector<mutation_candidate> generate_mutations(const mutation_run_config &cf
 	std::string file_args;
 	auto base_to_rel = stage_files_by_basename(all_sources, cfg.project_root, stage_dir, file_args);
 	// Stage any $readmemh/$readmemb data files referenced by RTL (e.g. ROM/RAM init files)
-	verilog_module_scanner::stage_readmem_files(all_sources, stage_dir);
+	verilog_module_scanner::stage_readmem_files(all_sources, stage_dir, cfg.project_root);
 
 	out_prepped_il = work_dir / "prepped.il";
 	fs::path mut_list_file = work_dir / "mutations.txt";
@@ -924,7 +924,7 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 		fs::path gold_run_dir = tb_dir / "run_0";
 		fs::create_directories(gold_run_dir / "wave", lec);
 		std::vector<std::string> tb_readmem_src{tb_resolved.string()};
-		verilog_module_scanner::stage_readmem_files(tb_readmem_src, gold_run_dir);
+		verilog_module_scanner::stage_readmem_files(tb_readmem_src, gold_run_dir, cfg.project_root);
 		fs::path sim_bin_abs = fs::absolute(sim_bin, lec);
 		lec.clear();
 		std::string gold_cmd = std::format("cd {} && {} +MUTSEL=0 2>&1",
@@ -972,7 +972,7 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 			fs::path rdir = tb_dir / std::format("run_{}", k + 1);
 			std::error_code rec;
 			fs::create_directories(rdir / "wave", rec);
-			verilog_module_scanner::stage_readmem_files(tb_readmem_src, rdir);
+			verilog_module_scanner::stage_readmem_files(tb_readmem_src, rdir, cfg.project_root);
 			std::string rcmd = std::format("cd {} && {} +MUTSEL={} 2>&1",
 			                               fs_utils::escape_shell_arg(rdir.string()),
 			                               fs_utils::escape_shell_arg(sim_bin_abs.string()),

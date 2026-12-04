@@ -257,10 +257,46 @@ std::vector<std::string> verilog_module_scanner::find_testbench_files(const std:
 	return tb_files;
 }
 
-std::vector<std::string> verilog_module_scanner::stage_readmem_files(std::span<const std::string> source_files, const std::filesystem::path &work_dir)
+std::vector<std::string> verilog_module_scanner::stage_readmem_files(std::span<const std::string> source_files,
+                                                                     const std::filesystem::path &work_dir,
+                                                                     const std::filesystem::path &project_root)
 {
 	std::vector<std::string> staged;
 	std::error_code ec;
+
+	// Establish canonical sandbox boundary: never stage files outside project_root (or work_dir if unspecified).
+	const std::filesystem::path effective_root = project_root.empty() ? work_dir : project_root;
+	const std::filesystem::path canon_root = std::filesystem::weakly_canonical(effective_root, ec);
+	if (ec || canon_root.empty()) {
+		return staged;
+	}
+
+	auto is_within_root = [](const std::filesystem::path &canon_cand,
+	                         const std::filesystem::path &root) noexcept -> bool {
+		auto rit = root.begin();
+		auto cit = canon_cand.begin();
+		for (; rit != root.end(); ++rit, ++cit) {
+			if (rit->empty()) {
+				continue;
+			}
+			if (cit == canon_cand.end() || *cit != *rit) {
+				return false;
+			}
+		}
+		return true;
+	};
+
+	auto accept_candidate = [&](const std::filesystem::path &cand) -> std::filesystem::path {
+		std::error_code cec;
+		std::filesystem::path canon_cand = std::filesystem::canonical(cand, cec);
+		if (cec || !std::filesystem::is_regular_file(canon_cand, cec) || cec) {
+			return {};
+		}
+		if (!is_within_root(canon_cand, canon_root)) {
+			return {};
+		}
+		return canon_cand;
+	};
 
 	for (const auto &fpath : source_files) {
 		std::string err;
@@ -278,11 +314,24 @@ std::vector<std::string> verilog_module_scanner::stage_readmem_files(std::span<c
 			if (!match) {
 				break;
 			}
-			std::string ref_file = match.get<1>().to_string();
+			std::string untrusted_ref_file = match.get<1>().to_string();
 			start = match.data() + match.size();
 
-			std::filesystem::path ref_p(ref_file);
-			if (ref_p.empty() || ref_p.is_absolute() || ref_file.find("..") != std::string::npos) {
+			if (untrusted_ref_file.empty() || untrusted_ref_file.find('\0') != std::string::npos) {
+				continue;
+			}
+			std::filesystem::path ref_p(untrusted_ref_file);
+			if (ref_p.empty() || ref_p.is_absolute()) {
+				continue;
+			}
+			bool has_parent_ref = false;
+			for (const auto &comp : ref_p) {
+				if (comp == "..") {
+					has_parent_ref = true;
+					break;
+				}
+			}
+			if (has_parent_ref) {
 				continue;
 			}
 
@@ -290,33 +339,39 @@ std::vector<std::string> verilog_module_scanner::stage_readmem_files(std::span<c
 			if (std::filesystem::exists(dest_p, ec)) {
 				continue;
 			}
+			ec.clear();
 
 			// Look for the referenced file next to the RTL/TB source file first, then up to 2 parent
-			// directories (e.g. `tb/tb_foo.sv` or `src/ram.sv` referencing `ram/init.hex` relative to
-			// project root), then recursively in work_dir for bare filenames.
-			std::filesystem::path src_dir = std::filesystem::path(fpath).parent_path();
+			// directories strictly within canon_root (e.g. `tb/tb_foo.sv` or `src/ram.sv` referencing
+			// `ram/init.hex` relative to project root), then recursively in work_dir for bare filenames.
+			std::filesystem::path src_dir = std::filesystem::weakly_canonical(std::filesystem::path(fpath).parent_path(), ec);
+			ec.clear();
 			std::filesystem::path found_p;
-			if (std::filesystem::is_regular_file(src_dir / ref_p, ec)) {
-				found_p = src_dir / ref_p;
-			} else {
-				ec.clear();
-				std::filesystem::path anc = src_dir.parent_path();
-				for (int up = 0; up < 2 && !anc.empty() && found_p.empty(); ++up, anc = anc.parent_path()) {
-					if (std::filesystem::is_regular_file(anc / ref_p, ec)) {
-						found_p = anc / ref_p;
+			if (!src_dir.empty() && is_within_root(src_dir, canon_root)) {
+				found_p = accept_candidate(src_dir / ref_p);
+				if (found_p.empty()) {
+					std::filesystem::path anc = src_dir.parent_path();
+					for (int up = 0; up < 2 && !anc.empty() && found_p.empty() && is_within_root(anc, canon_root); ++up) {
+						found_p = accept_candidate(anc / ref_p);
+						if (anc == canon_root) {
+							break;
+						}
+						anc = anc.parent_path();
 					}
-					ec.clear();
 				}
 			}
 			if (found_p.empty() && ref_p.filename() == ref_p) {
 				std::filesystem::recursive_directory_iterator it(
 				    work_dir, std::filesystem::directory_options::skip_permission_denied, ec);
-				std::filesystem::recursive_directory_iterator end;
-				while (!ec && it != end) {
+				std::filesystem::recursive_directory_iterator end_it;
+				while (!ec && it != end_it) {
 					std::error_code entry_ec;
 					if (it->is_regular_file(entry_ec) && !entry_ec && it->path().filename() == ref_p) {
-						found_p = it->path();
-						break;
+						std::filesystem::path accepted = accept_candidate(it->path());
+						if (!accepted.empty()) {
+							found_p = std::move(accepted);
+							break;
+						}
 					}
 					it.increment(ec);
 					if (ec) {
@@ -340,7 +395,7 @@ std::vector<std::string> verilog_module_scanner::stage_readmem_files(std::span<c
 					std::filesystem::copy_file(found_p, dest_p, std::filesystem::copy_options::overwrite_existing, ec);
 				}
 				if (!ec) {
-					staged.push_back(ref_file);
+					staged.push_back(untrusted_ref_file);
 				}
 			}
 		}
