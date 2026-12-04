@@ -1280,6 +1280,25 @@ void verilog_design_vfs::register_vfs_subtree()
 						fs::path rel = fs::relative(it.path(), disk_root, ec);
 						if (!ec && !rel.empty()) {
 							std::string rel_s = rel.generic_string();
+							std::string_view rem = rel_s;
+							if (!safe_sub.empty()) {
+								if (!rem.starts_with(safe_sub) || rem.size() <= safe_sub.size() ||
+								    rem[safe_sub.size()] != '/') {
+									ec.clear();
+									continue;
+								}
+								rem.remove_prefix(safe_sub.size() + 1);
+							}
+							if (rem.empty()) {
+								ec.clear();
+								continue;
+							}
+							// Only direct children need file reads/freshness checks; deeper files only contribute a directory entry.
+							if (rem.find('/') != std::string_view::npos) {
+								add_rel_entry(rel_s, 'D', 0, 0, "");
+								ec.clear();
+								continue;
+							}
 							auto fresh = inspect_sidecar_freshness(current_project_root(), rel_s, it.path());
 							std::string content = decorate_sidecar_content(rel_s, fresh, read_text_file(it.path()));
 							size_t lines = static_cast<size_t>(std::count(content.begin(), content.end(), '\n')) + 1;
@@ -1312,8 +1331,26 @@ void verilog_design_vfs::register_vfs_subtree()
 					continue;
 				}
 				std::string m_rel = stem + ".mermaid.template";
-				if (!safe_sub.empty() && !m_rel.starts_with(safe_sub + "/")) {
+				std::string_view rem = m_rel;
+				if (!safe_sub.empty()) {
+					if (!rem.starts_with(safe_sub) || rem.size() <= safe_sub.size() ||
+					    rem[safe_sub.size()] != '/') {
+						continue;
+					}
+					rem.remove_prefix(safe_sub.size() + 1);
+				}
+				if (rem.empty()) {
 					continue;
+				}
+				// If this entry lives in a subdirectory that is already present in `entries`, skip reading/parsing the RTL file.
+				if (size_t slash = rem.find('/'); slash != std::string_view::npos) {
+					std::string_view dir_name = rem.substr(0, slash);
+					std::string dir_uri = safe_sub.empty()
+					                          ? std::format("system://{}{}/", kDesignPrefix, dir_name)
+					                          : std::format("system://{}{}/{}/", kDesignPrefix, safe_sub, dir_name);
+					if (entries.contains(dir_uri)) {
+						continue;
+					}
 				}
 				auto mermaid = extract_fsm_mermaid(read_text_file(f), stem + ".sv");
 				if (mermaid.has_value()) {
