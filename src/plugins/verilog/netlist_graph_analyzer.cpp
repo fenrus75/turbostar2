@@ -8,6 +8,7 @@
 #include "mapped_file.h"
 
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <format>
@@ -1673,6 +1674,7 @@ std::string netlist_graph_analyzer::annotate_verilog_source(std::string_view unt
 	};
 	std::vector<sv_tok> toks;
 	std::vector<bool> line_starts_in_block_comment(lines.size(), false);
+	std::vector<bool> line_ends_in_block_comment(lines.size(), false);
 	std::vector<size_t> line_comment_pos(lines.size(), std::string::npos);
 
 	bool in_block = false;
@@ -1736,6 +1738,7 @@ std::string netlist_graph_analyzer::annotate_verilog_source(std::string_view unt
 				++i;
 			}
 		}
+		line_ends_in_block_comment[li] = in_block;
 	}
 
 	std::map<size_t, std::vector<const port_timing_info *>> line_to_ports;
@@ -1918,6 +1921,10 @@ std::string netlist_graph_analyzer::annotate_verilog_source(std::string_view unt
 	size_t max_align_col = 0;
 
 	for (const auto &[li, ports_vec] : line_to_ports) {
+		// Never append a `// [timing: ...]` comment to a line that ends inside an open `/* ...` block comment.
+		if (line_ends_in_block_comment[li]) {
+			continue;
+		}
 		line_edit_info info;
 		size_t cpos = line_comment_pos[li];
 		if (cpos == std::string::npos) {
@@ -1994,13 +2001,34 @@ bool netlist_graph_analyzer::update_verilog_file_annotations(std::string_view sa
 	if (updated != original_sv) {
 		mf.reset();
 		std::filesystem::path p(safe_sv_path);
-		std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
-		if (!ofs.is_open()) {
-			out_error = std::format("Failed to open '{}' for writing", safe_sv_path);
+		static std::atomic<uint64_t> write_seq{0};
+		std::filesystem::path tmp_p = p;
+		tmp_p += std::format(".turbostar_tmp.{}.{}", static_cast<long>(getpid()),
+		                     write_seq.fetch_add(1, std::memory_order_relaxed));
+		{
+			std::ofstream ofs(tmp_p, std::ios::binary | std::ios::trunc);
+			if (!ofs.is_open()) {
+				out_error = std::format("Failed to open temporary file '{}' for writing", tmp_p.string());
+				return false;
+			}
+			ofs.write(updated.data(), static_cast<std::streamsize>(updated.size()));
+			ofs.flush();
+			if (!ofs.good()) {
+				ofs.close();
+				std::error_code rm_ec;
+				std::filesystem::remove(tmp_p, rm_ec);
+				out_error = std::format("Failed to write updated annotations to '{}'", safe_sv_path);
+				return false;
+			}
+		}
+		std::error_code ren_ec;
+		std::filesystem::rename(tmp_p, p, ren_ec);
+		if (ren_ec) {
+			std::error_code rm_ec;
+			std::filesystem::remove(tmp_p, rm_ec);
+			out_error = std::format("Failed to replace '{}' atomically: {}", safe_sv_path, ren_ec.message());
 			return false;
 		}
-		ofs << updated;
-		ofs.close();
 		mapped_file::notify_changed(safe_sv_path);
 		vcd_parser_cache::record_comment_only_edit(safe_sv_path);
 	}
@@ -2335,9 +2363,12 @@ bool netlist_graph_analyzer::synthesize_and_load(std::string_view module_name, s
 		return false;
 	}
 
-	std::string yosys_bin = fs_utils::find_executable("yosys");
+	std::string yosys_bin = fpga_project_settings::detect_system_tools("", /*probe_versions=*/false).yosys_path;
 	if (yosys_bin.empty()) {
-		out_error = "yosys executable not found in PATH";
+		yosys_bin = fs_utils::find_executable("yosys");
+	}
+	if (yosys_bin.empty()) {
+		out_error = "yosys executable not found in PATH or oss-cad-suite";
 		return false;
 	}
 
@@ -2408,7 +2439,11 @@ bool netlist_graph_analyzer::synthesize_and_load(std::string_view module_name, s
 			c = '_';
 		}
 	}
-	std::string tmp_json = (tmp_dir / std::format("turbostar_yosys_{}_{}.json", safe_mod_tag, static_cast<long>(getpid()))).string();
+	static std::atomic<uint64_t> tmp_json_seq{0};
+	std::string tmp_json =
+	    (tmp_dir / std::format("turbostar_yosys_{}_{}_{}.json", safe_mod_tag, static_cast<long>(getpid()),
+	                           tmp_json_seq.fetch_add(1, std::memory_order_relaxed)))
+	        .string();
 
 	struct scoped_file_cleanup {
 		std::string path;
