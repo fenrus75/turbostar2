@@ -842,11 +842,28 @@ std::vector<vcd_sample_point> vcd_parser::sample_wave(
 	return results;
 }
 
+bool vcd_parser::has_signal_transitions(const vcd_signal &sig) const noexcept
+{
+	auto it = id_transitions_.find(sig.id_code);
+	if (it == id_transitions_.end() || it->second.size() < 2) {
+		return false;
+	}
+	const auto &transitions = it->second;
+	std::string_view initial_val = transitions.front().value;
+	for (size_t i = 1; i < transitions.size(); ++i) {
+		if (transitions[i].value != initial_val) {
+			return true;
+		}
+	}
+	return false;
+}
+
 vcd_signal_stats vcd_parser::compute_signal_stats(
 	const vcd_signal &sig,
 	std::string_view clock_signal,
 	std::optional<size_t> start_tick,
-	std::optional<size_t> end_tick
+	std::optional<size_t> end_tick,
+	std::span<const uint64_t> cached_posedge_times
 ) const
 {
 	vcd_signal_stats stats;
@@ -880,30 +897,35 @@ vcd_signal_stats vcd_parser::compute_signal_stats(
 		return stats;
 	}
 
-	// Try to evaluate synchronously with reference clock
-	std::string clk_name(clock_signal);
-	if (clk_name.empty()) {
-		auto detected = detect_clock();
-		if (detected) {
-			clk_name = detected->signal_name;
+	// Reuse caller-provided posedge timestamps when available; otherwise compute them once
+	std::vector<uint64_t> owned_posedge_times;
+	std::span<const uint64_t> posedge_times = cached_posedge_times;
+	if (posedge_times.empty()) {
+		std::string clk_name(clock_signal);
+		if (clk_name.empty()) {
+			auto detected = detect_clock();
+			if (detected) {
+				clk_name = detected->signal_name;
+			}
+		}
+
+		const vcd_signal *clk_sig = !clk_name.empty() ? find_signal(clk_name) : nullptr;
+		auto clk_it = clk_sig ? id_transitions_.find(clk_sig->id_code) : id_transitions_.end();
+
+		if (clk_sig && clk_it != id_transitions_.end() && !clk_it->second.empty()) {
+			const auto &clk_trans = clk_it->second;
+			std::string clk_last = "0";
+			for (const auto &[t, val] : clk_trans) {
+				if (val == "1" && clk_last == "0") {
+					owned_posedge_times.push_back(t);
+				}
+				clk_last = val;
+			}
+			posedge_times = owned_posedge_times;
 		}
 	}
 
-	const vcd_signal *clk_sig = !clk_name.empty() ? find_signal(clk_name) : nullptr;
-	auto clk_it = clk_sig ? id_transitions_.find(clk_sig->id_code) : id_transitions_.end();
-
-	if (clk_sig && clk_it != id_transitions_.end() && !clk_it->second.empty()) {
-		// Sample signal on clock posedges
-		const auto &clk_trans = clk_it->second;
-		std::string clk_last = "0";
-		std::vector<uint64_t> posedge_times;
-		for (const auto &[t, val] : clk_trans) {
-			if (val == "1" && clk_last == "0") {
-				posedge_times.push_back(t);
-			}
-			clk_last = val;
-		}
-
+	if (!posedge_times.empty()) {
 		if (posedge_times.size() > 1) {
 			size_t total_cycles = posedge_times.size();
 			size_t from_tick = start_tick.value_or(0);

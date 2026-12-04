@@ -21,12 +21,30 @@ void vcd_protocol_analyzer::register_checker(std::unique_ptr<vcd_protocol_checke
 	}
 }
 
-protocol_report vcd_protocol_analyzer::analyze(const vcd_parser &parser) const
+protocol_report vcd_protocol_analyzer::analyze(const vcd_parser &parser,
+                                               std::span<const std::string> relevant_signals) const
 {
 	protocol_report report;
 	for (const auto &checker : checkers_) {
 		auto discovered = checker->discover_interfaces(parser);
 		for (const auto &iface : discovered) {
+			if (!relevant_signals.empty()) {
+				bool overlaps = false;
+				for (const auto &[role, sig_name] : iface.signals) {
+					for (const auto &req : relevant_signals) {
+						if (sig_name == req || sig_name.ends_with("." + req) || req.ends_with("." + sig_name)) {
+							overlaps = true;
+							break;
+						}
+					}
+					if (overlaps) {
+						break;
+					}
+				}
+				if (!overlaps) {
+					continue;
+				}
+			}
 			report.interfaces.push_back(checker->check(parser, iface));
 		}
 	}

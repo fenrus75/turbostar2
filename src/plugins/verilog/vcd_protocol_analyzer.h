@@ -3,6 +3,7 @@
 #include "plugins/verilog/vcd_protocol_checker.h"
 
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -18,7 +19,10 @@ class vcd_protocol_analyzer {
 
 	void register_checker(std::unique_ptr<vcd_protocol_checker> checker);
 
-	[[nodiscard]] protocol_report analyze(const vcd_parser &parser) const;
+	// Analyze protocol interfaces in @p parser. When @p relevant_signals is non-empty,
+	// only checks interfaces that have at least one signal overlapping @p relevant_signals.
+	[[nodiscard]] protocol_report analyze(const vcd_parser &parser,
+	                                      std::span<const std::string> relevant_signals = {}) const;
 
 	[[nodiscard]] static std::vector<const protocol_violation *>
 	find_violations_near_tick(const protocol_report &report, size_t tick, size_t window = 5);

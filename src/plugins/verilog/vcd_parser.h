@@ -108,15 +108,20 @@ class vcd_parser
 		std::string_view initial_preferred_scope = ""
 	) const;
 
+	// Fast O(1)-amortized check for whether a signal ever changes value during the simulation
+	bool has_signal_transitions(const vcd_signal &sig) const noexcept;
+
 	// Compute toggle statistics for a signal
 	// If clock_signal is provided (or auto-detected), computes first_toggle_tick and cycle-by-cycle toggle rate.
 	// Otherwise computes physical timestamp of first toggle and raw change count.
 	// Optional start_tick and end_tick bound evaluation to the tick interval [start_tick, end_tick].
+	// If cached_posedge_times is non-empty, reuses precomputed clock posedge timestamps instead of re-detecting the clock.
 	vcd_signal_stats compute_signal_stats(
 		const vcd_signal &sig,
 		std::string_view clock_signal = "",
 		std::optional<size_t> start_tick = std::nullopt,
-		std::optional<size_t> end_tick = std::nullopt
+		std::optional<size_t> end_tick = std::nullopt,
+		std::span<const uint64_t> cached_posedge_times = {}
 	) const;
 
 	// Return the earliest simulation timestamp the signal has held its value at target_time

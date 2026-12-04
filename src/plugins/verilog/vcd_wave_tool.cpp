@@ -311,8 +311,11 @@ std::string vcd_wave_tool::execute(agentlib::tool_context &ctx)
 
 	// Rows
 	auto &label_mgr = verilog::vcd_label_manager::get_instance();
+	label_mgr.preload_for_file(args_.safe_path);
+	verilog::vcd_label_manager::scoped_batch label_batch(label_mgr);
+
 	verilog::vcd_protocol_analyzer proto_analyzer;
-	auto proto_report = proto_analyzer.analyze(parser);
+	auto proto_report = proto_analyzer.analyze(parser, args_.signals);
 	std::map<std::pair<size_t, std::string>, std::vector<const verilog::protocol_violation *>> violation_map;
 	for (const auto &iface : proto_report.interfaces) {
 		for (const auto &v : iface.violations) {

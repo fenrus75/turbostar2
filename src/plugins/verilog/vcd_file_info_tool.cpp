@@ -133,6 +133,12 @@ std::string vcd_file_info_tool::execute(agentlib::tool_context &ctx)
 
 	size_t displayed = 0;
 	size_t never_toggled_count = 0;
+	const bool need_full_stats = args_.stats || args_.start_tick.has_value() || args_.end_tick.has_value();
+	const std::string resolved_clk_name = clk_sig ? clk_sig->full_name : args_.clock_signal;
+	const std::vector<uint64_t> posedge_times =
+		(need_full_stats && has_clock && !resolved_clk_name.empty())
+			? parser.get_clock_edge_times(resolved_clk_name, "posedge")
+			: std::vector<uint64_t>{};
 
 	for (const auto *sig : filtered) {
 		if (displayed >= args_.max_signals) {
@@ -143,7 +149,12 @@ std::string vcd_file_info_tool::execute(agentlib::tool_context &ctx)
 
 		bool is_ref_clk = clk_sig && (sig->id_code == clk_sig->id_code || sig->full_name == clk_sig->full_name);
 
-		auto stats = parser.compute_signal_stats(*sig, args_.clock_signal, args_.start_tick, args_.end_tick);
+		verilog::vcd_signal_stats stats;
+		if (need_full_stats) {
+			stats = parser.compute_signal_stats(*sig, resolved_clk_name, args_.start_tick, args_.end_tick, posedge_times);
+		} else {
+			stats.has_transitions = parser.has_signal_transitions(*sig);
+		}
 		bool never_toggles = !stats.has_transitions && !is_ref_clk;
 		if (never_toggles) {
 			never_toggled_count++;

@@ -110,6 +110,20 @@ class vcd_label_manager
 	// Mark auto-discovered enum caches for revalidation on next access
 	void invalidate_auto_enums();
 
+	// Refresh sidecar & RTL enum caches once for safe_path.
+	// Pair with scoped_batch around high-frequency find_label/find_qualifier loops to avoid
+	// repeating filesystem stat() checks on every cell/cycle.
+	void preload_for_file(std::string_view safe_path);
+
+	class scoped_batch
+	{
+	      public:
+		explicit scoped_batch(vcd_label_manager &mgr) noexcept;
+		~scoped_batch() noexcept;
+		scoped_batch(const scoped_batch &) = delete;
+		scoped_batch &operator=(const scoped_batch &) = delete;
+	};
+
       private:
 	vcd_label_manager() = default;
 	~vcd_label_manager() = default;
@@ -145,6 +159,7 @@ class vcd_label_manager
 
 	void load_json_file_locked(std::string_view json_path, std::string_view map_key);
 	void load_sidecar_locked(std::string_view safe_path);
+	static thread_local int batch_depth_;
 	void reconcile_enum_labels_locked(std::string_view global_key, std::string_view target_key);
 	bool save_sidecar_locked(std::string_view target_key, std::string &out_error);
 	std::map<std::string, std::map<std::string, std::string>> merged_labels_locked(std::string_view safe_path);

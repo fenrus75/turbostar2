@@ -227,6 +227,10 @@ std::string vcd_compare_tool::execute(agentlib::tool_context &ctx)
 	std::vector<divergent_cycle> divergence_events;
 	size_t compared_cycles = std::min(samples_a.size(), samples_b.size());
 
+	label_mgr.preload_for_file(args_.safe_path_a);
+	label_mgr.preload_for_file(args_.safe_path_b);
+	verilog::vcd_label_manager::scoped_batch label_batch(label_mgr);
+
 	for (size_t i = 0; i < compared_cycles; ++i) {
 		const auto &sa = samples_a[i];
 		const auto &sb = samples_b[i];

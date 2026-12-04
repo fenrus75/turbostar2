@@ -9,6 +9,30 @@
 namespace verilog
 {
 
+thread_local int vcd_label_manager::batch_depth_ = 0;
+
+vcd_label_manager::scoped_batch::scoped_batch(vcd_label_manager & /*mgr*/) noexcept
+{
+	++vcd_label_manager::batch_depth_;
+}
+
+vcd_label_manager::scoped_batch::~scoped_batch() noexcept
+{
+	if (vcd_label_manager::batch_depth_ > 0) {
+		--vcd_label_manager::batch_depth_;
+	}
+}
+
+void vcd_label_manager::preload_for_file(std::string_view safe_path)
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	// Force a single fresh check even if called inside an outer batch
+	int saved_depth = batch_depth_;
+	batch_depth_ = 0;
+	load_sidecar_locked(safe_path);
+	batch_depth_ = saved_depth;
+}
+
 vcd_label_manager &vcd_label_manager::get_instance()
 {
 	static vcd_label_manager instance;
@@ -486,7 +510,19 @@ void vcd_label_manager::reconcile_enum_labels_locked(std::string_view global_key
 
 void vcd_label_manager::load_sidecar_locked(std::string_view safe_path)
 {
+	// Fast path inside high-frequency read loops (vcd_wave, vcd_search, vcd_compare, sample_wave):
+	// skip repeated canonicalization and whole-repo stat() walks when already preloaded.
+	if (batch_depth_ > 0) {
+		std::string fast_key(safe_path);
+		if (file_loaded_.contains(fast_key)) {
+			return;
+		}
+	}
+
 	std::string p = canonicalize_path_key(safe_path);
+	if (batch_depth_ > 0 && file_loaded_.contains(p)) {
+		return;
+	}
 	std::string global_key = get_global_sidecar_path(p);
 
 	auto is_json_stamp_stale = [&](const std::string &key, const std::string &fpath) -> bool {
@@ -541,25 +577,40 @@ void vcd_label_manager::load_sidecar_locked(std::string_view safe_path)
 		}
 		stamps.push_back({project_dir.string(), true, std::filesystem::last_write_time(project_dir, ec), 0});
 		if (std::filesystem::is_directory(project_dir, ec)) {
+			std::error_code iter_ec;
 			std::filesystem::recursive_directory_iterator it(
-				project_dir, std::filesystem::directory_options::skip_permission_denied, ec);
+				project_dir, std::filesystem::directory_options::skip_permission_denied, iter_ec);
 			std::filesystem::recursive_directory_iterator end;
-			while (!ec && it != end) {
+			while (!iter_ec && it != end) {
+				std::error_code entry_ec;
 				const auto &ep = it->path();
 				std::string fname = ep.filename().string();
-				if (it->is_directory(ec)) {
+				if (it->is_directory(entry_ec) && !entry_ec) {
 					if (fname.starts_with('.') || fname == "build" || fname == "obj_dir" || fname == "templates") {
 						it.disable_recursion_pending();
 					} else {
-						stamps.push_back({ep.string(), true, it->last_write_time(ec), 0});
+						auto mtime = it->last_write_time(entry_ec);
+						if (!entry_ec) {
+							stamps.push_back({ep.string(), true, mtime, 0});
+						}
 					}
-				} else if (it->is_regular_file(ec) && !fname.starts_with('.') && !fname.ends_with('~')) {
-					auto ext = ep.extension().string();
-					if (ext == ".sv" || ext == ".v" || ext == ".svh" || ext == ".vh") {
-						stamps.push_back({ep.string(), false, it->last_write_time(ec), it->file_size(ec)});
+				} else {
+					entry_ec.clear();
+					if (it->is_regular_file(entry_ec) && !entry_ec && !fname.starts_with('.') && !fname.ends_with('~')) {
+						auto ext = ep.extension().string();
+						if (ext == ".sv" || ext == ".v" || ext == ".svh" || ext == ".vh") {
+							auto mtime = it->last_write_time(entry_ec);
+							auto sz = it->file_size(entry_ec);
+							if (!entry_ec) {
+								stamps.push_back({ep.string(), false, mtime, sz});
+							}
+						}
 					}
 				}
-				it.increment(ec);
+				it.increment(iter_ec);
+				if (iter_ec) {
+					iter_ec.clear();
+				}
 			}
 		}
 		return stamps;

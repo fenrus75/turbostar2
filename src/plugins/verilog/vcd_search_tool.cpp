@@ -106,6 +106,9 @@ std::string vcd_search_tool::execute(agentlib::tool_context &ctx)
 	bool in_interval = false;
 	matched_interval cur_interval;
 
+	label_mgr.preload_for_file(args_.safe_path);
+	verilog::vcd_label_manager::scoped_batch label_batch(label_mgr);
+
 	for (const auto &sample : samples) {
 		bool is_match = true;
 		std::vector<std::string> match_pieces;
