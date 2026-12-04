@@ -13,6 +13,20 @@ class vcd_signal_qualifier_validator : public agentlib::tool_validator
 	~vcd_signal_qualifier_validator() override = default;
 
 	bool is_pure() const override { return false; } // Can update sidecar JSON
+	bool is_pure(const nlohmann::json &args) const override
+	{
+		if (args.contains("clear") && args["clear"].is_boolean() && args["clear"].get<bool>()) {
+			return false;
+		}
+		if (args.contains("qualifier") && args["qualifier"].is_string() &&
+		    !args["qualifier"].get_ref<const std::string &>().empty()) {
+			return false;
+		}
+		if (args.contains("bindings") && args["bindings"].is_object() && !args["bindings"].empty()) {
+			return false;
+		}
+		return true;
+	}
 	std::string get_name() const override { return "vcd_signal_qualifier"; }
 	std::string get_description() const override;
 	std::string get_family() const override { return "verilog"; }

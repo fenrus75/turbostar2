@@ -92,6 +92,19 @@ bool vcd_signal_qualifier_validator::validate_args_impl(const nlohmann::json &ra
 	args_.clear = raw_json.value("clear", false);
 	args_.global = raw_json.value("global", true);
 
+	// Mutating or clearing qualifiers writes/deletes the sidecar JSON on disk — verify write access.
+	if (!args_.qualifier.empty() || !args_.bindings.empty() || args_.clear) {
+		const std::string target_sidecar = args_.global
+			? verilog::vcd_label_manager::get_global_sidecar_path(args_.safe_path)
+			: (args_.safe_path + ".labels.json");
+		std::string safe_sidecar;
+		std::string write_err;
+		if (!ctx.fs_security.validate_access(target_sidecar, agentlib::access_type::write, safe_sidecar, write_err)) {
+			out_error = std::format("Write access denied for qualifier sidecar '{}': {}", target_sidecar, write_err);
+			return false;
+		}
+	}
+
 	return true;
 }
 

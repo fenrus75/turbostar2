@@ -13,6 +13,18 @@ class vcd_wave_validator : public agentlib::tool_validator
 	~vcd_wave_validator() override = default;
 
 	bool is_pure() const override { return true; }
+	bool is_pure(const nlohmann::json &args) const override
+	{
+		for (const char *key : {"gtkw_output", "gtkw"}) {
+			if (args.contains(key) && args[key].is_string()) {
+				const std::string &out = args[key].get_ref<const std::string &>();
+				if (!out.empty() && !out.starts_with("tmp://")) {
+					return false;
+				}
+			}
+		}
+		return true;
+	}
 	std::string get_name() const override { return "vcd_wave"; }
 	std::string get_description() const override;
 	std::string get_family() const override { return "verilog"; }

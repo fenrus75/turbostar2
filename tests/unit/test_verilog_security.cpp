@@ -7,6 +7,9 @@
 #include "plugins/verilog/netlist_graph_analyzer.h"
 #include "plugins/verilog/nextpnr_timing_analyzer.h"
 #include "plugins/verilog/vcd_parser_cache.h"
+#include "plugins/verilog/vcd_signal_labels_validator.h"
+#include "plugins/verilog/vcd_signal_qualifier_validator.h"
+#include "plugins/verilog/vcd_wave_validator.h"
 #include "plugins/verilog/verilog_compile_validator.h"
 #include "plugins/verilog/verilog_logic_depth_validator.h"
 #include "plugins/verilog/verilog_module_scanner.h"
@@ -296,6 +299,51 @@ void test_stale_rtl_warning_blocks_parent_escape(const fs::path &sandbox_base)
 	assert(inner_warn.find("zzz_newer.sv") != std::string::npos);
 }
 
+void test_vcd_tools_purity_and_sidecar_write_validation(const fs::path &sandbox_base)
+{
+	const fs::path proj_dir = sandbox_base / "vcd_purity_proj";
+	const fs::path vcd_file = proj_dir / "dump.vcd";
+	write_text_file(vcd_file, "$enddefinitions $end\n#0\n");
+
+	// 1. vcd_wave_validator::is_pure(args)
+	tools::vcd_wave_validator wave_val;
+	assert(wave_val.is_pure(nlohmann::json{{"path", vcd_file.string()}}));
+	assert(wave_val.is_pure(nlohmann::json{{"path", vcd_file.string()}, {"gtkw_output", "tmp://debug.gtkw"}}));
+	assert(!wave_val.is_pure(nlohmann::json{{"path", vcd_file.string()}, {"gtkw_output", "workspace.gtkw"}}));
+
+	// 2. vcd_signal_labels_validator::is_pure(args)
+	tools::vcd_signal_labels_validator labels_val;
+	assert(labels_val.is_pure(nlohmann::json{{"path", vcd_file.string()}}));
+	assert(!labels_val.is_pure(nlohmann::json{{"path", vcd_file.string()}, {"signal", "op"}, {"labels", {{"0x00", "NOP"}}}}));
+	assert(!labels_val.is_pure(nlohmann::json{{"path", vcd_file.string()}, {"clear", true}}));
+
+	// 3. vcd_signal_qualifier_validator::is_pure(args)
+	tools::vcd_signal_qualifier_validator qual_val;
+	assert(qual_val.is_pure(nlohmann::json{{"path", vcd_file.string()}}));
+	assert(!qual_val.is_pure(nlohmann::json{{"path", vcd_file.string()}, {"signal", "d"}, {"qualifier", "v"}}));
+	assert(!qual_val.is_pure(nlohmann::json{{"path", vcd_file.string()}, {"bindings", {{"d", "v"}}}}));
+	assert(!qual_val.is_pure(nlohmann::json{{"path", vcd_file.string()}, {"clear", true}}));
+
+	// 4. Sidecar write validation: read-only root allows listing, rejects mutations
+	agentlib::file_security_manager ro_sec;
+	ro_sec.set_working_directory(proj_dir.string());
+	ro_sec.add_allowed_root(proj_dir, agentlib::access_type::read);
+	agentlib::tool_context ro_ctx{.fs_security = ro_sec};
+	std::string err;
+
+	assert(labels_val.validate_args(nlohmann::json{{"path", "dump.vcd"}}, ro_ctx, err));
+	assert(!labels_val.validate_args(
+		nlohmann::json{{"path", "dump.vcd"}, {"signal", "op"}, {"labels", {{"0x00", "NOP"}}}}, ro_ctx, err));
+	assert(!labels_val.validate_args(
+		nlohmann::json{{"path", "dump.vcd"}, {"clear", true}}, ro_ctx, err));
+
+	assert(qual_val.validate_args(nlohmann::json{{"path", "dump.vcd"}}, ro_ctx, err));
+	assert(!qual_val.validate_args(
+		nlohmann::json{{"path", "dump.vcd"}, {"signal", "d"}, {"qualifier", "v"}}, ro_ctx, err));
+	assert(!qual_val.validate_args(
+		nlohmann::json{{"path", "dump.vcd"}, {"clear", true}}, ro_ctx, err));
+}
+
 } // namespace
 
 int main()
@@ -312,6 +360,7 @@ int main()
 	test_logic_depth_injection_and_netlist_src_sandbox(tmp_dir);
 	test_pnr_timing_rejects_injection(tmp_dir);
 	test_stale_rtl_warning_blocks_parent_escape(tmp_dir);
+	test_vcd_tools_purity_and_sidecar_write_validation(tmp_dir);
 
 	fs::remove_all(tmp_dir, ec);
 	std::cout << "All test_verilog_security tests passed!\n";

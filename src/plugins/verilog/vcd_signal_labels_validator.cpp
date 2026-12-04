@@ -104,6 +104,19 @@ bool vcd_signal_labels_validator::validate_args_impl(const nlohmann::json &raw_j
 		return false;
 	}
 
+	// Mutating or clearing labels writes/deletes the sidecar JSON on disk — verify write access.
+	if (!args_.labels.empty() || args_.clear) {
+		const std::string target_sidecar = args_.global
+			? verilog::vcd_label_manager::get_global_sidecar_path(args_.safe_path)
+			: (args_.safe_path + ".labels.json");
+		std::string safe_sidecar;
+		std::string write_err;
+		if (!ctx.fs_security.validate_access(target_sidecar, agentlib::access_type::write, safe_sidecar, write_err)) {
+			out_error = std::format("Write access denied for label sidecar '{}': {}", target_sidecar, write_err);
+			return false;
+		}
+	}
+
 	return true;
 }
 

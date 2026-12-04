@@ -171,13 +171,7 @@ std::string vcd_compare_tool::execute(agentlib::tool_context &ctx)
 				symmetric_quals[sig] = q;
 			}
 		}
-
-		if (!symmetric_quals.empty()) {
-			bool saved = false;
-			std::string msg;
-			label_mgr.set_qualifiers_batch(args_.safe_path_a, symmetric_quals, saved, msg);
-			label_mgr.set_qualifiers_batch(args_.safe_path_b, symmetric_quals, saved, msg);
-		}
+		// Note: vcd_compare is pure (read-only); do NOT persist merged qualifiers to disk sidecars.
 	}
 
 	std::string sample_err_a;
