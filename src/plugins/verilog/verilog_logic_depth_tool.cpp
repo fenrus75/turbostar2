@@ -61,18 +61,8 @@ std::string verilog_logic_depth_tool::execute(agentlib::tool_context &ctx)
 			std::error_code ec;
 			std::filesystem::path canon_proj = std::filesystem::weakly_canonical(std::filesystem::path(project_root), ec);
 			std::filesystem::path canon_scan = std::filesystem::weakly_canonical(scan_root, ec);
-			auto is_strictly_inside = [](const std::filesystem::path &child, const std::filesystem::path &root) {
-				if (root.empty() || child == root) {
-					return false;
-				}
-				auto rit = root.begin();
-				auto cit = child.begin();
-				for (; rit != root.end(); ++rit, ++cit) {
-					if (rit->empty()) continue;
-					if (cit == child.end() || *cit != *rit) return false;
-				}
-				return true;
-			};
+			const bool in_proj = fs_utils::is_path_within_root(canon_scan, canon_proj);
+			const bool strictly_in_proj = in_proj && canon_scan != canon_proj;
 			auto is_rtl_root_dir = [&](const std::filesystem::path &d) {
 				std::string fname = d.filename().string();
 				std::error_code lec;
@@ -81,10 +71,10 @@ std::string verilog_logic_depth_tool::execute(agentlib::tool_context &ctx)
 				       std::filesystem::equivalent(d, std::filesystem::path(project_root), lec);
 			};
 			// Only walk up to parent if scan_root is strictly inside project_root (never scan /tmp or above workspace)
-			if (is_strictly_inside(canon_scan, canon_proj) && scan_root.has_parent_path() && !is_rtl_root_dir(scan_root)) {
+			if (strictly_in_proj && scan_root.has_parent_path() && !is_rtl_root_dir(scan_root)) {
 				scan_root = scan_root.parent_path();
 			}
-			if (is_strictly_inside(canon_scan, canon_proj) || canon_scan == canon_proj) {
+			if (in_proj) {
 				sources = verilog::verilog_module_scanner::find_synthesizable_files(scan_root);
 			}
 			if (sources.empty()) {

@@ -55,6 +55,25 @@ bool is_valid_db_name(std::string_view name) noexcept
 	return utf8::is_alnum_only(name, "_-");
 }
 
+bool is_path_within_root(const std::filesystem::path &canon_cand,
+                         const std::filesystem::path &canon_root) noexcept
+{
+	if (canon_root.empty() || canon_cand.empty()) {
+		return false;
+	}
+	auto rit = canon_root.begin();
+	auto cit = canon_cand.begin();
+	for (; rit != canon_root.end(); ++rit, ++cit) {
+		if (rit->empty()) {
+			continue;
+		}
+		if (cit == canon_cand.end() || *cit != *rit) {
+			return false;
+		}
+	}
+	return true;
+}
+
 bool is_shell_safe(std::string_view s, bool allow_tilde) noexcept
 {
 	if (s.empty())

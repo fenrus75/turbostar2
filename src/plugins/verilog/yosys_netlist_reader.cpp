@@ -173,25 +173,6 @@ bool is_verilog_constant_rhs(std::string_view rhs)
 	return false;
 }
 
-bool is_path_within_root(const std::filesystem::path &canon_cand,
-                         const std::filesystem::path &canon_root) noexcept
-{
-	if (canon_root.empty() || canon_cand.empty()) {
-		return false;
-	}
-	auto rit = canon_root.begin();
-	auto cit = canon_cand.begin();
-	for (; rit != canon_root.end(); ++rit, ++cit) {
-		if (rit->empty()) {
-			continue;
-		}
-		if (cit == canon_cand.end() || *cit != *rit) {
-			return false;
-		}
-	}
-	return true;
-}
-
 // Resolve an untrusted netlist attributes.src file path strictly within canonical base_dir
 // (or project root when base_dir is empty), blocking absolute host paths, '..' traversal,
 // ancestor walks outside the workspace, symlinks escaping the workspace, and non-regular files.
@@ -231,7 +212,7 @@ std::filesystem::path resolve_sandboxed_netlist_source(std::string_view untruste
 		if (cec || !fs::is_regular_file(canon_cand, cec) || cec) {
 			return {};
 		}
-		if (!is_path_within_root(canon_cand, canon_root)) {
+		if (!fs_utils::is_path_within_root(canon_cand, canon_root)) {
 			return {};
 		}
 		return canon_cand;

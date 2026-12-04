@@ -1,5 +1,6 @@
 #include "plugins/verilog/verilog_module_scanner.h"
 
+#include "fs_basics.h"
 #include "mapped_file.h"
 #include "plugins/verilog/vcd_parser.h"
 
@@ -271,28 +272,13 @@ std::vector<std::string> verilog_module_scanner::stage_readmem_files(std::span<c
 		return staged;
 	}
 
-	auto is_within_root = [](const std::filesystem::path &canon_cand,
-	                         const std::filesystem::path &root) noexcept -> bool {
-		auto rit = root.begin();
-		auto cit = canon_cand.begin();
-		for (; rit != root.end(); ++rit, ++cit) {
-			if (rit->empty()) {
-				continue;
-			}
-			if (cit == canon_cand.end() || *cit != *rit) {
-				return false;
-			}
-		}
-		return true;
-	};
-
 	auto accept_candidate = [&](const std::filesystem::path &cand) -> std::filesystem::path {
 		std::error_code cec;
 		std::filesystem::path canon_cand = std::filesystem::canonical(cand, cec);
 		if (cec || !std::filesystem::is_regular_file(canon_cand, cec) || cec) {
 			return {};
 		}
-		if (!is_within_root(canon_cand, canon_root)) {
+		if (!fs_utils::is_path_within_root(canon_cand, canon_root)) {
 			return {};
 		}
 		return canon_cand;
@@ -347,11 +333,11 @@ std::vector<std::string> verilog_module_scanner::stage_readmem_files(std::span<c
 			std::filesystem::path src_dir = std::filesystem::weakly_canonical(std::filesystem::path(fpath).parent_path(), ec);
 			ec.clear();
 			std::filesystem::path found_p;
-			if (!src_dir.empty() && is_within_root(src_dir, canon_root)) {
+			if (!src_dir.empty() && fs_utils::is_path_within_root(src_dir, canon_root)) {
 				found_p = accept_candidate(src_dir / ref_p);
 				if (found_p.empty()) {
 					std::filesystem::path anc = src_dir.parent_path();
-					for (int up = 0; up < 2 && !anc.empty() && found_p.empty() && is_within_root(anc, canon_root); ++up) {
+					for (int up = 0; up < 2 && !anc.empty() && found_p.empty() && fs_utils::is_path_within_root(anc, canon_root); ++up) {
 						found_p = accept_candidate(anc / ref_p);
 						if (anc == canon_root) {
 							break;

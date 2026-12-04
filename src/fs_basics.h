@@ -45,6 +45,14 @@ file_type_t get_buffer_file_type(std::string_view buffer);
 bool is_valid_db_name(std::string_view name) noexcept;
 
 /**
+ * @brief Checks via path-component prefix matching whether canonical path @p canon_cand
+ *        is equal to or inside canonical directory @p canon_root.
+ *        Avoids string prefix bugs (e.g. "/tmp/proj_evil" matching "/tmp/proj").
+ */
+bool is_path_within_root(const std::filesystem::path &canon_cand,
+                         const std::filesystem::path &canon_root) noexcept;
+
+/**
  * @brief Returns true if the string is safe to be interpolated into a shell command line.
  * Enforces a strict allowlist of alphanumeric characters and specific safe punctuation
  * to prevent shell injection (;, |, $, `, &) and directory traversal (..).
