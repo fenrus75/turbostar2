@@ -22,11 +22,20 @@ std::string binary_to_hex(std::string_view bin)
 	if (bin.front() == 'b' || bin.front() == 'B') {
 		bin.remove_prefix(1);
 	}
-	// Pad binary string to multiple of 4 bits
+	// Pad binary string to multiple of 4 bits following IEEE-1364 left-extension rules:
+	// leading 'x'/'X' extends with 'x', leading 'z'/'Z' extends with 'z', otherwise '0'.
 	size_t rem = bin.size() % 4;
 	std::string padded;
 	if (rem != 0) {
-		padded.append(4 - rem, '0');
+		char pad_ch = '0';
+		if (!bin.empty()) {
+			if (bin.front() == 'x' || bin.front() == 'X') {
+				pad_ch = 'x';
+			} else if (bin.front() == 'z' || bin.front() == 'Z') {
+				pad_ch = 'z';
+			}
+		}
+		padded.append(4 - rem, pad_ch);
 	}
 	padded.append(bin);
 
@@ -436,25 +445,46 @@ const vcd_signal *vcd_parser::find_signal(std::string_view name_or_path, std::st
 		if (candidates.size() == 1) return candidates.front();
 
 		if (!preferred_scope.empty()) {
-			// Try exact scope match or longest prefix match with preferred_scope
+			// Count matching dot-delimited hierarchy segments (e.g. "tb.alu1" vs "tb.alu16"
+			// only shares 1 segment "tb", not 7 raw characters), breaking ties by shallowest scope.
+			auto shared_segments = [](std::string_view a, std::string_view b) noexcept -> size_t {
+				size_t segs = 0;
+				size_t pa = 0;
+				size_t pb = 0;
+				while (pa < a.size() && pb < b.size()) {
+					size_t da = a.find('.', pa);
+					size_t db = b.find('.', pb);
+					std::string_view sa = (da == std::string_view::npos) ? a.substr(pa) : a.substr(pa, da - pa);
+					std::string_view sb = (db == std::string_view::npos) ? b.substr(pb) : b.substr(pb, db - pb);
+					if (sa != sb) {
+						break;
+					}
+					++segs;
+					if (da == std::string_view::npos || db == std::string_view::npos) {
+						break;
+					}
+					pa = da + 1;
+					pb = db + 1;
+				}
+				return segs;
+			};
+
 			const vcd_signal *best = nullptr;
-			size_t best_prefix_len = 0;
+			size_t best_segs = 0;
+			size_t best_dots = std::numeric_limits<size_t>::max();
 			for (const auto *cand : candidates) {
 				if (cand->scope == preferred_scope) {
 					return cand;
 				}
-				// Check common prefix length between cand->scope and preferred_scope
-				size_t common = 0;
-				while (common < cand->scope.size() && common < preferred_scope.size() &&
-				       cand->scope[common] == preferred_scope[common]) {
-					++common;
-				}
-				if (common > best_prefix_len) {
-					best_prefix_len = common;
+				size_t segs = shared_segments(cand->scope, preferred_scope);
+				size_t dots = static_cast<size_t>(std::ranges::count(cand->full_name, '.'));
+				if (segs > best_segs || (segs == best_segs && segs > 0 && dots < best_dots)) {
+					best_segs = segs;
+					best_dots = dots;
 					best = cand;
 				}
 			}
-			if (best && best_prefix_len > 0) {
+			if (best && best_segs > 0) {
 				return best;
 			}
 		}
@@ -914,7 +944,7 @@ vcd_signal_stats vcd_parser::compute_signal_stats(
 
 		if (clk_sig && clk_it != id_transitions_.end() && !clk_it->second.empty()) {
 			const auto &clk_trans = clk_it->second;
-			std::string clk_last = "0";
+			std::string clk_last;
 			for (const auto &[t, val] : clk_trans) {
 				if (val == "1" && clk_last == "0") {
 					owned_posedge_times.push_back(t);

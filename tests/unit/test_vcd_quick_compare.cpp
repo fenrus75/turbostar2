@@ -306,6 +306,30 @@ void test_dumpvars_and_string_transitions(const fs::path &tmp_dir)
 	assert(str_tr != nullptr && str_tr->size() == 2);
 	assert((*str_tr)[0].timestamp == 0 && (*str_tr)[0].value == "IDLE");
 	assert((*str_tr)[1].timestamp == 5 && (*str_tr)[1].value == "RUN");
+
+	// MED-6: IEEE-1364 x/z left-extension in format_binary_as_hex
+	assert(verilog::vcd_parser::format_binary_as_hex("x") == "0xx");
+	assert(verilog::vcd_parser::format_binary_as_hex("z01") == "0xz");
+	assert(verilog::vcd_parser::format_binary_as_hex("101") == "0x5");
+
+	// MED-5: find_signal matches dot-delimited segments, not raw char prefix ("tb.alu1" vs "tb.alu16")
+	const fs::path seg_vcd = tmp_dir / "seg_match.vcd";
+	write_text_file(seg_vcd,
+		"$timescale 1ns $end\n"
+		"$scope module tb $end\n"
+		"$scope module alu16 $end\n"
+		"$scope module sub $end\n"
+		"$var wire 1 ! out $end\n"
+		"$upscope $end\n"
+		"$upscope $end\n"
+		"$var wire 1 \" out $end\n"
+		"$upscope $end\n"
+		"$enddefinitions $end\n"
+		"#0\n0!\n1\"\n");
+	verilog::vcd_parser seg_parser;
+	assert(seg_parser.parse_all(seg_vcd.string(), err));
+	const auto *picked = seg_parser.find_signal("out", "tb.alu1");
+	assert(picked != nullptr && picked->full_name == "tb.out");
 }
 
 } // namespace
