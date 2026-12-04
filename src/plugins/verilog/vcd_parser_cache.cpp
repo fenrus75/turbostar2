@@ -1,6 +1,8 @@
 #include "plugins/verilog/vcd_parser_cache.h"
+#include "fs_utils.h"
 #include "plugins/verilog/vcd_parser.h"
 #include <format>
+#include <set>
 
 namespace verilog
 {
@@ -116,66 +118,115 @@ std::string vcd_parser_cache::check_stale_rtl_warning(std::string_view safe_vcd_
 	if (parent_dir.empty()) {
 		parent_dir = ".";
 	}
-	std::vector<std::filesystem::path> scan_dirs = {parent_dir};
-	for (const auto *sub : {"sv", "rtl", "src"}) {
-		if (std::filesystem::exists(parent_dir / sub, ec) && std::filesystem::is_directory(parent_dir / sub, ec)) {
-			scan_dirs.push_back(parent_dir / sub);
+
+	// Establish canonical project root boundary so parent_parent climbs never escape the workspace
+	std::filesystem::path canon_proj;
+	{
+		std::string proj_str = fs_utils::get_project_dir();
+		if (!proj_str.empty()) {
+			std::error_code pec;
+			canon_proj = std::filesystem::weakly_canonical(std::filesystem::path(proj_str), pec);
+			if (pec) {
+				canon_proj.clear();
+			}
 		}
 	}
+
+	std::set<std::filesystem::path> seen_roots;
+	std::vector<std::filesystem::path> scan_dirs;
+	auto try_add_root = [&](const std::filesystem::path &cand, bool enforce_project_bound) {
+		std::error_code dec;
+		if (!std::filesystem::is_directory(cand, dec) || dec) {
+			return;
+		}
+		std::filesystem::path canon = std::filesystem::weakly_canonical(cand, dec);
+		if (dec || canon.empty()) {
+			return;
+		}
+		if (enforce_project_bound && !canon_proj.empty() && !fs_utils::is_path_within_root(canon, canon_proj)) {
+			return;
+		}
+		// Skip if already covered by an existing root in scan_dirs (or identical)
+		for (const auto &existing : seen_roots) {
+			if (existing == canon) {
+				return;
+			}
+		}
+		seen_roots.insert(canon);
+		scan_dirs.push_back(std::move(canon));
+	};
+
+	// If the VCD lives inside a dedicated output subdir (wave/, sim/, tb/, etc.) inside the project,
+	// prefer scanning the enclosing parent directory (which already covers parent_dir and sibling sv/rtl/src)
+	bool added_parent_parent = false;
 	if (parent_dir.has_parent_path()) {
 		auto parent_parent = parent_dir.parent_path();
 		std::string pdir_name = parent_dir.filename().string();
 		if (pdir_name == "wave" || pdir_name == "waves" || pdir_name == "sim" ||
 		    pdir_name == "tb" || pdir_name == "testbench" || pdir_name == "vcd") {
-			scan_dirs.push_back(parent_parent);
+			size_t before = scan_dirs.size();
+			try_add_root(parent_parent, /*enforce_project_bound=*/true);
+			added_parent_parent = (scan_dirs.size() > before);
 		}
-		for (const auto *sub : {"sv", "rtl", "src"}) {
-			auto sib = parent_parent / sub;
-			if (std::filesystem::exists(sib, ec) && std::filesystem::is_directory(sib, ec)) {
-				scan_dirs.push_back(sib);
+		if (!added_parent_parent) {
+			for (const auto *sub : {"sv", "rtl", "src"}) {
+				try_add_root(parent_parent / sub, /*enforce_project_bound=*/true);
 			}
 		}
 	}
+	if (!added_parent_parent) {
+		// parent_dir is walked to depth <= 2, which already covers parent_dir/{sv,rtl,src}
+		try_add_root(parent_dir, /*enforce_project_bound=*/false);
+	}
+
 	std::filesystem::file_time_type newest_mtime = vcd_mtime;
 	std::string newest_rtl;
 
 	for (const auto &dir : scan_dirs) {
+		std::error_code iter_ec;
 		std::filesystem::recursive_directory_iterator it(
-			dir, std::filesystem::directory_options::skip_permission_denied, ec);
+			dir, std::filesystem::directory_options::skip_permission_denied, iter_ec);
 		std::filesystem::recursive_directory_iterator end;
-		while (!ec && it != end) {
+		while (!iter_ec && it != end) {
+			std::error_code entry_ec;
 			if (it.depth() > 2) {
 				it.disable_recursion_pending();
-			} else if (it->is_directory(ec)) {
+			} else if (it->is_directory(entry_ec) && !entry_ec) {
 				std::string dname = it->path().filename().string();
 				if (dname.starts_with(".") || dname == "build" || dname == "subprojects") {
 					it.disable_recursion_pending();
 				}
-			} else if (it->is_regular_file(ec)) {
-				auto ext = it->path().extension().string();
-				if (ext == ".sv" || ext == ".v") {
-					auto f_mtime = it->last_write_time(ec);
-					if (!ec && f_mtime > newest_mtime) {
-						bool is_comment_only = false;
-						{
-							std::error_code cec;
-							auto canon = std::filesystem::weakly_canonical(it->path(), cec);
-							std::string key = cec ? it->path().string() : canon.string();
-							auto &inst = get_instance();
-							std::lock_guard<std::mutex> lock(inst.mutex_);
-							auto mit = inst.comment_only_mtimes_.find(key);
-							if (mit != inst.comment_only_mtimes_.end() && mit->second == f_mtime) {
-								is_comment_only = true;
+			} else {
+				entry_ec.clear();
+				if (it->is_regular_file(entry_ec) && !entry_ec) {
+					auto ext = it->path().extension().string();
+					if (ext == ".sv" || ext == ".v") {
+						auto f_mtime = it->last_write_time(entry_ec);
+						if (!entry_ec && f_mtime > newest_mtime) {
+							bool is_comment_only = false;
+							{
+								std::error_code cec;
+								auto canon = std::filesystem::weakly_canonical(it->path(), cec);
+								std::string key = cec ? it->path().string() : canon.string();
+								auto &inst = get_instance();
+								std::lock_guard<std::mutex> lock(inst.mutex_);
+								auto mit = inst.comment_only_mtimes_.find(key);
+								if (mit != inst.comment_only_mtimes_.end() && mit->second == f_mtime) {
+									is_comment_only = true;
+								}
 							}
-						}
-						if (!is_comment_only) {
-							newest_mtime = f_mtime;
-							newest_rtl = it->path().filename().string();
+							if (!is_comment_only) {
+								newest_mtime = f_mtime;
+								newest_rtl = it->path().filename().string();
+							}
 						}
 					}
 				}
 			}
-			it.increment(ec);
+			it.increment(iter_ec);
+			if (iter_ec) {
+				iter_ec.clear();
+			}
 		}
 	}
 

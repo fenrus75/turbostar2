@@ -2,9 +2,11 @@
 
 #include "agentlib/file_security_manager.h"
 #include "agentlib/tool_context.h"
+#include "fs_utils.h"
 #include "plugins/verilog/fpga_project_settings.h"
 #include "plugins/verilog/netlist_graph_analyzer.h"
 #include "plugins/verilog/nextpnr_timing_analyzer.h"
+#include "plugins/verilog/vcd_parser_cache.h"
 #include "plugins/verilog/verilog_compile_validator.h"
 #include "plugins/verilog/verilog_logic_depth_validator.h"
 #include "plugins/verilog/verilog_module_scanner.h"
@@ -251,6 +253,49 @@ void test_pnr_timing_rejects_injection(const fs::path &sandbox_base)
 	assert(err.find("Invalid") != std::string::npos);
 }
 
+void test_stale_rtl_warning_blocks_parent_escape(const fs::path &sandbox_base)
+{
+	// Directory layout:
+	//   sandbox_base/
+	//     src/outside_secret.sv   <-- newer than dump.vcd, OUTSIDE project_root
+	//     vcd_proj/               <-- project_root
+	//       dump.vcd              <-- VCD in project root
+	//       aaa_broken.sv -> /nonexistent_target_xyz  (broken symlink sorted first)
+	const fs::path outside_sv = sandbox_base / "src" / "outside_secret.sv";
+	const fs::path proj_root = sandbox_base / "vcd_proj";
+	const fs::path vcd_file = proj_root / "dump.vcd";
+	const fs::path broken_link = proj_root / "aaa_broken.sv";
+
+	write_text_file(vcd_file, "$enddefinitions $end\n#0\n");
+	write_text_file(outside_sv, "module outside_secret; endmodule\n");
+
+	// Make outside_sv strictly newer than dump.vcd
+	std::error_code ec;
+	auto vcd_time = fs::last_write_time(vcd_file, ec);
+	assert(!ec);
+	fs::last_write_time(outside_sv, vcd_time + std::chrono::seconds(60), ec);
+	assert(!ec);
+	fs::create_symlink("/nonexistent_turbostar_target_12345", broken_link, ec);
+
+	std::string prev_proj = fs_utils::get_project_dir();
+	fs_utils::set_override_project_dir(proj_root.string());
+
+	std::string warn = verilog::vcd_parser_cache::check_stale_rtl_warning(vcd_file.string(), "dump.vcd");
+	// Must NOT leak outside_secret.sv from ../src/ outside project_root!
+	assert(warn.empty());
+
+	// Now add a legitimately newer RTL file inside proj_root alongside the broken symlink:
+	// the broken symlink must NOT abort directory iteration.
+	const fs::path inner_sv = proj_root / "zzz_newer.sv";
+	write_text_file(inner_sv, "module zzz_newer; endmodule\n");
+	fs::last_write_time(inner_sv, vcd_time + std::chrono::seconds(60), ec);
+	assert(!ec);
+
+	std::string inner_warn = verilog::vcd_parser_cache::check_stale_rtl_warning(vcd_file.string(), "dump.vcd");
+	fs_utils::set_override_project_dir(prev_proj);
+	assert(inner_warn.find("zzz_newer.sv") != std::string::npos);
+}
+
 } // namespace
 
 int main()
@@ -266,6 +311,7 @@ int main()
 	test_fpga_settings_and_compile_reject_injection(tmp_dir);
 	test_logic_depth_injection_and_netlist_src_sandbox(tmp_dir);
 	test_pnr_timing_rejects_injection(tmp_dir);
+	test_stale_rtl_warning_blocks_parent_escape(tmp_dir);
 
 	fs::remove_all(tmp_dir, ec);
 	std::cout << "All test_verilog_security tests passed!\n";
