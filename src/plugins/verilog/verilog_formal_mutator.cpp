@@ -1137,7 +1137,7 @@ void run_equivalence_check_on_survivor(const mutation_run_config &cfg,
 	std::error_code ec;
 	fs::create_directories(eq_dir, ec);
 
-	const int eq_depth = std::max(1, std::min(cfg.formal_depth, 20));
+	const int eq_depth = std::max(1, cfg.formal_depth);
 	fs::path sby_file = eq_dir / "eq.sby";
 	{
 		std::ofstream sf(sby_file, std::ios::binary | std::ios::trunc);
@@ -1159,8 +1159,18 @@ void run_equivalence_check_on_survivor(const mutation_run_config &cfg,
 		// start in identical power-on state at step 0 (otherwise smtbmc assigns different
 		// arbitrary step-0 register values to gold vs. gate and fails even on identical modules).
 		sf << "setundef -init -zero\n";
-		sf << std::format("copy {} {}_gold\n", cfg.module_name, cfg.module_name);
+		// Save unmutated hierarchy, flatten gold BEFORE mutating so child submodule mutations
+		// only affect the gate copy (not a shallow-copied gold that shares child definitions!).
+		sf << "design -save pre_mut\n";
+		sf << std::format("hierarchy -top {}\n", cfg.module_name);
+		sf << "flatten\n";
+		sf << std::format("rename {} {}_gold\n", cfg.module_name, cfg.module_name);
+		sf << "design -stash gold_only\n";
+		sf << "design -load pre_mut\n";
 		sf << outcome.candidate.raw_command << "\n";
+		sf << std::format("hierarchy -top {}\n", cfg.module_name);
+		sf << "flatten\n";
+		sf << std::format("design -copy-from gold_only -as {}_gold {}_gold\n", cfg.module_name, cfg.module_name);
 		sf << std::format("miter -equiv -flatten -make_assert -make_outputs {}_gold {} miter\n",
 		                  cfg.module_name, cfg.module_name);
 		sf << "hierarchy -top miter\n";
@@ -1509,24 +1519,74 @@ std::string verilog_formal_mutator::rewrite_mutsel_port_to_plusargs(std::string_
 		return out;
 	}
 
-	// 1. Remove `ctrl_name` from `module <module_name>(..., <ctrl_name>);`
-	std::string mod_header = std::format("module {}(", module_name);
-	size_t hdr_pos = out.find(mod_header);
-	if (hdr_pos != std::string::npos) {
-		size_t close_paren = out.find(");", hdr_pos);
-		if (close_paren != std::string::npos) {
-			std::string ports = out.substr(hdr_pos + mod_header.size(), close_paren - (hdr_pos + mod_header.size()));
-			std::string comma_ctrl = std::format(", {}", ctrl_name);
-			std::string ctrl_comma = std::format("{}, ", ctrl_name);
-			if (size_t p = ports.find(comma_ctrl); p != std::string::npos) {
-				ports.erase(p, comma_ctrl.size());
-			} else if (size_t p2 = ports.find(ctrl_comma); p2 != std::string::npos) {
-				ports.erase(p2, ctrl_comma.size());
-			} else if (trim_sv_str(ports) == ctrl_name) {
-				ports.clear();
+	// 1. Locate `module [\\]<module_name>\s*(` and strip `ctrl_name` from its port list
+	//    whitespace-insensitively (handling multi-line wrapped port lists).
+	size_t hdr_pos = std::string::npos;
+	size_t open_paren = std::string::npos;
+	{
+		size_t scan = 0;
+		while (scan < out.size()) {
+			size_t mpos = out.find("module", scan);
+			if (mpos == std::string::npos) {
+				break;
 			}
-			out.replace(hdr_pos + mod_header.size(), close_paren - (hdr_pos + mod_header.size()), ports);
+			bool word_start = (mpos == 0 || (!std::isalnum(static_cast<unsigned char>(out[mpos - 1])) && out[mpos - 1] != '_'));
+			size_t p = mpos + 6;
+			if (!word_start || p >= out.size() || !std::isspace(static_cast<unsigned char>(out[p]))) {
+				scan = mpos + 6;
+				continue;
+			}
+			while (p < out.size() && std::isspace(static_cast<unsigned char>(out[p]))) {
+				++p;
+			}
+			if (p < out.size() && out[p] == '\\') {
+				++p;
+			}
+			if (out.compare(p, module_name.size(), module_name) == 0) {
+				size_t after_name = p + module_name.size();
+				size_t q = after_name;
+				while (q < out.size() && std::isspace(static_cast<unsigned char>(out[q]))) {
+					++q;
+				}
+				if (q < out.size() && out[q] == '(') {
+					hdr_pos = mpos;
+					open_paren = q;
+					break;
+				}
+			}
+			scan = mpos + 6;
 		}
+	}
+	if (hdr_pos == std::string::npos || open_paren == std::string::npos) {
+		// Target module not found in this file — do not fall back to index 0 and corrupt another module.
+		return out;
+	}
+
+	size_t close_paren = out.find(");", open_paren);
+	if (close_paren != std::string::npos) {
+		std::string_view ports_sv(out.data() + open_paren + 1, close_paren - (open_paren + 1));
+		std::vector<std::string> kept_ports;
+		size_t p = 0;
+		while (p < ports_sv.size()) {
+			size_t comma = ports_sv.find(',', p);
+			std::string_view item = (comma == std::string_view::npos) ? ports_sv.substr(p) : ports_sv.substr(p, comma - p);
+			std::string trimmed = trim_sv_str(item);
+			if (!trimmed.empty() && trimmed != ctrl_name) {
+				kept_ports.push_back(std::move(trimmed));
+			}
+			if (comma == std::string_view::npos) {
+				break;
+			}
+			p = comma + 1;
+		}
+		std::string rebuilt_ports;
+		for (size_t i = 0; i < kept_ports.size(); ++i) {
+			if (i > 0) {
+				rebuilt_ports += ", ";
+			}
+			rebuilt_ports += kept_ports[i];
+		}
+		out.replace(open_paren + 1, close_paren - (open_paren + 1), rebuilt_ports);
 	}
 
 	// 2. Replace `input [W-1:0] <ctrl_name>;` (+ optional `wire [W-1:0] <ctrl_name>;`) with internal plusargs reg
@@ -1541,7 +1601,7 @@ std::string verilog_formal_mutator::rewrite_mutsel_port_to_plusargs(std::string_
 	    "  end",
 	    range_str, ctrl_name, ctrl_name, ctrl_name);
 
-	size_t search_start = (hdr_pos != std::string::npos) ? hdr_pos : 0;
+	size_t search_start = hdr_pos;
 	size_t mod_end = out.find("endmodule", search_start);
 	size_t in_pos = out.find(input_decl, search_start);
 	if (in_pos != std::string::npos && (mod_end == std::string::npos || in_pos < mod_end)) {

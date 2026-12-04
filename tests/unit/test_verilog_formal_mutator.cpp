@@ -72,6 +72,23 @@ static void test_rewrite_mutsel_port_to_plusargs()
 	assert(patched.find("wire [15:0] mutsel;") == std::string::npos);
 	assert(patched.find("reg [15:0] mutsel;") != std::string::npos);
 	assert(patched.find("$value$plusargs(\"MUTSEL=%d\", mutsel)") != std::string::npos);
+
+	// Multi-line wrapped port list (e.g. ",\n  mutsel") must still strip `mutsel` cleanly
+	const std::string wrapped =
+	    "module wide_mod(a, b,\n"
+	    "  mutsel);\n"
+	    "  input [15:0] mutsel;\n"
+	    "  wire [15:0] mutsel;\n"
+	    "endmodule\n";
+	std::string wrapped_patched =
+	    verilog::verilog_formal_mutator::rewrite_mutsel_port_to_plusargs(wrapped, "wide_mod", "mutsel", 16);
+	assert(wrapped_patched.find("module wide_mod(a, b);") != std::string::npos);
+	assert(wrapped_patched.find("input [15:0] mutsel;") == std::string::npos);
+
+	// Non-matching module name must NOT fall back to index 0 and corrupt an unrelated module
+	std::string untouched =
+	    verilog::verilog_formal_mutator::rewrite_mutsel_port_to_plusargs(sample, "nonexistent_mod", "mutsel", 16);
+	assert(untouched.find("input [15:0] mutsel;") != std::string::npos);
 }
 
 static void test_normalize_sim_stdout()
