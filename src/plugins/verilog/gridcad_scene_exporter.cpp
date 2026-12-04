@@ -989,10 +989,35 @@ bool gridcad_scene_exporter::export_module_to_file(const fs::path &project_root,
 		read_files = rtl_files;
 	}
 
+	if (!fpga_project_settings::is_valid_verilog_identifier(top_mod)) {
+		out_error = std::format("Invalid Verilog module identifier '{}'", top_mod);
+		return false;
+	}
+
 	std::string read_cmds;
 	for (const auto &rf : read_files) {
-		read_cmds += std::format("read_verilog -sv \"{}\"\n", rf);
+		std::string quoted_rf;
+		std::string qerr;
+		if (!fpga_project_settings::quote_yosys_path(rf, quoted_rf, qerr)) {
+			out_error = std::format("Invalid RTL path for Yosys: {}", qerr);
+			return false;
+		}
+		read_cmds += std::format("read_verilog -sv {}\n", quoted_rf);
 	}
+
+	std::string quoted_map;
+	std::string quoted_lib;
+	std::string quoted_json;
+	std::string qerr;
+	if (!fpga_project_settings::quote_yosys_path(map_path.string(), quoted_map, qerr) ||
+	    !fpga_project_settings::quote_yosys_path(lib_path.string(), quoted_lib, qerr) ||
+	    !fpga_project_settings::quote_yosys_path(yosys_json_path.string(), quoted_json, qerr)) {
+		out_error = std::format("Invalid temporary path for Yosys script: {}", qerr);
+		return false;
+	}
+
+	fs::remove(yosys_json_path, ec);
+	ec.clear();
 
 	fs::path ys_path = work_dir / "export.ys";
 	{
@@ -1000,22 +1025,22 @@ bool gridcad_scene_exporter::export_module_to_file(const fs::path &project_root,
 		yf << read_cmds
 		   << std::format("hierarchy -check -top {}\n", top_mod)
 		   << "proc\nopt\nmemory_collect\n"
-		   << std::format("techmap -map \"{}\"\n", map_path.string())
-		   << std::format("read_verilog -lib \"{}\"\n", map_path.string())
+		   << std::format("techmap -map {}\n", quoted_map)
+		   << std::format("read_verilog -lib {}\n", quoted_map)
 		   << "techmap\n"
-		   << std::format("dfflibmap -liberty \"{}\"\n", lib_path.string())
+		   << std::format("dfflibmap -liberty {}\n", quoted_lib)
 		   << "abc -lut 8\n"
 		   << "opt_clean\n"
-		   << std::format("write_json \"{}\"\n", yosys_json_path.string());
+		   << std::format("write_json {}\n", quoted_json);
 	}
 
 	std::string yosys_cmd = std::format("cd {} && yosys -q -s {}",
 					    fs_utils::escape_shell_arg(root_path.string()),
 					    fs_utils::escape_shell_arg(ys_path.string()));
-	int yrc = 0;
-	std::string yosys_out = fs_utils::execute_command_sync(yosys_cmd, yrc);
-	if (yrc != 0 || !fs::exists(yosys_json_path, ec)) {
-		out_error = std::format("Yosys gridcad export failed (exit {}):\n{}", yrc, yosys_out);
+	std::string yosys_out = fs_utils::execute_command_sync(yosys_cmd, /*timeout_seconds=*/120);
+	const bool yosys_ok = (yosys_out.find("Process exited with code 0") != std::string::npos);
+	if (!yosys_ok || !fs::exists(yosys_json_path, ec)) {
+		out_error = std::format("Yosys gridcad export failed:\n{}", yosys_out);
 		return false;
 	}
 
