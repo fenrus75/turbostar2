@@ -1781,9 +1781,25 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 			    skipped_unverified_mods.size(), skipped_list, args_.level);
 		}
 
-		out_ok = true;
-		out_summary = std::format("Formal {} complete ({} module(s))", args_.mode, reports.size());
-		set_success(ctx, out_summary);
+		size_t error_reports = 0;
+		for (const auto &r : reports) {
+			if (!r.error_message.empty()) {
+				error_reports++;
+			}
+		}
+		if (handle.is_cancelled()) {
+			out_ok = false;
+			out_summary = std::format("Formal {} cancelled ({} module(s) completed)", args_.mode, reports.size());
+			set_failure(ctx, out_summary);
+		} else if (!reports.empty() && error_reports == reports.size()) {
+			out_ok = false;
+			out_summary = std::format("Formal {} failed on all {} module(s)", args_.mode, reports.size());
+			set_failure(ctx, out_summary);
+		} else {
+			out_ok = true;
+			out_summary = std::format("Formal {} complete ({} module(s))", args_.mode, reports.size());
+			set_success(ctx, out_summary);
+		}
 		return inline_out.str();
 	}
 
@@ -2468,7 +2484,11 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 		}
 	}
 
-	if (fail_tasks > 0) {
+	if (handle.is_cancelled()) {
+		out_ok = false;
+		out_summary = std::format("Formal verification cancelled ({} passed, {} failed)", pass_tasks, fail_tasks);
+		set_failure(ctx, out_summary);
+	} else if (fail_tasks > 0) {
 		out_ok = false;
 		out_summary = std::format("{} of {} formal task(s) failed", fail_tasks, pass_tasks + fail_tasks);
 		set_failure(ctx, out_summary);
