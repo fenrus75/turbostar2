@@ -105,7 +105,8 @@ class vcd_parser
 		std::string &out_error,
 		bool collapse_idle = false,
 		char default_radix = 'x',
-		std::string_view initial_preferred_scope = ""
+		std::string_view initial_preferred_scope = "",
+		bool use_qualifiers = true
 	) const;
 
 	// Fast O(1)-amortized check for whether a signal ever changes value during the simulation

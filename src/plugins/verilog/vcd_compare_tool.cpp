@@ -68,11 +68,11 @@ std::string vcd_compare_tool::execute(agentlib::tool_context &ctx)
 	}
 
 	// Filter and build candidate signal lists from both parsers
-	auto get_filtered_signals = [this](const verilog::vcd_parser &parser) -> std::set<std::string> {
+	auto get_filtered_signals = [this, &clock_name](const verilog::vcd_parser &parser) -> std::set<std::string> {
 		std::set<std::string> out;
 		for (const auto &sig : parser.get_signals()) {
-			// Skip clock signal itself from data comparison
-			if (sig.full_name == args_.clock_signal) {
+			// Skip clock signal (explicit or auto-detected) from data comparison
+			if (sig.full_name == clock_name) {
 				continue;
 			}
 
@@ -185,7 +185,10 @@ std::string vcd_compare_tool::execute(agentlib::tool_context &ctx)
 		args_.end_time,
 		0,
 		sample_err_a,
-		false
+		false,
+		'x',
+		"",
+		args_.use_qualifiers
 	);
 	if (!sample_err_a.empty()) {
 		set_failure(ctx, sample_err_a);
@@ -203,7 +206,10 @@ std::string vcd_compare_tool::execute(agentlib::tool_context &ctx)
 		args_.end_time,
 		0,
 		sample_err_b,
-		false
+		false,
+		'x',
+		"",
+		args_.use_qualifiers
 	);
 	if (!sample_err_b.empty()) {
 		set_failure(ctx, sample_err_b);

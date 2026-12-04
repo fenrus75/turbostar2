@@ -642,7 +642,8 @@ std::vector<vcd_sample_point> vcd_parser::sample_wave(
 	std::string &out_error,
 	bool collapse_idle,
 	char default_radix,
-	std::string_view initial_preferred_scope
+	std::string_view initial_preferred_scope,
+	bool use_qualifiers
 ) const
 {
 	const vcd_signal *clk_sig = find_signal(clock_signal);
@@ -693,9 +694,11 @@ std::vector<vcd_sample_point> vcd_parser::sample_wave(
 		desc.sig_trans = get_transitions(desc.signal->id_code);
 
 		// Check if signal has a qualifier bound in vcd_label_manager
-		auto [qual_name, active_low] = verilog::vcd_label_manager::get_instance().find_qualifier(
-			file_path_, desc.signal->full_name
-		);
+		auto [qual_name, active_low] = use_qualifiers
+			? verilog::vcd_label_manager::get_instance().find_qualifier(
+				file_path_, desc.signal->full_name
+			)
+			: std::pair<std::string, bool>{"", false};
 		if (!qual_name.empty()) {
 			desc.qualifier_signal = find_signal(qual_name, desc.signal->scope);
 			desc.qualifier_active_low = active_low;
