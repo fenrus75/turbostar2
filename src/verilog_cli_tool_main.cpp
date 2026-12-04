@@ -1,6 +1,7 @@
 #include "plugins/verilog/netlist_graph_analyzer.h"
 #include "plugins/verilog/nextpnr_timing_analyzer.h"
 #include "plugins/verilog/verilog_module_scanner.h"
+#include "plugins/verilog/verilog_sim_build_cache.h"
 #include "plugins/verilog/fpga_project_settings.h"
 #include "plugins/verilog/verilog_project_settings_validator.h"
 #include "plugins/verilog/verilog_project_map_validator.h"
@@ -861,6 +862,15 @@ int main(int argc, char **argv)
 		verilog::register_all_verilog_tools();
 
 		agentlib::mcp_stdio_server server;
+		// Shut down background tasks and AOT sim build workers BEFORE `server` (and its VFS) is destroyed,
+		// even if run_stdio_loop() exits early or throws.
+		struct scoped_mcp_shutdown {
+			~scoped_mcp_shutdown()
+			{
+				agentlib::background_task_manager::get_instance().shutdown();
+				verilog::verilog_sim_build_cache::get_instance().shutdown();
+			}
+		} mcp_shutdown_guard;
 		server.set_server_info("turbostar-verilog", "0.1.0");
 		server.set_instructions(verilog::get_verilog_mcp_instructions());
 		server.set_resources({
@@ -908,7 +918,6 @@ int main(int argc, char **argv)
 		}
 
 		const int rc = server.run_stdio_loop();
-		agentlib::background_task_manager::get_instance().shutdown();
 		return rc;
 	}
 
@@ -1329,6 +1338,8 @@ int main(int argc, char **argv)
 		nlohmann::json j = nlohmann::json::object();
 		if (!vtrace_sig.empty()) j["signal"] = vtrace_sig;
 		if (!vtrace_netlist.empty()) j["netlist"] = vtrace_netlist;
+		if (!vtrace_vcd.empty()) j["vcd"] = vtrace_vcd;
+		if (!vtrace_top.empty()) j["top_module"] = vtrace_top;
 		return run_validator_tool<tools::vcd_signal_to_code_validator>(j, cwd_str, framed_tables);
 	}
 
@@ -1406,15 +1417,20 @@ int main(int argc, char **argv)
 	if (untrusted_target.empty()) {
 		if (has_cfg && cfg.target == "ice40") {
 			untrusted_target = "iCE40";
+		} else if (has_cfg && cfg.target == "ecp5") {
+			untrusted_target = "ECP5";
 		} else {
 			untrusted_target = "Generic LUT4";
 		}
 	}
 
 	std::string safe_target = untrusted_target;
-	if (safe_target != "Generic LUT4" && safe_target != "Generic LUT6" &&
-	    safe_target != "iCE40" && safe_target != "Generic Gates") {
-		std::cerr << std::format("Error: Unsupported target '{}'. Allowed: 'Generic LUT4', 'Generic LUT6', 'iCE40', 'Generic Gates'\n",
+	if (safe_target == "ice40") safe_target = "iCE40";
+	if (safe_target == "ecp5") safe_target = "ECP5";
+	if (!mode_pnr &&
+	    safe_target != "Generic LUT4" && safe_target != "Generic LUT6" &&
+	    safe_target != "iCE40" && safe_target != "ECP5" && safe_target != "Generic Gates") {
+		std::cerr << std::format("Error: Unsupported target '{}'. Allowed: 'Generic LUT4', 'Generic LUT6', 'iCE40', 'ECP5', 'Generic Gates'\n",
 		                         safe_target);
 		return 1;
 	}
@@ -1521,8 +1537,18 @@ int main(int argc, char **argv)
 		} else if (!safe_file.empty()) {
 			scan_root = fs::path(safe_file).parent_path();
 			std::string fname = scan_root.filename().string();
+			fs::path canon_cwd = fs::weakly_canonical(fs::path(cwd_str), ec);
+			fs::path canon_scan = fs::weakly_canonical(scan_root, ec);
+			ec.clear();
+			const bool parent_has_project_marker = scan_root.has_parent_path() && (
+			    fs::exists(scan_root.parent_path() / "turbostar.json", ec) ||
+			    fs::exists(scan_root.parent_path() / "project.json", ec) ||
+			    fs::exists(scan_root.parent_path() / ".git", ec));
+			ec.clear();
+			const bool strictly_in_cwd = fs_utils::is_path_within_root(canon_scan, canon_cwd) && canon_scan != canon_cwd;
 			if (scan_root.has_parent_path() && fname != "sv" && fname != "src" && fname != "rtl" &&
-			    (cfg.sv_path.empty() || fname != cfg.sv_path) && !fs::equivalent(scan_root, fs::path(cwd_str), ec)) {
+			    (cfg.sv_path.empty() || fname != cfg.sv_path) &&
+			    (strictly_in_cwd || parent_has_project_marker)) {
 				scan_root = scan_root.parent_path();
 			}
 		} else if (!cfg.sv_path.empty()) {
@@ -1584,8 +1610,18 @@ int main(int argc, char **argv)
 		if (!safe_file.empty() && !mode_update) {
 			fs::path scan_root = fs::path(safe_file).parent_path();
 			std::string fname = scan_root.filename().string();
+			fs::path canon_cwd = fs::weakly_canonical(fs::path(cwd_str), ec);
+			fs::path canon_scan = fs::weakly_canonical(scan_root, ec);
+			ec.clear();
+			const bool parent_has_project_marker = scan_root.has_parent_path() && (
+			    fs::exists(scan_root.parent_path() / "turbostar.json", ec) ||
+			    fs::exists(scan_root.parent_path() / "project.json", ec) ||
+			    fs::exists(scan_root.parent_path() / ".git", ec));
+			ec.clear();
+			const bool strictly_in_cwd = fs_utils::is_path_within_root(canon_scan, canon_cwd) && canon_scan != canon_cwd;
 			if (scan_root.has_parent_path() && fname != "sv" && fname != "src" && fname != "rtl" &&
-			    (cfg.sv_path.empty() || fname != cfg.sv_path) && !fs::equivalent(scan_root, fs::path(cwd_str), ec)) {
+			    (cfg.sv_path.empty() || fname != cfg.sv_path) &&
+			    (strictly_in_cwd || parent_has_project_marker)) {
 				scan_root = scan_root.parent_path();
 			}
 			sv_files = verilog::verilog_module_scanner::find_synthesizable_files(scan_root);
