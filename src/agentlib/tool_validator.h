@@ -62,6 +62,11 @@ namespace agentlib
 | verilog_simulate_validator   | src/plugins/verilog/verilog_simulate_validator.h             |
 | verilog_configure_testbench_validator | src/plugins/verilog/verilog_configure_testbench_validator.h |
 | verilog_compile_validator    | src/plugins/verilog/verilog_compile_validator.h              |
+| vcd_compare_validator        | src/plugins/verilog/vcd_compare_validator.h                  |
+| verilog_project_settings_validator | src/plugins/verilog/verilog_project_settings_validator.h |
+| verilog_project_map_validator | src/plugins/verilog/verilog_project_map_validator.h         |
+| verilog_pnr_timing_validator | src/plugins/verilog/verilog_pnr_timing_validator.h           |
+| verilog_formal_validator     | src/plugins/verilog/verilog_formal_validator.h               |
 | manage_task_validator        | src/tools/manage_task/manage_task.h                         |
 */
 
