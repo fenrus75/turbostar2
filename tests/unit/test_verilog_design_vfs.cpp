@@ -1,5 +1,6 @@
 // Tested source file: src/plugins/verilog/verilog_design_vfs.cpp
 #include "plugins/verilog/verilog_design_vfs.h"
+#include "fs_utils.h"
 
 #include <cassert>
 #include <chrono>
@@ -332,6 +333,45 @@ static void test_system_verilog_agents_md()
 	assert(fcomb->get()->view().find("formal: depth=1") != std::string_view::npos);
 }
 
+static void test_design_vfs_honors_override_project_dir()
+{
+	verilog::verilog_design_vfs::register_vfs_subtree();
+
+	fs::path tmp_proj = fs::temp_directory_path() / "turbostar_test_design_vfs_override_proj";
+	std::error_code ec;
+	fs::remove_all(tmp_proj, ec);
+	fs::create_directories(tmp_proj / "src", ec);
+
+	const fs::path sv_path = tmp_proj / "src" / "override_fsm.sv";
+	{
+		std::ofstream ofs(sv_path, std::ios::binary | std::ios::trunc);
+		ofs << "module override_fsm(input logic clk, input logic rst, input logic go, output logic busy);\n"
+		    << "  typedef enum logic [0:0] { S_IDLE = 1'b0, S_RUN = 1'b1 } state_t;\n"
+		    << "  state_t state, next_state;\n"
+		    << "  always_ff @(posedge clk) state <= rst ? S_IDLE : next_state;\n"
+		    << "  always_comb begin\n"
+		    << "    next_state = state;\n"
+		    << "    case (state)\n"
+		    << "      S_IDLE: if (go) next_state = S_RUN;\n"
+		    << "      S_RUN: next_state = S_IDLE;\n"
+		    << "    endcase\n"
+		    << "  end\n"
+		    << "  assign busy = (state == S_RUN);\n"
+		    << "endmodule\n";
+	}
+
+	std::string prev_override = fs_utils::get_project_dir();
+	fs_utils::set_override_project_dir(tmp_proj.string());
+
+	turbostar::system_vfs_provider provider;
+	auto handle = provider.read_file("system://verilog/design/src/override_fsm.mermaid.template");
+	fs_utils::set_override_project_dir(prev_override);
+	fs::remove_all(tmp_proj, ec);
+
+	assert(handle.has_value());
+	assert(handle->get()->view().find("S_IDLE") != std::string_view::npos);
+}
+
 int main()
 {
 	test_watchdog::setup_watchdog();
@@ -341,6 +381,7 @@ int main()
 	test_extract_fsm_mermaid_real_sequencer();
 	test_stale_sidecar_warning_and_age();
 	test_system_verilog_agents_md();
+	test_design_vfs_honors_override_project_dir();
 
 	std::cout << "test_verilog_design_vfs passed!" << std::endl;
 	return 0;

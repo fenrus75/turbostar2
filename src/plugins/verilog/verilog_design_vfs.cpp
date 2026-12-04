@@ -93,6 +93,10 @@ fs::path design_disk_root()
 
 fs::path current_project_root()
 {
+	std::string proj_dir = fs_utils::get_project_dir();
+	if (!proj_dir.empty() && proj_dir != ".") {
+		return fs::path(proj_dir);
+	}
 	std::error_code ec;
 	fs::path cwd = fs::current_path(ec);
 	return ec ? fs::path(".") : cwd;
