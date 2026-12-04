@@ -99,7 +99,10 @@ testsuite_verdict classify_testsuite_output(std::string_view sim_out, bool timed
 	}
 	cleaned.append(rem);
 
-	if (ctre::search<R"(\b(?:fail|failed|failure|failures|mismatch|mismatches|error|errors|fatal)\b)">(cleaned)) {
+	// Require structured failure/error indicators rather than bare words like "error" in log messages
+	// (e.g. "Testing bus error irq..."). Matches %Error/%Fatal, ERROR:/FAIL:/FAILED:/FAILURE:,
+	// non-zero failure/error counts ("3 errors", "1 failed"), mismatch, fatal, or standalone FAIL/FAILED tokens.
+	if (ctre::search<R"((?:%error|%fatal|\b(?:error|errors|fail|failed|failure|failures)\s*[:!(\[]|\b[1-9]\d*\s+(?:fail\w*|error\w*|mismatch\w*)\b|\b(?:failed|failure|failures|mismatch|mismatches|fatal)\b|(?:^|\n)\s*(?:fail|error)\b))">(cleaned)) {
 		return testsuite_verdict::failed;
 	}
 
@@ -342,11 +345,30 @@ gate_synth_artifacts synthesize_gate_netlist_for_toggles(
 	std::string abc_pass = use_std_gates ? "abc -g AND,OR,XOR,MUX" : "abc -lut 4";
 
 	// Build source file list for Yosys (inside -p script, which is shell-escaped as a whole;
-	// read_slang takes unquoted paths inside -p)
+	if (!verilog::fpga_project_settings::is_valid_verilog_identifier(dut_mod)) {
+		art.error = std::format("Invalid Verilog module identifier '{}' for gate-level synthesis.", dut_mod);
+		return art;
+	}
+
 	std::string src_args;
 	for (const auto &f : rtl_files) {
+		std::string quoted_f;
+		std::string qerr;
+		if (!verilog::fpga_project_settings::quote_yosys_path(f, quoted_f, qerr)) {
+			art.error = std::format("Invalid RTL path for Yosys gate-level synthesis: {}", qerr);
+			return art;
+		}
 		if (!src_args.empty()) src_args += " ";
-		src_args += f;
+		src_args += quoted_f;
+	}
+
+	std::string quoted_synth_json;
+	std::string quoted_netlist_v;
+	std::string qerr;
+	if (!verilog::fpga_project_settings::quote_yosys_path(art.synth_json.string(), quoted_synth_json, qerr) ||
+	    !verilog::fpga_project_settings::quote_yosys_path(art.netlist_v.string(), quoted_netlist_v, qerr)) {
+		art.error = std::format("Invalid output path for Yosys gate-level synthesis: {}", qerr);
+		return art;
 	}
 
 	// Probe whether yosys slang plugin is installed (preferred for SystemVerilog)
@@ -368,8 +390,8 @@ gate_synth_artifacts synthesize_gate_netlist_for_toggles(
 	    read_pass,
 	    dut_mod,
 	    abc_pass,
-	    art.synth_json.string(),
-	    art.netlist_v.string());
+	    quoted_synth_json,
+	    quoted_netlist_v);
 
 	std::string y_cmd = std::format("cd {} && {} -q -p {} 2>&1",
 	                                fs_utils::escape_shell_arg(root_path.string()),
@@ -562,7 +584,7 @@ tb_run_outcome run_compiled_testbench(
 	agentlib::tool_context &ctx,
 	const fs::path &root_path,
 	const std::string &project_root,
-	const std::vector<std::string> &rtl_files,
+	const std::vector<std::string> &/*rtl_files*/,
 	const tb_run_plan &plan,
 	const tb_compile_result &compiled,
 	int timeout_sec,
@@ -728,8 +750,9 @@ tb_run_outcome run_compiled_testbench(
 		}
 		ss << std::format("- **Tested Module(s)**: {} (level: `{}`)\n", mods_str, plan.level);
 	}
+	const size_t compiled_rtl_count = compiled.all_sources.size() > 1 ? (compiled.all_sources.size() - 1) : 0;
 	ss << std::format("- **RTL Files Compiled**: {} synthesizable file(s) + testbench `{}`\n",
-	                  rtl_files.size(), plan.display_tb);
+	                  compiled_rtl_count, plan.display_tb);
 	if (!staged_files.empty()) {
 		std::string staged_list;
 		for (size_t i = 0; i < staged_files.size(); ++i) {
@@ -1724,9 +1747,11 @@ std::string verilog_simulate_tool::execute_with_handle(agentlib::tool_context &c
 
 	if (outcomes.size() == 1 && args_.requested_module.empty() && !args_.summary_only) {
 		const auto &single = outcomes.front();
-		if (single.compile_failed || single.timed_out) {
+		if (single.compile_failed || single.timed_out || single.suite_failed || single.has_fatal) {
 			out_ok = false;
-			out_summary = single.compile_failed ? "Verilator compilation failed" : "Simulation timed out";
+			out_summary = single.compile_failed ? "Verilator compilation failed"
+			            : single.timed_out      ? "Simulation timed out"
+			                                    : "Simulation failed";
 			set_failure(ctx, out_summary);
 		} else {
 			out_ok = true;
