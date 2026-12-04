@@ -160,8 +160,12 @@ static void test_immediate_binary_invalidation_on_edit()
 	verilog::fpga_project_settings::set_cli_mode(false);
 	cache.record_simulation_session(tmp.string(), false, true);
 
-	// File modification notification must immediately delete the outdated executable and signature
+	// File modification notification must asynchronously delete the outdated executable and signature
+	// on the background worker thread without blocking the caller thread.
 	cache.on_file_changed(alu.string());
+	for (int i = 0; i < 200 && (fs::exists(sim_bin) || fs::exists(mdir / ".turbostar_build.sig")); ++i) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	}
 	assert(!fs::exists(sim_bin));
 	assert(!fs::exists(mdir / ".turbostar_build.sig"));
 

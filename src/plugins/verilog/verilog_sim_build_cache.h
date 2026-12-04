@@ -4,6 +4,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -109,7 +110,8 @@ class verilog_sim_build_cache
 	void release_eda_permit() noexcept;
 
 	// Compiles via Verilator, returns immediately on cache hit, or joins an identical in-flight build.
-	sim_compile_result compile_or_join(const sim_compile_request &req);
+	// Optional is_cancelled callback aborts active Verilator/g++ compilation promptly on task cancellation.
+	sim_compile_result compile_or_join(const sim_compile_request &req, std::function<bool()> is_cancelled = {});
 
 	// Layer 2 AOT pre-compiler controls
 	void record_simulation_session(std::string_view project_root, bool enable_coverage, bool include_formal);
@@ -175,10 +177,12 @@ class verilog_sim_build_cache
 	bool aot_enable_coverage_{false};
 	bool aot_include_formal_{true};
 	std::set<std::string> pending_files_;
+	std::vector<std::pair<std::string, std::string>> pending_invalidations_;
 	bool has_pending_work_{false};
 	std::chrono::steady_clock::time_point debounce_deadline_{};
 	uint64_t edit_generation_{0};
 	std::atomic<int> active_simulate_calls_{0};
+	std::atomic<bool> shutdown_requested_{false};
 	std::jthread worker_thread_;
 
 	/*

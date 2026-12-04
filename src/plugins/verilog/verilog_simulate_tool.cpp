@@ -496,7 +496,8 @@ tb_compile_result compile_single_testbench(
 	size_t plan_idx,
 	size_t build_jobs,
 	bool enable_coverage,
-	const std::vector<std::string> &always_include_files = {})
+	const std::vector<std::string> &always_include_files = {},
+	std::function<bool()> is_cancelled = {})
 {
 	tb_compile_result res;
 
@@ -546,7 +547,7 @@ tb_compile_result compile_single_testbench(
 	req.build_jobs = build_jobs;
 
 	// 3. Reuse cached binary, join an identical in-flight AOT pre-compile, or compile fresh
-	verilog::sim_compile_result cached = verilog::verilog_sim_build_cache::get_instance().compile_or_join(req);
+	verilog::sim_compile_result cached = verilog::verilog_sim_build_cache::get_instance().compile_or_join(req, std::move(is_cancelled));
 	res.all_sources = std::move(cached.all_sources);
 	res.mdir = std::move(cached.mdir);
 	res.sim_bin = std::move(cached.sim_bin);
@@ -1567,7 +1568,8 @@ std::string verilog_simulate_tool::execute_with_handle(agentlib::tool_context &c
 			handle.set_progress(static_cast<int64_t>(i), static_cast<int64_t>(plans.size()),
 			                    std::format("Compiling {}", plans[i].display_tb));
 			compiled_plans[i] = compile_single_testbench(
-				root_path, project_root, effective_rtl_files, effective_formal_files, plans[i], single_override_top, i, build_jobs, instrument_verilator, gate_art.always_include_files);
+				root_path, project_root, effective_rtl_files, effective_formal_files, plans[i], single_override_top, i, build_jobs, instrument_verilator, gate_art.always_include_files,
+				[&handle]() { return handle.is_cancelled(); });
 			handle.set_progress(static_cast<int64_t>(i + 1), static_cast<int64_t>(plans.size()),
 			                    std::format("Compiled {}", plans[i].display_tb));
 		}
@@ -1583,7 +1585,8 @@ std::string verilog_simulate_tool::execute_with_handle(agentlib::tool_context &c
 						break;
 					}
 					compiled_plans[idx] = compile_single_testbench(
-						root_path, project_root, effective_rtl_files, effective_formal_files, plans[idx], single_override_top, idx, build_jobs, instrument_verilator, gate_art.always_include_files);
+						root_path, project_root, effective_rtl_files, effective_formal_files, plans[idx], single_override_top, idx, build_jobs, instrument_verilator, gate_art.always_include_files,
+						[&handle]() { return handle.is_cancelled(); });
 					size_t done = compiled_done.fetch_add(1, std::memory_order_relaxed) + 1;
 					handle.set_progress(static_cast<int64_t>(done), static_cast<int64_t>(plans.size()),
 					                    std::format("Compiled {}", plans[idx].display_tb));

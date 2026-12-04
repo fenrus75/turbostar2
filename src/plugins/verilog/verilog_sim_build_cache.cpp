@@ -425,7 +425,8 @@ void verilog_sim_build_cache::release_eda_permit() noexcept
 	eda_permit_cv_.notify_one();
 }
 
-sim_compile_result verilog_sim_build_cache::compile_or_join(const sim_compile_request &req)
+sim_compile_result verilog_sim_build_cache::compile_or_join(const sim_compile_request &req,
+                                                            std::function<bool()> is_cancelled)
 {
 	std::error_code ec;
 	std::string expected_sig = compute_build_signature(req.all_sources, req.top_mod, req.enable_coverage, req.has_formal);
@@ -523,7 +524,10 @@ sim_compile_result verilog_sim_build_cache::compile_or_join(const sim_compile_re
 	std::string compile_out;
 	{
 		scoped_eda_permit permit(*this);
-		compile_out = fs_utils::execute_command_sync(compile_cmd, 600);
+		compile_out = fs_utils::execute_command_sync(compile_cmd, 600, [this, &is_cancelled]() {
+			return shutdown_requested_.load(std::memory_order_relaxed) ||
+			       (is_cancelled && is_cancelled());
+		});
 	}
 	if (!fs::exists(req.sim_bin, ec)) {
 		res.compile_failed = true;
@@ -560,6 +564,7 @@ void verilog_sim_build_cache::record_simulation_session(std::string_view project
 	std::string root_str = ec ? std::string(project_root) : canon_root.string();
 
 	std::lock_guard<std::mutex> lk(aot_mutex_);
+	shutdown_requested_.store(false, std::memory_order_relaxed);
 	session_active_ = true;
 	aot_project_root_ = std::move(root_str);
 	aot_enable_coverage_ = enable_coverage;
@@ -594,35 +599,33 @@ void verilog_sim_build_cache::on_file_changed(std::string_view filepath)
 	fs::path canon_file = fs::weakly_canonical(filepath, ec);
 	std::string file_str = ec ? std::string(filepath) : canon_file.string();
 
-	std::string root_copy;
 	{
 		std::lock_guard<std::mutex> lk(aot_mutex_);
 		if (!session_active_ || aot_project_root_.empty()) {
 			return;
 		}
-		if (!file_str.starts_with(aot_project_root_)) {
+		if (!fs_utils::is_path_within_root(canon_file, fs::path(aot_project_root_))) {
 			return;
 		}
-		root_copy = aot_project_root_;
 		pending_files_.insert(file_str);
+		pending_invalidations_.emplace_back(aot_project_root_, file_str);
 		has_pending_work_ = true;
 		++edit_generation_;
 		debounce_deadline_ = std::chrono::steady_clock::now() + kDebounceDelay;
 	}
-	// Fail-safe: immediately delete stale V<top> executables and .turbostar_build.sig
-	// for any testbench affected by this edit so a stale binary can never be executed.
-	invalidate_affected_binaries(root_copy, file_str);
 	worker_cv_.notify_one();
 }
 
 void verilog_sim_build_cache::shutdown()
 {
+	shutdown_requested_.store(true, std::memory_order_relaxed);
 	std::jthread to_join;
 	{
 		std::lock_guard<std::mutex> lk(aot_mutex_);
 		session_active_ = false;
 		has_pending_work_ = false;
 		pending_files_.clear();
+		pending_invalidations_.clear();
 		if (worker_started_) {
 			worker_thread_.request_stop();
 			to_join = std::move(worker_thread_);
@@ -655,23 +658,44 @@ void verilog_sim_build_cache::worker_loop(std::stop_token stoken)
 		bool include_formal = true;
 		uint64_t gen = 0;
 
+		std::vector<std::pair<std::string, std::string>> invalidations_to_run;
 		{
 			std::unique_lock<std::mutex> lk(aot_mutex_);
-			worker_cv_.wait(lk, stoken, [&]() { return has_pending_work_; });
+			worker_cv_.wait(lk, stoken, [&]() {
+				return has_pending_work_ || !pending_invalidations_.empty();
+			});
 			if (stoken.stop_requested()) {
 				break;
 			}
+			// Run binary invalidations off the UI/save thread immediately before debounce wait
+			if (!pending_invalidations_.empty()) {
+				invalidations_to_run = std::move(pending_invalidations_);
+				pending_invalidations_.clear();
+			}
+		}
+		if (!invalidations_to_run.empty()) {
+			for (const auto &[inv_root, inv_file] : invalidations_to_run) {
+				if (stoken.stop_requested()) {
+					break;
+				}
+				invalidate_affected_binaries(inv_root, inv_file);
+			}
+		}
+
+		{
+			std::unique_lock<std::mutex> lk(aot_mutex_);
 			// Wait until debounce window expires with no further edits
-			while (!stoken.stop_requested() && has_pending_work_) {
+			while (!stoken.stop_requested() && has_pending_work_ && pending_invalidations_.empty()) {
 				auto now = std::chrono::steady_clock::now();
 				if (now >= debounce_deadline_) {
 					break;
 				}
 				worker_cv_.wait_until(lk, stoken, debounce_deadline_, [&]() {
-					return !has_pending_work_ || std::chrono::steady_clock::now() >= debounce_deadline_;
+					return !has_pending_work_ || !pending_invalidations_.empty() ||
+					       std::chrono::steady_clock::now() >= debounce_deadline_;
 				});
 			}
-			if (stoken.stop_requested() || !has_pending_work_ || !session_active_) {
+			if (stoken.stop_requested() || !pending_invalidations_.empty() || !has_pending_work_ || !session_active_) {
 				continue;
 			}
 			project_root = aot_project_root_;
@@ -837,12 +861,16 @@ void verilog_sim_build_cache::run_aot_precompile_batch(const std::string &projec
 	// Determine which modules were modified by changed_files
 	std::set<std::string> changed_mods;
 	std::set<std::string> changed_canon;
+	bool pkg_or_header_changed = false;
 	for (const auto &cf : changed_files) {
 		fs::path cp = fs::weakly_canonical(cf, ec);
 		std::string cstr = ec ? cf : cp.string();
 		ec.clear();
 		changed_canon.insert(cstr);
 
+		if (is_package_or_header_file(cstr)) {
+			pkg_or_header_changed = true;
+		}
 		std::vector<std::string> single = {cstr};
 		auto mods = verilog_module_scanner::discover_modules_in_files(single);
 		for (const auto &m : mods) {
@@ -866,7 +894,7 @@ void verilog_sim_build_cache::run_aot_precompile_batch(const std::string &projec
 			continue;
 		}
 		bool direct_hit = changed_canon.contains(tb_abs.string());
-		bool transitive_hit = false;
+		bool transitive_hit = pkg_or_header_changed;
 		if (!direct_hit && !changed_mods.empty()) {
 			for (const auto &m : entry.modules) {
 				if (changed_mods.contains(m)) {
@@ -935,7 +963,7 @@ void verilog_sim_build_cache::run_aot_precompile_batch(const std::string &projec
 		req.sim_bin = req.mdir / std::format("V{}", req.top_mod);
 		req.build_jobs = half_cores;
 
-		(void)compile_or_join(req);
+		(void)compile_or_join(req, [&stoken]() { return stoken.stop_requested(); });
 	}
 }
 
