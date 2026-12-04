@@ -4,6 +4,7 @@
 #include <ctre.hpp>
 #include "agentlib/tool_registry.h"
 #include "fs_utils.h"
+#include "plugins/verilog/fpga_project_settings.h"
 
 namespace tools
 {
@@ -121,8 +122,8 @@ bool verilog_formal_validator::validate_args_impl(const nlohmann::json &untruste
 	if (untrusted_args.contains("module") && untrusted_args["module"].is_string()) {
 		std::string untrusted_mod = untrusted_args["module"].get<std::string>();
 		if (!untrusted_mod.empty()) {
-			if (!fs_utils::is_safe_for_ui(untrusted_mod)) {
-				out_error = "Invalid characters in 'module' parameter";
+			if (!verilog::fpga_project_settings::is_valid_verilog_identifier(untrusted_mod)) {
+				out_error = "Invalid 'module' parameter: must be a valid Verilog identifier";
 				return false;
 			}
 			args_.requested_module = untrusted_mod;

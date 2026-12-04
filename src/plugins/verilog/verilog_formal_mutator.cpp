@@ -18,6 +18,7 @@
 
 #include "fs_utils.h"
 #include "mapped_file.h"
+#include "plugins/verilog/fpga_project_settings.h"
 #include "plugins/verilog/verilog_module_scanner.h"
 
 namespace fs = std::filesystem;
@@ -238,13 +239,22 @@ std::map<std::string, std::string> stage_files_by_basename(std::span<const std::
 	fs::create_directories(stage_dir, ec);
 	std::map<std::string, std::string> base_to_rel;
 	out_file_args.clear();
+	std::set<std::string> seen_canon;
+	size_t collision_idx = 0;
 	for (const auto &src : files) {
 		fs::path canon = fs::weakly_canonical(src, ec);
 		if (ec) {
 			canon = fs::path(src);
 			ec.clear();
 		}
+		if (!seen_canon.insert(canon.string()).second) {
+			continue; // Skip duplicate identical source file
+		}
 		std::string base = canon.filename().string();
+		// Disambiguate distinct files sharing a basename (e.g. rtl/a/defs.sv vs rtl/b/defs.sv)
+		if (base_to_rel.contains(base)) {
+			base = std::format("{}_{}", ++collision_idx, base);
+		}
 		fs::path link_path = stage_dir / base;
 		if (!fs::exists(link_path, ec)) {
 			fs::create_symlink(canon, link_path, ec);
@@ -254,7 +264,7 @@ std::map<std::string, std::string> stage_files_by_basename(std::span<const std::
 			}
 			ec.clear();
 		}
-		out_file_args += " " + base;
+		out_file_args += " \"" + base + "\"";
 
 		std::string rel_str = canon.string();
 		if (!project_root.empty()) {
@@ -368,7 +378,8 @@ std::vector<mutation_candidate> generate_mutations(const mutation_run_config &cf
 		}
 		sf << "select -del *_props*\n";
 		for (const auto &sub : cfg.skip_submodules) {
-			if (!sub.empty() && sub != cfg.module_name) {
+			if (!sub.empty() && sub != cfg.module_name &&
+			    fpga_project_settings::is_valid_verilog_identifier(sub)) {
 				sf << std::format("select -del {}\n", sub);
 				sf << std::format("select -del {}$*\n", sub);
 			}

@@ -11,6 +11,7 @@
 #include "plugins/verilog/vcd_signal_qualifier_validator.h"
 #include "plugins/verilog/vcd_wave_validator.h"
 #include "plugins/verilog/verilog_compile_validator.h"
+#include "plugins/verilog/verilog_formal_validator.h"
 #include "plugins/verilog/verilog_logic_depth_validator.h"
 #include "plugins/verilog/verilog_module_scanner.h"
 #include "plugins/verilog/verilog_pnr_timing_validator.h"
@@ -388,6 +389,15 @@ void test_project_map_family_and_compile_settings_purity()
 	assert(settings_val.is_pure(nlohmann::json::object()));
 	assert(!settings_val.is_pure(nlohmann::json{{"action", "set"}}));
 	assert(!settings_val.is_pure(nlohmann::json{{"top_module", "cpu"}}));
+
+	// HIGH-13: verilog_formal must reject path traversal & Yosys injection in 'module'
+	agentlib::file_security_manager sec;
+	agentlib::tool_context ctx{.fs_security = sec};
+	tools::verilog_formal_validator formal_val;
+	std::string err;
+	assert(!formal_val.validate_args(nlohmann::json{{"module", "../../etc/passwd"}}, ctx, err));
+	assert(!formal_val.validate_args(nlohmann::json{{"module", "top; !touch /tmp/pwned #"}}, ctx, err));
+	assert(formal_val.validate_args(nlohmann::json{{"module", "alu_mod"}}, ctx, err));
 }
 
 } // namespace

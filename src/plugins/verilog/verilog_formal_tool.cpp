@@ -1843,10 +1843,7 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 		return {std::string(mode_str)};
 	};
 
-	fs::path base_tmp = (fs::weakly_canonical(root_path, ec) == fs::weakly_canonical(fs::current_path(ec), ec))
-		? fs::path(fs_utils::get_project_tmp_dir())
-		: (root_path / ".turbostar_tmp");
-	ec.clear();
+	fs::path base_tmp = fs::path(fs_utils::get_project_tmp_dir());
 	fs::path formal_work_root = fs::absolute(base_tmp / "sby_formal", ec);
 	fs::create_directories(formal_work_root, ec);
 
@@ -1857,11 +1854,19 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 		path_prefix += orig_path;
 	}
 
-	// Pre-create wave/ once before launching parallel module workers
+	// Only write counterexample VCDs into <project_root>/wave/ if write access is permitted
+	bool allow_wave_write = false;
 	{
-		fs::path wave_dir = root_path / "wave";
-		fs::create_directories(wave_dir, ec);
-		ec.clear();
+		std::string safe_wave_probe;
+		std::string wave_err;
+		allow_wave_write = ctx.fs_security.validate_access(
+			(root_path / "wave" / "formal_trace.vcd").string(),
+			agentlib::access_type::write, safe_wave_probe, wave_err);
+		if (allow_wave_write) {
+			fs::path wave_dir = root_path / "wave";
+			fs::create_directories(wave_dir, ec);
+			ec.clear();
+		}
 	}
 
 	auto verify_one_module = [&](size_t mi) -> sby_module_outcome {
@@ -2076,8 +2081,8 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 				cr.snippet = read_single_line_snippet(resolved, cr.line);
 				to.covers.push_back(std::move(cr));
 			} else if (auto vm = ctre::search<R"(Writing trace to VCD file:\s*(\S+))">(line)) {
-				// Copy counterexample VCD on bmc/prove failure into wave/ for vcd_wave inspection
-				if (matched_task != "cover" && to.counterexample_vcd_rel.empty()) {
+				// Copy counterexample VCD on bmc/prove failure into wave/ for vcd_wave inspection (when writable)
+				if (allow_wave_write && matched_task != "cover" && to.counterexample_vcd_rel.empty()) {
 					fs::path src_vcd = mod_work / std::format("{}_{}", mod, matched_task) / vm.get<1>().to_string();
 					if (fs::is_regular_file(src_vcd, lec)) {
 						fs::path wave_dir = root_path / "wave";
