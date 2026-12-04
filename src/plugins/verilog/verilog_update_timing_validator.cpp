@@ -39,7 +39,7 @@ nlohmann::json verilog_update_timing_validator::get_parameters_schema() const
 	};
 }
 
-bool verilog_update_timing_validator::validate_args_impl(const nlohmann::json &raw_json,
+bool verilog_update_timing_validator::validate_args_impl(/* untrusted */ const nlohmann::json &raw_json,
                                                          const agentlib::tool_context &ctx,
                                                          std::string &out_error) const
 {

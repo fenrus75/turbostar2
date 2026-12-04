@@ -49,7 +49,7 @@ public:
 	yosys_netlist_reader() = default;
 
 	bool load_from_file(std::string_view netlist_path, std::string &out_error);
-	bool load_from_json_string(std::string_view json_content, std::string &out_error);
+	bool load_from_json_string(/* untrusted */ std::string_view json_content, std::string &out_error);
 
 	// Resolve a query signal (e.g. "tb_main.uut.cpu8008.A_val" or "A_val")
 	std::optional<signal_source_trace> trace_signal(std::string_view query_signal) const;
@@ -76,7 +76,8 @@ public:
 	};
 
 	// Build wire-connectivity correlation tables from a Yosys module JSON object
-	static netlist_correlation_tables build_correlation_tables(const nlohmann::json &mod_obj, std::string_view base_dir = "");
+	static netlist_correlation_tables build_correlation_tables(/* untrusted */ const nlohmann::json &mod_obj,
+	                                                           std::string_view base_dir = "");
 
 	// Format source location for concise display (strips techmap line numbers e.g. cells_map.v:26-27 -> cells_map.v, and makes paths project-relative)
 	static std::string clean_display_location(std::string_view loc, std::string_view working_dir = "");

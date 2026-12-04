@@ -136,7 +136,9 @@ public:
 	bool load_from_files(std::string_view timing_json_path, std::string_view netlist_json_path, std::string &out_error);
 
 	// Load from JSON strings in memory
-	bool load_from_json_strings(std::string_view timing_json_content, std::string_view netlist_json_content, std::string &out_error);
+	bool load_from_json_strings(/* untrusted */ std::string_view timing_json_content,
+	                            /* untrusted */ std::string_view netlist_json_content,
+	                            std::string &out_error);
 
 	// Synthesize RTL with Yosys and run nextpnr on demand
 	// requested_seeds == 0: adaptive multi-seed (up to 5 seeds within 10s budget); >= 1: run exact seed count
@@ -172,8 +174,8 @@ public:
 	std::string generate_timing_markdown(bool reg_to_reg_only = true, bool group_by_sink = true, size_t top_k = 5, bool collapse = true, bool show_segments = false, int show_code = 1) const;
 private:
 	// Helpers for netlist correlation
-	void parse_timing_json(const nlohmann::json &j);
-	void parse_netlist_json(const nlohmann::json &j);
+	void parse_timing_json(/* untrusted */ const nlohmann::json &j);
+	void parse_netlist_json(/* untrusted */ const nlohmann::json &j);
 	void correlate_paths();
 
 	std::string resolve_cell_src(std::string_view raw_cell, std::string &out_hint, bool is_endpoint = false) const;

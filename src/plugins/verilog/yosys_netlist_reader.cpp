@@ -441,7 +441,9 @@ std::string yosys_netlist_reader::infer_register_from_src(std::string_view raw_s
 	return "";
 }
 
-yosys_netlist_reader::netlist_correlation_tables yosys_netlist_reader::build_correlation_tables(const nlohmann::json &mod_obj, std::string_view base_dir)
+yosys_netlist_reader::netlist_correlation_tables yosys_netlist_reader::build_correlation_tables(
+    /* untrusted */ const nlohmann::json &mod_obj,
+    std::string_view base_dir)
 {
 	netlist_correlation_tables tables;
 	if (!mod_obj.is_object()) {
@@ -1398,7 +1400,7 @@ bool yosys_netlist_reader::load_from_file(std::string_view netlist_path, std::st
 	}
 
 	try {
-		nlohmann::json j = nlohmann::json::parse(mf.string_view());
+		nlohmann::json j = nlohmann::json::parse(mf.string_view()); // untrusted Yosys netlist JSON from disk
 
 		if (!j.contains("modules") || !j["modules"].is_object()) {
 			out_error = "Invalid Yosys netlist: missing 'modules' object";

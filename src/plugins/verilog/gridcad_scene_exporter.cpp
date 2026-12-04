@@ -1078,7 +1078,7 @@ bool gridcad_scene_exporter::export_module_to_file(const fs::path &project_root,
 		return false;
 	}
 
-	nlohmann::json yj;
+	nlohmann::json yj; // untrusted Yosys netlist JSON from disk
 	try {
 		yj = nlohmann::json::parse(y_mf.string_view());
 	} catch (const std::exception &ex) {

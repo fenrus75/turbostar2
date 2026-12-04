@@ -409,7 +409,7 @@ void vcd_label_manager::load_json_file_locked(std::string_view json_path, std::s
 	std::ifstream file(fpath);
 	if (!file.is_open()) return;
 	try {
-		nlohmann::json j;
+		nlohmann::json j; // untrusted sidecar JSON from disk
 		file >> j;
 		if (j.is_object()) {
 			if (j.contains("labels") || j.contains("qualifiers")) {

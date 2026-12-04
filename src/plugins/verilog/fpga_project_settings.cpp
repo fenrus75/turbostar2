@@ -450,7 +450,7 @@ bool fpga_project_settings::load_from_project(std::string_view project_root, fpg
 		return false;
 	}
 
-	nlohmann::json j;
+	nlohmann::json j; // untrusted project config JSON from disk
 	try {
 		f >> j;
 	} catch (const std::exception &e) {

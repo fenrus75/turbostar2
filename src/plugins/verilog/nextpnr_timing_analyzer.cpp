@@ -65,7 +65,9 @@ bool nextpnr_timing_analyzer::load_from_files(std::string_view timing_json_path,
 	return true;
 }
 
-bool nextpnr_timing_analyzer::load_from_json_strings(std::string_view timing_json_content, std::string_view netlist_json_content, std::string &out_error)
+bool nextpnr_timing_analyzer::load_from_json_strings(/* untrusted */ std::string_view timing_json_content,
+                                                     /* untrusted */ std::string_view netlist_json_content,
+                                                     std::string &out_error)
 {
 	netlist_dir_.clear();
 	nlohmann::json t_json;
@@ -89,7 +91,7 @@ bool nextpnr_timing_analyzer::load_from_json_strings(std::string_view timing_jso
 	return true;
 }
 
-void nextpnr_timing_analyzer::parse_netlist_json(const nlohmann::json &j)
+void nextpnr_timing_analyzer::parse_netlist_json(/* untrusted */ const nlohmann::json &j)
 {
 	netlist_cells_.clear();
 	netlist_nets_.clear();
@@ -208,7 +210,7 @@ void nextpnr_timing_analyzer::parse_netlist_json(const nlohmann::json &j)
 	file_to_scopes_ = std::move(corr.file_to_scopes);
 }
 
-void nextpnr_timing_analyzer::parse_timing_json(const nlohmann::json &j)
+void nextpnr_timing_analyzer::parse_timing_json(/* untrusted */ const nlohmann::json &j)
 {
 	clock_domains_.clear();
 	utilization_.clear();

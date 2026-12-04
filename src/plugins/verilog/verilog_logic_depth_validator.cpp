@@ -62,7 +62,7 @@ std::unordered_map<std::string, std::string> verilog_logic_depth_validator::get_
 	};
 }
 
-bool verilog_logic_depth_validator::validate_args_impl(const nlohmann::json &raw_json,
+bool verilog_logic_depth_validator::validate_args_impl(/* untrusted */ const nlohmann::json &raw_json,
                                                        const agentlib::tool_context &ctx,
                                                        std::string &out_error) const
 {
