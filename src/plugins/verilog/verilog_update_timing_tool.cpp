@@ -119,9 +119,11 @@ std::string verilog_update_timing_tool::execute_with_handle(agentlib::tool_conte
 	};
 
 	std::vector<update_stat> stats;
+	bool cancelled = false;
 
 	for (size_t mi = 0; mi < declared_modules.size(); ++mi) {
 		if (handle.is_cancelled()) {
+			cancelled = true;
 			break;
 		}
 		const auto &decl = declared_modules[mi];
@@ -180,8 +182,28 @@ std::string verilog_update_timing_tool::execute_with_handle(agentlib::tool_conte
 		}
 	}
 
+	if (handle.is_cancelled()) {
+		cancelled = true;
+	}
+
+	auto sanitize_md_cell = [](std::string_view text) -> std::string {
+		std::string out;
+		out.reserve(text.size());
+		for (char c : text) {
+			if (c == '\r' || c == '\n') {
+				out.push_back(' ');
+			} else if (c == '|') {
+				out += "\\|";
+			} else {
+				out.push_back(c);
+			}
+		}
+		return out;
+	};
+
 	std::string comb_col = (target_mode == "Generic Gates") ? "Gates" : "LUTs";
-	std::string report = std::format("### Timing Annotations Updated ({}/{} modules)\n\n", success_count, stats.size());
+	std::string report = std::format("### Timing Annotations Updated ({}/{} modules{})\n\n", success_count,
+	                                 declared_modules.size(), cancelled ? ", cancelled" : "");
 	report += std::format("Target: {}\n\n", target_mode);
 	report += std::format("| Module | Source File | Reg -> Reg Depth | {} | FFs | Inputs | Outputs | Status |\n", comb_col);
 	report += "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |\n";
@@ -193,14 +215,18 @@ std::string verilog_update_timing_tool::execute_with_handle(agentlib::tool_conte
 			                      st.module_name, disp_src, st.reg_depth, st.luts, st.ffs, st.inputs, st.outputs);
 		} else {
 			report += std::format("| `{}` | `{}` | - | - | - | - | - | Failed ({}) |\n",
-			                      st.module_name, disp_src, st.err);
+			                      st.module_name, disp_src, sanitize_md_cell(st.err));
 		}
 	}
 	report += std::format("\n_Note: Port lines in each module are annotated in-place with `// [timing: ...]`. Area ({}/FFs) is for each module only; cross-module optimizations may reduce final area._\n", comb_col);
 
-	if (success_count > 0) {
+	if (cancelled) {
+		out_ok = false;
+		out_summary = std::format("Cancelled after updating {}/{} modules", success_count, declared_modules.size());
+		set_failure(ctx, out_summary);
+	} else if (success_count > 0) {
 		out_ok = true;
-		out_summary = std::format("Updated {}/{} modules", success_count, stats.size());
+		out_summary = std::format("Updated {}/{} modules", success_count, declared_modules.size());
 		set_success(ctx);
 	} else {
 		out_ok = false;
