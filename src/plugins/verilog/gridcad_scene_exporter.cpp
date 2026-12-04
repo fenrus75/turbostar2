@@ -8,6 +8,7 @@
 #include "plugins/verilog/yosys_netlist_reader.h"
 
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -15,6 +16,7 @@
 #include <nlohmann/json.hpp>
 #include <set>
 #include <sstream>
+#include <unistd.h>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -138,8 +140,8 @@ module \$sdff (CLK, SRST, D, Q);
   parameter CLK_POLARITY = 1, SRST_POLARITY = 1, SRST_VALUE = 0, WIDTH = 1;
   input CLK, SRST; input [WIDTH-1:0] D; output [WIDTH-1:0] Q;
   generate
-    if (CLK_POLARITY == 1 && SRST_POLARITY == 1)
-      gridcad_reg #(.WIDTH(WIDTH), .RESET_VAL(SRST_VALUE)) _TECHMAP_REPLACE_ (.clk(CLK), .rst(SRST), .en(1'b1), .d(D), .q(Q));
+    if (CLK_POLARITY == 1)
+      gridcad_reg #(.WIDTH(WIDTH), .RESET_VAL(SRST_VALUE)) _TECHMAP_REPLACE_ (.clk(CLK), .rst(SRST_POLARITY ? SRST : ~SRST), .en(1'b1), .d(D), .q(Q));
     else wire _TECHMAP_FAIL_ = 1;
   endgenerate
 endmodule
@@ -148,8 +150,8 @@ module \$sdffe (CLK, SRST, EN, D, Q);
   parameter CLK_POLARITY = 1, SRST_POLARITY = 1, EN_POLARITY = 1, SRST_VALUE = 0, WIDTH = 1;
   input CLK, SRST, EN; input [WIDTH-1:0] D; output [WIDTH-1:0] Q;
   generate
-    if (CLK_POLARITY == 1 && SRST_POLARITY == 1 && EN_POLARITY == 1)
-      gridcad_reg #(.WIDTH(WIDTH), .RESET_VAL(SRST_VALUE)) _TECHMAP_REPLACE_ (.clk(CLK), .rst(SRST), .en(EN), .d(D), .q(Q));
+    if (CLK_POLARITY == 1 && EN_POLARITY == 1)
+      gridcad_reg #(.WIDTH(WIDTH), .RESET_VAL(SRST_VALUE)) _TECHMAP_REPLACE_ (.clk(CLK), .rst(SRST_POLARITY ? SRST : ~SRST), .en(EN), .d(D), .q(Q));
     else wire _TECHMAP_FAIL_ = 1;
   endgenerate
 endmodule
@@ -380,14 +382,24 @@ bool is_all_const_bits(const nlohmann::json &bits_arr)
 
 std::string format_const_hex(const nlohmann::json &bits_arr)
 {
-	uint64_t val = 0;
-	for (size_t i = 0; i < bits_arr.size() && i < 64; ++i) {
-		if (bits_arr[i].is_string() && bits_arr[i].get<std::string>() == "1") {
-			val |= (1ULL << i);
-		}
+	if (bits_arr.empty()) {
+		return "0x0";
 	}
+	constexpr char kHexDigits[] = "0123456789abcdef";
 	size_t hex_digits = (bits_arr.size() + 3) / 4;
-	return std::format("0x{:0{}x}", val, hex_digits);
+	std::string out = "0x";
+	out.reserve(2 + hex_digits);
+	for (size_t nib = hex_digits; nib-- > 0;) {
+		unsigned val = 0;
+		size_t base = nib * 4;
+		for (size_t b = 0; b < 4 && (base + b) < bits_arr.size(); ++b) {
+			if (bits_arr[base + b].is_string() && bits_arr[base + b].get<std::string>() == "1") {
+				val |= (1U << b);
+			}
+		}
+		out.push_back(kHexDigits[val]);
+	}
+	return out;
 }
 
 std::string normalize_rel_src(const fs::path &root_path, std::string_view cleaned_src)
@@ -446,6 +458,9 @@ std::string read_range_src(const fs::path &root_path, std::string_view cleaned_s
 	}
 
 	fs::path full = fs::path(file_part).is_absolute() ? fs::path(file_part) : (root_path / file_part);
+	if (!fs_utils::is_path_within_root(full, root_path) || !fs_utils::is_regular_file(full.string())) {
+		return "";
+	}
 	std::string err;
 	auto mf = mapped_file::get_cached(full.string(), err, /*populate=*/false);
 	if (!mf) {
@@ -960,9 +975,23 @@ bool gridcad_scene_exporter::export_module_to_file(const fs::path &project_root,
 		mod_to_rel_file[dm.module_name] = (!ec && !rel.empty()) ? rel.generic_string() : dm.source_file;
 	}
 
-	// Stage temporary techmap, liberty, and output json inside project tmp dir
-	fs::path work_dir = fs::path(fs_utils::get_project_tmp_dir()) / "gridcad_export";
+	// Stage temporary techmap, liberty, and output json inside a per-export unique tmp dir
+	static std::atomic<uint64_t> export_seq{0};
+	fs::path work_dir =
+	    fs::path(fs_utils::get_project_tmp_dir()) /
+	    std::format("gridcad_export_{}_{}", static_cast<long>(getpid()),
+	                export_seq.fetch_add(1, std::memory_order_relaxed));
 	fs::create_directories(work_dir, ec);
+	struct scoped_dir_cleanup {
+		fs::path dir;
+		~scoped_dir_cleanup()
+		{
+			if (!dir.empty()) {
+				std::error_code rm_ec;
+				fs::remove_all(dir, rm_ec);
+			}
+		}
+	} work_dir_guard{work_dir};
 	fs::path lib_path = work_dir / "gridcad.lib";
 	fs::path map_path = work_dir / "gridcad_blocks.v";
 	fs::path yosys_json_path = work_dir / "yosys.json";
