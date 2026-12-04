@@ -22,7 +22,7 @@ std::string probe_tool_version(std::string_view exe_path, std::string_view flag)
 		return "";
 	}
 	std::string cmd = fs_utils::format_command("{} {} 2>&1", exe_path, flag);
-	std::string raw = fs_utils::execute_command_sync(cmd, 2000);
+	std::string raw = fs_utils::execute_command_sync(cmd, /*timeout_seconds=*/2);
 	std::string_view out = raw;
 	while (!out.empty()) {
 		size_t nl = out.find('\n');
@@ -541,16 +541,25 @@ bool fpga_project_settings::save_to_project(std::string_view project_root, const
 	std::error_code ec;
 	if (fs::exists(target_path, ec)) {
 		std::ifstream in(target_path);
-		if (in.is_open()) {
-			try {
-				in >> j;
-			} catch (...) {
-				j = nlohmann::json::object();
+		if (!in.is_open()) {
+			out_error = std::format("Failed to open existing configuration file '{}'", target_path.string());
+			return false;
+		}
+		try {
+			in >> j;
+			if (!j.is_object()) {
+				out_error = std::format("Existing configuration file '{}' must contain a JSON object (refusing to overwrite)", target_path.string());
+				return false;
 			}
+		} catch (const std::exception &e) {
+			out_error = std::format("Refusing to overwrite malformed JSON in '{}': {}", target_path.string(), e.what());
+			return false;
 		}
 	}
 
-	nlohmann::json fpga_obj = j.value("fpga", nlohmann::json::object());
+	nlohmann::json fpga_obj = (j.contains("fpga") && j["fpga"].is_object())
+	                              ? j["fpga"]
+	                              : nlohmann::json::object();
 	auto set_or_erase = [&](const char *key, const std::string &val) {
 		if (!val.empty()) {
 			fpga_obj[key] = val;
