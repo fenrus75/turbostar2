@@ -14,6 +14,7 @@ class verilog_project_map_validator final : public agentlib::tool_validator {
 	~verilog_project_map_validator() override = default;
 
 	std::string get_name() const override { return "verilog_project_map"; }
+	std::string get_family() const override { return "verilog"; }
 	std::string get_description() const override;
 	nlohmann::json get_parameters_schema() const override;
 	bool is_pure() const override { return true; }

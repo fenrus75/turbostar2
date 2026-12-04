@@ -14,6 +14,7 @@
 #include "plugins/verilog/verilog_logic_depth_validator.h"
 #include "plugins/verilog/verilog_module_scanner.h"
 #include "plugins/verilog/verilog_pnr_timing_validator.h"
+#include "plugins/verilog/verilog_project_map_validator.h"
 #include "plugins/verilog/verilog_project_settings_validator.h"
 #include "plugins/verilog/yosys_netlist_reader.h"
 #include "test_watchdog.h"
@@ -368,6 +369,27 @@ void test_module_scanner_ignores_ancestor_dot_or_build_dirs(const fs::path &sand
 	assert(fs::path(tbs[0]).filename() == "tb_alu.sv");
 }
 
+void test_project_map_family_and_compile_settings_purity()
+{
+	// HIGH-8: verilog_project_map must belong to the "verilog" family, not global "base"
+	tools::verilog_project_map_validator map_val;
+	assert(map_val.get_family() == "verilog");
+
+	// HIGH-7: verilog_compile(lint_only=true) is pure iff output_file is tmp:// (or omitted)
+	tools::verilog_compile_validator compile_val;
+	assert(compile_val.is_pure(nlohmann::json{{"lint_only", true}}));
+	assert(compile_val.is_pure(nlohmann::json{{"lint_only", true}, {"output_file", "tmp://lint.log"}}));
+	assert(!compile_val.is_pure(nlohmann::json{{"lint_only", true}, {"output_file", "lint.log"}}));
+	assert(!compile_val.is_pure(nlohmann::json{{"lint_only", false}}));
+
+	// verilog_project_settings is pure iff reading ("get" with no setter fields)
+	tools::verilog_project_settings_validator settings_val;
+	assert(settings_val.is_pure(nlohmann::json{{"action", "get"}}));
+	assert(settings_val.is_pure(nlohmann::json::object()));
+	assert(!settings_val.is_pure(nlohmann::json{{"action", "set"}}));
+	assert(!settings_val.is_pure(nlohmann::json{{"top_module", "cpu"}}));
+}
+
 } // namespace
 
 int main()
@@ -386,6 +408,7 @@ int main()
 	test_stale_rtl_warning_blocks_parent_escape(tmp_dir);
 	test_vcd_tools_purity_and_sidecar_write_validation(tmp_dir);
 	test_module_scanner_ignores_ancestor_dot_or_build_dirs(tmp_dir);
+	test_project_map_family_and_compile_settings_purity();
 
 	fs::remove_all(tmp_dir, ec);
 	std::cout << "All test_verilog_security tests passed!\n";
