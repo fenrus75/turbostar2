@@ -246,6 +246,68 @@ void test_large_waveform_streaming_performance(const fs::path &tmp_dir)
 	assert(elapsed_ms < 3000);
 }
 
+void test_dumpvars_and_string_transitions(const fs::path &tmp_dir)
+{
+	// IEEE-1364 VCD with $dumpvars ... $end initial values, $comment ... $end,
+	// $dumpall ... $end, and GTKWave/Verilator string value changes (s<str> <id>).
+	const fs::path vcd_path = tmp_dir / "dumpvars.vcd";
+	write_text_file(vcd_path,
+		"$timescale 1ns $end\n"
+		"$scope module tb $end\n"
+		"$var wire 1 ! clk $end\n"
+		"$var wire 1 \" tie_hi $end\n"
+		"$var reg 4 # cnt $end\n"
+		"$var string 0 $ state_str $end\n"
+		"$upscope $end\n"
+		"$enddefinitions $end\n"
+		"$comment ignored 1! b1111 # $end\n"
+		"#0\n"
+		"$dumpvars\n"
+		"0!\n"
+		"1\"\n"
+		"b0000 #\n"
+		"sIDLE $\n"
+		"$end\n"
+		"#5\n"
+		"1!\n"
+		"b0001 #\n"
+		"sRUN $\n"
+		"#10\n"
+		"$dumpall\n"
+		"0!\n"
+		"b0010 #\n"
+		"$end\n");
+
+	verilog::vcd_parser parser;
+	std::string err;
+	assert(parser.parse_all(vcd_path.string(), err));
+
+	// Signals inside $dumpvars must be recorded at t=0
+	const auto *clk_tr = parser.get_transitions("!");
+	assert(clk_tr != nullptr && clk_tr->size() == 3);
+	assert((*clk_tr)[0].timestamp == 0 && (*clk_tr)[0].value == "0");
+	assert((*clk_tr)[1].timestamp == 5 && (*clk_tr)[1].value == "1");
+	assert((*clk_tr)[2].timestamp == 10 && (*clk_tr)[2].value == "0");
+
+	// Tie-off signal only present inside $dumpvars must not be lost
+	const auto *tie_tr = parser.get_transitions("\"");
+	assert(tie_tr != nullptr && tie_tr->size() == 1);
+	assert((*tie_tr)[0].timestamp == 0 && (*tie_tr)[0].value == "1");
+
+	// Vector signal inside $dumpvars and $dumpall must be recorded
+	const auto *cnt_tr = parser.get_transitions("#");
+	assert(cnt_tr != nullptr && cnt_tr->size() == 3);
+	assert((*cnt_tr)[0].timestamp == 0 && (*cnt_tr)[0].value == "0000");
+	assert((*cnt_tr)[1].timestamp == 5 && (*cnt_tr)[1].value == "0001");
+	assert((*cnt_tr)[2].timestamp == 10 && (*cnt_tr)[2].value == "0010");
+
+	// String transitions s<str> <id> must be parsed as (val, id) pairs
+	const auto *str_tr = parser.get_transitions("$");
+	assert(str_tr != nullptr && str_tr->size() == 2);
+	assert((*str_tr)[0].timestamp == 0 && (*str_tr)[0].value == "IDLE");
+	assert((*str_tr)[1].timestamp == 5 && (*str_tr)[1].value == "RUN");
+}
+
 } // namespace
 
 int main()
@@ -261,6 +323,7 @@ int main()
 	test_diverged_and_hex_normalization_and_dup_timestamps(tmp_dir);
 	test_length_mismatch(tmp_dir);
 	test_large_waveform_streaming_performance(tmp_dir);
+	test_dumpvars_and_string_transitions(tmp_dir);
 
 	fs::remove_all(tmp_dir, ec);
 	std::cout << "All test_vcd_quick_compare tests passed!\n";

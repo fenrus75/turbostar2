@@ -342,8 +342,8 @@ void vcd_parser::parse_body_tokens(std::string_view content)
 					timestamps_.push_back(current_time);
 				}
 			}
-		} else if (first == 'b' || first == 'B' || first == 'r' || first == 'R') {
-			// Vector or real format: b0011 <id>
+		} else if (first == 'b' || first == 'B' || first == 'r' || first == 'R' || first == 's' || first == 'S') {
+			// Vector, real, or string format: b0011 <id>, r1.5 <id>, sIDLE <id>
 			std::string_view val = token.substr(1);
 			std::string_view id = next_token();
 			if (!id.empty()) {
@@ -357,11 +357,16 @@ void vcd_parser::parse_body_tokens(std::string_view content)
 				record_transition(id, val);
 			}
 		} else if (first == '$') {
-			// Skip dump commands like $dumpvars, $dumpall, $end
-			while (true) {
-				std::string_view skip = next_token();
-				if (skip.empty() || skip == "$end") {
-					break;
+			// Only $comment ... $end contains free-form text to discard.
+			// IEEE-1364 dump commands ($dumpvars, $dumpall, $dumpon, $dumpoff) wrap
+			// real value changes at the current timestamp, so consume only the directive
+			// token (and its closing $end) while parsing the enclosed transitions normally.
+			if (token == "$comment") {
+				while (true) {
+					std::string_view skip = next_token();
+					if (skip.empty() || skip == "$end") {
+						break;
+					}
 				}
 			}
 		}
