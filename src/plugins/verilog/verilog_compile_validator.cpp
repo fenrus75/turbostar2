@@ -32,6 +32,10 @@ nlohmann::json verilog_compile_validator::get_parameters_schema() const
 				{"type", "boolean"},
 				{"description", "When true, runs Verilator lint and Yosys synthesis (checking for inferred latches, combinational loops, and cell counts) without running nextpnr place-and-route (default: false)."}
 			}},
+			{"style", {
+				{"type", "boolean"},
+				{"description", "When true, runs installed style linters (verible-verilog-lint and/or svlint, honoring .rules.verible_lint / .svlint.toml) after syntax/semantic lint passes with zero errors (default: false)."}
+			}},
 			{"output_file", {
 				{"type", "string"},
 				{"description", "Path or VFS URI where the full raw compiler, synthesis, and place-and-route output log is saved (default: 'tmp://synthesis.log')."}
@@ -59,7 +63,9 @@ std::unordered_map<std::string, std::string> verilog_compile_validator::get_cust
 		{"rtl_module", "module"},
 		{"log_file", "output_file"},
 		{"log", "output_file"},
-		{"out", "output_file"}
+		{"out", "output_file"},
+		{"style_check", "style"},
+		{"check_style", "style"}
 	};
 }
 
@@ -101,6 +107,10 @@ bool verilog_compile_validator::validate_args_impl(const nlohmann::json &untrust
 
 	if (untrusted_args.contains("synth_only") && untrusted_args["synth_only"].is_boolean()) {
 		args_.synth_only = untrusted_args["synth_only"].get<bool>();
+	}
+
+	if (untrusted_args.contains("style") && untrusted_args["style"].is_boolean()) {
+		args_.style = untrusted_args["style"].get<bool>();
 	}
 
 	std::string untrusted_out = "tmp://synthesis.log";

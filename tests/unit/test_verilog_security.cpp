@@ -546,6 +546,48 @@ void test_port_timing_change_tracking_and_ranking()
 	assert(rerun_md.find("[IMPROVED: in goal]") != std::string::npos);
 }
 
+void test_compile_style_and_alt_linter_parsers()
+{
+	// 1. Validator accepts style=true and aliases while preserving purity on tmp:// output
+	tools::verilog_compile_validator val;
+	assert(val.is_pure(nlohmann::json{{"lint_only", true}, {"style", true}}));
+
+	// 2. iverilog parser separates errors from warnings and skips exit-code trailer
+	std::vector<std::string> iv_err;
+	std::vector<std::string> iv_warn;
+	tools::verilog_compile_tool::parse_iverilog_output(
+	    "src/alu.sv:14: syntax error\n"
+	    "src/alu.sv:22: warning: implicit net 'foo'\n"
+	    "Process exited with code 1\n",
+	    iv_err, iv_warn);
+	assert(iv_err.size() == 1 && iv_err[0].find("syntax error") != std::string::npos);
+	assert(iv_warn.size() == 1 && iv_warn[0].find("implicit net") != std::string::npos);
+
+	// 3. Verible and svlint parsers extract findings cleanly
+	auto vb = tools::verilog_compile_tool::parse_verible_lint_output(
+	    "src/alu.sv:10:1: Line length exceeds 100 [Style: line-length]\n"
+	    "Process exited with code 1\n");
+	assert(vb.size() == 1 && vb[0].find("line-length") != std::string::npos);
+
+	auto sv = tools::verilog_compile_tool::parse_svlint_output(
+	    "Fail src/alu.sv:18:5 hint: prefer always_comb\n"
+	    "Process exited with code 1\n");
+	assert(sv.size() == 1 && sv[0].find("always_comb") != std::string::npos);
+
+	// 4. Markdown formatting handles not-installed, clean, and capped lists
+	tools::parsed_style_diagnostics empty_diag;
+	assert(tools::verilog_compile_tool::format_style_diagnostics_markdown(empty_diag, "system://verilog/synthesis.log")
+	           .find("Style linting skipped") != std::string::npos);
+
+	tools::parsed_style_diagnostics capped_diag;
+	capped_diag.tools_ran = {"verible-verilog-lint", "svlint"};
+	capped_diag.findings = {"f1", "f2", "f3"};
+	std::string md = tools::verilog_compile_tool::format_style_diagnostics_markdown(
+	    capped_diag, "system://verilog/synthesis.log", 2);
+	assert(md.find("verible-verilog-lint, svlint") != std::string::npos);
+	assert(md.find("and 1 more style finding(s)") != std::string::npos);
+}
+
 } // namespace
 
 int main()
@@ -566,6 +608,7 @@ int main()
 	test_module_scanner_ignores_ancestor_dot_or_build_dirs(tmp_dir);
 	test_project_map_family_and_compile_settings_purity();
 	test_port_timing_change_tracking_and_ranking();
+	test_compile_style_and_alt_linter_parsers();
 
 	fs::remove_all(tmp_dir, ec);
 	std::cout << "All test_verilog_security tests passed!\n";

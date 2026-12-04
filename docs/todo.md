@@ -24,7 +24,7 @@ remember to describe features in terms of the benefit to the user or the agent, 
 	- Formal equivalence checking (`verilog_formal` `mode="equiv"`): drive `eqy` (or Yosys sequential miter) to prove refactored RTL modules (e.g. timing/power optimizations) are bit-for-bit equivalent to a golden/previous version.
 	- Cocotb support: allow `verilog_simulate` to detect and run Python `cocotb` testbenches alongside SystemVerilog testbenches.
 	- Hardware-in-the-loop board bring-up & Xilinx support: bitstream assembly (`icepack`/`ecppack`/`fpga-as`), flashing via `openFPGALoader` (`program_device`), UART output capture (`capture_serial`), and optional `openXC7` (`nextpnr-xilinx`) target.
-	- Optional alternative linters/simulators: Verible, `svlint`, and Icarus Verilog (`iverilog`) support when present on `PATH`.
+	- Optional alternative simulator: Icarus Verilog (`iverilog`) simulation backend when present on `PATH` (lint support via `verible-verilog-lint`, `svlint`, and `iverilog -tnull` fallback is now implemented in `verilog_compile`).
 
 - openAI api calls -- set temperature?
 	- for coding, a temperature upto 0.2 is ok
@@ -269,6 +269,8 @@ remember to describe features in terms of the benefit to the user or the agent, 
 
 
 # Done
+## 04-12-2026
+- Optional style & alternative linter support in `verilog_compile` (`style=true`, `verible-verilog-lint`, `svlint`, and `iverilog -tnull` fallback): added `style` boolean option to `verilog_compile` gated behind a clean Stage 1 syntax/semantic lint (`verilator --lint-only`, falling back to `iverilog -g2012 -tnull` if Verilator is absent) so syntax errors never trigger cascading style noise; honors `.rules.verible_lint` and `.svlint.toml` when present and caps inline findings with full logs persisted to `synthesis.log`. (Completed)
 ## 14-11-2026
 - Configurable `nextpnr_args` in `turbostar.json`, `verilog_project_settings`, and `turbostar-verilog config --nextpnr-args`: added `nextpnr_args` to `fpga_target_config` (`src/plugins/verilog/fpga_project_settings.{h,cpp}`), `verilog_project_settings_{tool,validator}`, `turbostar-verilog config`, `nextpnr_timing_analyzer`, and `verilog_compile_tool`, with token-level allowlist validation and `fs_utils::escape_shell_arg` escaping via `fpga_project_settings::format_safe_cli_args`. (Completed)
 - Binary literal & fewest-wildcards label specificity in `vcd_label_manager::find_label` (`src/plugins/verilog/vcd_label_manager.cpp`): fixed non-wildcard `b...` binary patterns (`"b01110110": "HLT"`) being skipped during label lookup, ranked matching hex/binary label entries by minimum wildcard count (`?`/`x`) so specific opcode overrides (`HLT`) beat broader family masks (`b01??????`: `MOV`), and joined true equal-wildcard ties as `LABEL1/LABEL2` (with `/`-token support in `value_matches`). (Completed)

@@ -378,6 +378,95 @@ verilog_compile_tool::verilog_compile_tool(verilog_compile_args args)
 {
 }
 
+void verilog_compile_tool::parse_iverilog_output(/* untrusted */ std::string_view output,
+                                                 std::vector<std::string> &out_errors,
+                                                 std::vector<std::string> &out_warnings)
+{
+	std::string s(output);
+	std::istringstream iss(s);
+	std::string line;
+	while (std::getline(iss, line)) {
+		if (!line.empty() && line.back() == '\r') line.pop_back();
+		if (line.empty() || line.starts_with("Process exited with code")) {
+			continue;
+		}
+		if (line.find("error:") != std::string::npos || line.find("syntax error") != std::string::npos ||
+		    line.find("sorry:") != std::string::npos || line.find("Unable to bind") != std::string::npos) {
+			out_errors.push_back(line);
+		} else if (line.find("warning:") != std::string::npos) {
+			out_warnings.push_back(line);
+		}
+	}
+}
+
+std::vector<std::string> verilog_compile_tool::parse_verible_lint_output(/* untrusted */ std::string_view output)
+{
+	std::vector<std::string> findings;
+	std::string s(output);
+	std::istringstream iss(s);
+	std::string line;
+	while (std::getline(iss, line)) {
+		if (!line.empty() && line.back() == '\r') line.pop_back();
+		if (line.empty() || line.starts_with("Process exited with code")) {
+			continue;
+		}
+		// Verible emits lines like: path/file.sv:12:5: message [Style: rule-name]
+		if (line.find(':') != std::string::npos &&
+		    (line.find("[Style:") != std::string::npos || line.find("syntax error") != std::string::npos ||
+		     line.find("error:") != std::string::npos || line.find("warning:") != std::string::npos)) {
+			findings.push_back(line);
+		}
+	}
+	return findings;
+}
+
+std::vector<std::string> verilog_compile_tool::parse_svlint_output(/* untrusted */ std::string_view output)
+{
+	std::vector<std::string> findings;
+	std::string s(output);
+	std::istringstream iss(s);
+	std::string line;
+	while (std::getline(iss, line)) {
+		if (!line.empty() && line.back() == '\r') line.pop_back();
+		if (line.empty() || line.starts_with("Process exited with code")) {
+			continue;
+		}
+		// svlint emits lines starting with "Fail", "Error", or "Warning" (or "path:line:col: ...")
+		if (line.starts_with("Fail") || line.starts_with("Error") || line.starts_with("Warning") ||
+		    (line.find("fail:") != std::string::npos) || (line.find("error:") != std::string::npos)) {
+			findings.push_back(line);
+		}
+	}
+	return findings;
+}
+
+std::string verilog_compile_tool::format_style_diagnostics_markdown(const parsed_style_diagnostics &diag,
+                                                                    std::string_view log_uri,
+                                                                    size_t max_items)
+{
+	if (diag.tools_ran.empty()) {
+		return "\n## Style Lint\n\n*Style linting skipped: neither `verible-verilog-lint` nor `svlint` was found in PATH.*\n";
+	}
+	std::string tools_list;
+	for (size_t i = 0; i < diag.tools_ran.size(); ++i) {
+		if (i > 0) tools_list += ", ";
+		tools_list += diag.tools_ran[i];
+	}
+	std::string md = std::format("\n## Style Lint ({} — {} finding(s))\n\n", tools_list, diag.findings.size());
+	if (diag.findings.empty()) {
+		md += "*No style issues reported.*\n";
+		return md;
+	}
+	const size_t show = std::min(diag.findings.size(), max_items);
+	for (size_t i = 0; i < show; ++i) {
+		md += std::format("- `{}`\n", diag.findings[i]);
+	}
+	if (diag.findings.size() > show) {
+		md += std::format("\n*... and {} more style finding(s) in `{}`.*\n", diag.findings.size() - show, log_uri);
+	}
+	return md;
+}
+
 bool verilog_compile_tool::validate_runtime(const agentlib::tool_context & /*ctx*/, std::string & /*out_error*/) const
 {
 	return true;
@@ -549,12 +638,15 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 		return verilog::verilog_design_vfs::write_sidecar(project_root, target_mod_src, "synthesis.log", content);
 	};
 
-	std::string verilator_bin = fs_utils::find_executable("verilator");
-	std::string yosys_bin = fs_utils::find_executable("yosys");
+	std::string verilator_bin = !sys_tools.verilator_path.empty() ? sys_tools.verilator_path : fs_utils::find_executable("verilator");
+	std::string iverilog_bin = !sys_tools.iverilog_path.empty() ? sys_tools.iverilog_path : fs_utils::find_executable("iverilog");
+	std::string yosys_bin = !sys_tools.yosys_path.empty() ? sys_tools.yosys_path : fs_utils::find_executable("yosys");
+	std::string verible_bin = !sys_tools.verible_lint_path.empty() ? sys_tools.verible_lint_path : fs_utils::find_executable("verible-verilog-lint");
+	std::string svlint_bin = !sys_tools.svlint_path.empty() ? sys_tools.svlint_path : fs_utils::find_executable("svlint");
 
-	if (args_.lint_only && verilator_bin.empty()) {
-		set_failure(ctx, "verilator not found in PATH");
-		return "Error: `verilator` executable was not found in system PATH (required for `lint_only=true`).";
+	if (args_.lint_only && verilator_bin.empty() && iverilog_bin.empty()) {
+		set_failure(ctx, "verilator/iverilog not found in PATH");
+		return "Error: Neither `verilator` nor `iverilog` was found in system PATH (required for `lint_only=true`).";
 	}
 	if (!args_.lint_only && yosys_bin.empty()) {
 		set_failure(ctx, "yosys not found in PATH");
@@ -565,10 +657,11 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 	auto t_total_start = std::chrono::steady_clock::now();
 
 	// =========================================================================
-	// Stage 1: Verilator Lint
+	// Stage 1: Semantic / Syntax Lint (Verilator primary, iverilog fallback)
 	// =========================================================================
 	parsed_verilator_diagnostics v_diag;
 	bool verilator_ran = false;
+	std::string lint_tool_name = "Verilator";
 	if (!verilator_bin.empty()) {
 		verilator_ran = true;
 		std::string v_cmd = std::format("{} --lint-only -Wall --Wno-fatal -Wno-DECLFILENAME -Wno-EOFNEWLINE --timing --top-module {}",
@@ -585,26 +678,94 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 		combined_raw_log += v_out.empty() ? "(clean — no output)\n\n" : (v_out + "\n");
 
 		v_diag = parse_verilator_output(v_out);
+	} else if (!iverilog_bin.empty()) {
+		verilator_ran = true;
+		lint_tool_name = "Icarus Verilog";
+		std::string iv_cmd = std::format("{} -g2012 -tnull -Wall -s {}",
+		                                 fs_utils::escape_shell_arg(iverilog_bin),
+		                                 fs_utils::escape_shell_arg(target_mod));
+		for (const auto &src : active_sources) {
+			iv_cmd += " " + fs_utils::escape_shell_arg(src);
+		}
+		std::string iv_out = fs_utils::execute_command_sync(iv_cmd, args_.timeout_sec, [&handle]() { return handle.is_cancelled(); });
+		combined_raw_log += "================================================================================\n";
+		combined_raw_log += "=== Stage 1: Icarus Verilog Lint (" + target_mod + ")\n";
+		combined_raw_log += "=== Command: " + iv_cmd + "\n";
+		combined_raw_log += "================================================================================\n";
+		combined_raw_log += iv_out.empty() ? "(clean — no output)\n\n" : (iv_out + "\n");
 
-		if (!v_diag.errors.empty()) {
-			std::string log_err;
-			std::string sidecar_uri = persist_compile_logs(combined_raw_log, log_err);
-			size_t total_lines = count_log_lines(combined_raw_log);
+		parse_iverilog_output(iv_out, v_diag.errors, v_diag.correctness_warnings);
+	}
 
-			std::string out = std::format("# Verilog Compile Report: `{}`\n\n", target_mod);
-			out += "- **Status**: **FAILED** (Verilator Syntax / Elaboration Error)\n";
-			out += std::format("- **Target Scope**: {}\n", scope_summary);
-			out += std::format("- **Full Log**: `{}` (per-module: `{}`, {} lines, {} bytes)\n\n",
-			                   display_log_uri, sidecar_uri, total_lines, combined_raw_log.size());
-			out += "## Errors\n\n";
-			for (const auto &e : v_diag.errors) {
-				out += std::format("- `{}`\n", e);
+	if (!v_diag.errors.empty()) {
+		std::string log_err;
+		std::string sidecar_uri = persist_compile_logs(combined_raw_log, log_err);
+		size_t total_lines = count_log_lines(combined_raw_log);
+
+		std::string out = std::format("# Verilog Compile Report: `{}`\n\n", target_mod);
+		out += std::format("- **Status**: **FAILED** ({} Syntax / Elaboration Error)\n", lint_tool_name);
+		out += std::format("- **Target Scope**: {}\n", scope_summary);
+		out += std::format("- **Full Log**: `{}` (per-module: `{}`, {} lines, {} bytes)\n\n",
+		                   display_log_uri, sidecar_uri, total_lines, combined_raw_log.size());
+		out += "## Errors\n\n";
+		for (const auto &e : v_diag.errors) {
+			out += std::format("- `{}`\n", e);
+		}
+		out += format_categorized_warnings(v_diag, {}, {}, display_log_uri);
+		if (args_.style) {
+			out += "\n*Style lint skipped because syntax/elaboration errors were found.*\n";
+		}
+		out += std::format("\n> **Tip**: Inspect full context with `fs_read_lines(path=\"{}\", start_line=1, end_line=100)`.\n",
+		                   sidecar_uri);
+		set_failure(ctx, std::format("{} lint failed", lint_tool_name));
+		return out;
+	}
+
+	// =========================================================================
+	// Stage 1b: Optional Style Lint (Verible / svlint — only after clean Stage 1)
+	// =========================================================================
+	parsed_style_diagnostics style_diag;
+	if (args_.style && !handle.is_cancelled()) {
+		handle.set_stage("Style lint");
+		if (!verible_bin.empty()) {
+			style_diag.tools_ran.push_back("verible-verilog-lint");
+			std::string vb_cmd = fs_utils::escape_shell_arg(verible_bin);
+			fs::path verible_cfg = fs::path(project_root) / ".rules.verible_lint";
+			std::error_code cfg_ec;
+			if (fs::is_regular_file(verible_cfg, cfg_ec)) {
+				vb_cmd += " --rules_config " + fs_utils::escape_shell_arg(verible_cfg.string());
 			}
-			out += format_categorized_warnings(v_diag, {}, {}, display_log_uri);
-			out += std::format("\n> **Tip**: Inspect full context with `fs_read_lines(path=\"{}\", start_line=1, end_line=100)`.\n",
-			                   sidecar_uri);
-			set_failure(ctx, "Verilator compilation failed");
-			return out;
+			for (const auto &src : active_sources) {
+				vb_cmd += " " + fs_utils::escape_shell_arg(src);
+			}
+			std::string vb_out = fs_utils::execute_command_sync(vb_cmd, args_.timeout_sec, [&handle]() { return handle.is_cancelled(); });
+			combined_raw_log += "================================================================================\n";
+			combined_raw_log += "=== Stage 1b: verible-verilog-lint (" + target_mod + ")\n";
+			combined_raw_log += "=== Command: " + vb_cmd + "\n";
+			combined_raw_log += "================================================================================\n";
+			combined_raw_log += vb_out.empty() ? "(clean — no output)\n\n" : (vb_out + "\n");
+			auto vb_findings = parse_verible_lint_output(vb_out);
+			style_diag.findings.insert(style_diag.findings.end(), vb_findings.begin(), vb_findings.end());
+		}
+		if (!svlint_bin.empty() && !handle.is_cancelled()) {
+			style_diag.tools_ran.push_back("svlint");
+			std::string sv_cmd = fs_utils::escape_shell_arg(svlint_bin);
+			fs::path svlint_cfg = fs::path(project_root) / ".svlint.toml";
+			std::error_code cfg_ec;
+			if (fs::is_regular_file(svlint_cfg, cfg_ec)) {
+				sv_cmd += " --config " + fs_utils::escape_shell_arg(svlint_cfg.string());
+			}
+			for (const auto &src : active_sources) {
+				sv_cmd += " " + fs_utils::escape_shell_arg(src);
+			}
+			std::string sv_out = fs_utils::execute_command_sync(sv_cmd, args_.timeout_sec, [&handle]() { return handle.is_cancelled(); });
+			combined_raw_log += "================================================================================\n";
+			combined_raw_log += "=== Stage 1b: svlint (" + target_mod + ")\n";
+			combined_raw_log += "=== Command: " + sv_cmd + "\n";
+			combined_raw_log += "================================================================================\n";
+			combined_raw_log += sv_out.empty() ? "(clean — no output)\n\n" : (sv_out + "\n");
+			auto sv_findings = parse_svlint_output(sv_out);
+			style_diag.findings.insert(style_diag.findings.end(), sv_findings.begin(), sv_findings.end());
 		}
 	}
 
@@ -616,7 +777,8 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 		size_t total_lines = count_log_lines(combined_raw_log);
 
 		std::string out = std::format("# Verilog Lint Report: `{}`\n\n", target_mod);
-		out += std::format("- **Status**: **PASSED** (Lint Only, {:.2f}s)\n", elapsed_s);
+		out += std::format("- **Status**: **PASSED** ({}, {:.2f}s)\n",
+		                   args_.style ? "Lint + Style" : "Lint Only", elapsed_s);
 		out += std::format("- **Target Scope**: {}\n", scope_summary);
 		out += std::format("- **Diagnostics Summary**: {} correctness warning(s), {} style/unused note(s)\n",
 		                   v_diag.correctness_warnings.size(), v_diag.style_warnings.size());
@@ -629,9 +791,13 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 			out += "\n*No lint warnings or errors reported.*\n";
 		}
 
+		if (args_.style) {
+			out += format_style_diagnostics_markdown(style_diag, sidecar_uri);
+		}
+
 		out_ok = true;
-		out_summary = "Lint passed";
-		set_success(ctx, "Lint passed");
+		out_summary = args_.style ? "Lint + style check complete" : "Lint passed";
+		set_success(ctx, out_summary);
 		return out;
 	}
 
@@ -906,6 +1072,9 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 	}
 
 	out += format_categorized_warnings(v_diag, y_diag.warnings, p_diag.warnings, args_.requested_output_file);
+	if (args_.style) {
+		out += format_style_diagnostics_markdown(style_diag, sidecar_uri);
+	}
 
 	if (!y_diag.stat_block.empty()) {
 		out += std::format("\n## Synthesis Cell Statistics (`{}`)\n\n```text\n{}```\n", target_mod, y_diag.stat_block);
