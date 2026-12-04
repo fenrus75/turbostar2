@@ -945,27 +945,75 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 	}
 
 	std::string top_mod = cfg.top_module.empty() ? "main" : cfg.top_module;
+	if (!fpga_project_settings::is_valid_verilog_identifier(top_mod)) {
+		out_error = std::format("Invalid top_module identifier '{}'", top_mod);
+		return false;
+	}
+
+	// Pre-validate all untrusted FPGA config fields BEFORE launching Yosys or nextpnr
+	std::string safe_yosys_args;
+	if (!cfg.yosys_synth_args.empty()) {
+		std::string ys_err;
+		if (!fpga_project_settings::format_safe_yosys_args(cfg.yosys_synth_args, safe_yosys_args, ys_err)) {
+			out_error = std::format("Invalid yosys_synth_args in project configuration: {}", ys_err);
+			return false;
+		}
+	}
+
+	std::string safe_device_flag;
+	if (!cfg.device.empty()) {
+		std::string dev_err;
+		if (!fpga_project_settings::format_safe_device_flag(cfg.device, safe_device_flag, dev_err)) {
+			out_error = std::format("Invalid device in project configuration: {}", dev_err);
+			return false;
+		}
+	}
+
+	std::string safe_package_flag;
+	if (!cfg.package.empty()) {
+		std::string pkg_err;
+		if (!fpga_project_settings::format_safe_package_flag(cfg.package, safe_package_flag, pkg_err)) {
+			out_error = std::format("Invalid package in project configuration: {}", pkg_err);
+			return false;
+		}
+	}
+
+	std::string safe_extra_pnr;
+	if (!cfg.nextpnr_args.empty()) {
+		std::string cli_err;
+		if (!fpga_project_settings::format_safe_cli_args(cfg.nextpnr_args, safe_extra_pnr, cli_err)) {
+			out_error = std::format("Invalid nextpnr_args in project configuration: {}", cli_err);
+			return false;
+		}
+	}
+
+	std::string quoted_synth_json;
+	std::string qjson_err;
+	if (!fpga_project_settings::quote_yosys_path(synth_json.string(), quoted_synth_json, qjson_err)) {
+		out_error = std::format("Invalid temporary netlist path for Yosys: {}", qjson_err);
+		return false;
+	}
 
 	// 1. Run Yosys with each source file passed as a separate argument
 	std::string synth_pass;
 	if (cfg.target == "ice40") {
 		synth_pass = "synth_ice40";
-		if (!cfg.yosys_synth_args.empty()) {
-			synth_pass += " " + cfg.yosys_synth_args;
+		if (!safe_yosys_args.empty()) {
+			synth_pass += " " + safe_yosys_args;
 		} else {
 			synth_pass += " -abc9";
 		}
-		synth_pass += " -top " + top_mod + " -json " + synth_json.string();
+		synth_pass += std::format(" -top {} -json {}", top_mod, quoted_synth_json);
 	} else if (cfg.target == "ecp5") {
 		synth_pass = "synth_ecp5";
-		if (!cfg.yosys_synth_args.empty()) {
-			synth_pass += " " + cfg.yosys_synth_args;
+		if (!safe_yosys_args.empty()) {
+			synth_pass += " " + safe_yosys_args;
 		} else {
 			synth_pass += " -abc9";
 		}
-		synth_pass += " -top " + top_mod + " -json " + synth_json.string();
+		synth_pass += std::format(" -top {} -json {}", top_mod, quoted_synth_json);
 	} else {
-		synth_pass = "synth -top " + top_mod + "; write_json " + synth_json.string();
+		synth_pass = std::format("synth -top {}; write_json {}", top_mod, quoted_synth_json);
 	}
 
 	std::string yosys_cmd = "yosys -p " + fs_utils::escape_shell_arg(synth_pass);
@@ -991,22 +1039,14 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 	if (cfg.target == "ice40") {
 		pnr_args += " --asc " + fs_utils::escape_shell_arg(asc_file.string());
 		pnr_args += " --placer heap";
-		if (!cfg.device.empty()) {
-			if (cfg.device.starts_with("-")) {
-				pnr_args += " " + cfg.device;
-			} else {
-				pnr_args += " --" + cfg.device;
-			}
+		if (!safe_device_flag.empty()) {
+			pnr_args += " " + safe_device_flag;
 		} else {
 			pnr_args += " --hx8k";
 		}
 
-		if (!cfg.package.empty()) {
-			if (cfg.package.starts_with("-")) {
-				pnr_args += " " + cfg.package;
-			} else {
-				pnr_args += " --package " + cfg.package;
-			}
+		if (!safe_package_flag.empty()) {
+			pnr_args += " " + safe_package_flag;
 		}
 
 		if (!cfg.pcf_file.empty()) {
@@ -1023,16 +1063,8 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 		}
 	}
 
-	if (!cfg.nextpnr_args.empty()) {
-		std::string safe_extra_pnr;
-		std::string cli_err;
-		if (!fpga_project_settings::format_safe_cli_args(cfg.nextpnr_args, safe_extra_pnr, cli_err)) {
-			out_error = std::format("Invalid nextpnr_args in project configuration: {}", cli_err);
-			return false;
-		}
-		if (!safe_extra_pnr.empty()) {
-			pnr_args += " " + safe_extra_pnr;
-		}
+	if (!safe_extra_pnr.empty()) {
+		pnr_args += " " + safe_extra_pnr;
 	}
 
 	struct seed_run {

@@ -123,28 +123,48 @@ std::string verilog_pnr_timing_tool::execute_with_handle(agentlib::tool_context 
 	if (cfg.pcf_file.empty() && pcfs.size() == 1) {
 		cfg.pcf_file = pcfs.front();
 	}
+	if (!cfg.pcf_file.empty()) {
+		std::string safe_pcf;
+		std::string pcf_err;
+		if (!ctx.fs_security.validate_access(cfg.pcf_file, agentlib::access_type::read, safe_pcf, pcf_err) ||
+		    !fs_utils::is_regular_file(safe_pcf)) {
+			out_summary = pcf_err.empty() ? "Invalid pcf_file" : pcf_err;
+			set_failure(ctx, out_summary);
+			return std::format("Error: Invalid `pcf_file` in project configuration: {}",
+			                   pcf_err.empty() ? cfg.pcf_file : pcf_err);
+		}
+		cfg.pcf_file = safe_pcf;
+	}
 
 	// Gather synthesizable RTL files
 	fs::path scan_root;
+	bool can_scan_dir = true;
 	if (!args_.safe_file.empty()) {
 		scan_root = fs::path(args_.safe_file).parent_path();
+		std::error_code ec;
+		fs::path canon_proj = fs::weakly_canonical(fs::path(project_root), ec);
+		fs::path canon_scan = fs::weakly_canonical(scan_root, ec);
+		const bool in_proj = fs_utils::is_path_within_root(canon_scan, canon_proj);
+		const bool strictly_in_proj = in_proj && canon_scan != canon_proj;
 		auto is_rtl_root_dir = [&](const fs::path &d) {
 			std::string fname = d.filename().string();
-			std::error_code ec;
+			std::error_code lec;
 			return fname == "sv" || fname == "src" || fname == "rtl" ||
 			       (!cfg.sv_path.empty() && fname == cfg.sv_path) ||
-			       fs::equivalent(d, fs::path(project_root), ec);
+			       fs::equivalent(d, fs::path(project_root), lec);
 		};
-		if (scan_root.has_parent_path() && !is_rtl_root_dir(scan_root)) {
+		if (strictly_in_proj && scan_root.has_parent_path() && !is_rtl_root_dir(scan_root)) {
 			scan_root = scan_root.parent_path();
 		}
+		can_scan_dir = in_proj;
 	} else if (!cfg.sv_path.empty()) {
 		scan_root = fs::path(project_root) / cfg.sv_path;
 	} else {
 		scan_root = fs::path(project_root);
 	}
 
-	std::vector<std::string> sources = verilog::verilog_module_scanner::find_synthesizable_files(scan_root);
+	std::vector<std::string> sources = can_scan_dir ? verilog::verilog_module_scanner::find_synthesizable_files(scan_root)
+	                                                : std::vector<std::string>{};
 	if (sources.empty() && !args_.safe_file.empty()) {
 		sources.push_back(args_.safe_file);
 	}

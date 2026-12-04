@@ -1,6 +1,7 @@
 #include "plugins/verilog/verilog_pnr_timing_validator.h"
 #include "agentlib/tool_registry.h"
 #include "fs_utils.h"
+#include "plugins/verilog/fpga_project_settings.h"
 
 namespace tools
 {
@@ -112,6 +113,10 @@ bool verilog_pnr_timing_validator::validate_args_impl(const nlohmann::json &untr
 			if (!ctx.fs_security.validate_access(untrusted_path, agentlib::access_type::read, canon, out_error)) {
 				return false;
 			}
+			if (!fs_utils::is_regular_file(canon)) {
+				out_error = "Parameter 'timing_report' is not a regular file: " + untrusted_path;
+				return false;
+			}
 			args_.safe_timing_report = canon;
 		}
 	}
@@ -124,6 +129,10 @@ bool verilog_pnr_timing_validator::validate_args_impl(const nlohmann::json &untr
 			if (!ctx.fs_security.validate_access(untrusted_netlist, agentlib::access_type::read, canon, out_error)) {
 				return false;
 			}
+			if (!fs_utils::is_regular_file(canon)) {
+				out_error = "Parameter 'netlist' is not a regular file: " + untrusted_netlist;
+				return false;
+			}
 			args_.safe_netlist = canon;
 		}
 	}
@@ -134,6 +143,10 @@ bool verilog_pnr_timing_validator::validate_args_impl(const nlohmann::json &untr
 		if (!untrusted_file.empty()) {
 			std::string canon;
 			if (!ctx.fs_security.validate_access(untrusted_file, agentlib::access_type::read, canon, out_error)) {
+				return false;
+			}
+			if (!fs_utils::is_regular_file(canon)) {
+				out_error = "Parameter 'file' is not a regular file: " + untrusted_file;
 				return false;
 			}
 			args_.safe_file = canon;
@@ -154,6 +167,9 @@ bool verilog_pnr_timing_validator::validate_args_impl(const nlohmann::json &untr
 			    ctx.fs_security.validate_access(untrusted_mod, agentlib::access_type::read, canon, dummy_err) &&
 			    fs_utils::is_regular_file(canon)) {
 				args_.safe_file = canon;
+			} else if (!verilog::fpga_project_settings::is_valid_verilog_identifier(untrusted_mod)) {
+				out_error = "Invalid 'module' parameter: must be a valid Verilog identifier or readable RTL file path";
+				return false;
 			}
 		}
 	}

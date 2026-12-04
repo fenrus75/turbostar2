@@ -1,12 +1,14 @@
-// Tested source file: src/plugins/verilog/verilog_module_scanner.cpp, src/plugins/verilog/fpga_project_settings.cpp, src/plugins/verilog/verilog_project_settings_validator.cpp, src/plugins/verilog/verilog_compile_validator.cpp, src/plugins/verilog/verilog_compile_tool.cpp, src/plugins/verilog/verilog_logic_depth_validator.cpp, src/plugins/verilog/netlist_graph_analyzer.cpp, src/plugins/verilog/yosys_netlist_reader.cpp
+// Tested source file: src/plugins/verilog/verilog_module_scanner.cpp, src/plugins/verilog/fpga_project_settings.cpp, src/plugins/verilog/verilog_project_settings_validator.cpp, src/plugins/verilog/verilog_compile_validator.cpp, src/plugins/verilog/verilog_compile_tool.cpp, src/plugins/verilog/verilog_logic_depth_validator.cpp, src/plugins/verilog/netlist_graph_analyzer.cpp, src/plugins/verilog/yosys_netlist_reader.cpp, src/plugins/verilog/verilog_pnr_timing_validator.cpp, src/plugins/verilog/nextpnr_timing_analyzer.cpp
 
 #include "agentlib/file_security_manager.h"
 #include "agentlib/tool_context.h"
 #include "plugins/verilog/fpga_project_settings.h"
 #include "plugins/verilog/netlist_graph_analyzer.h"
+#include "plugins/verilog/nextpnr_timing_analyzer.h"
 #include "plugins/verilog/verilog_compile_validator.h"
 #include "plugins/verilog/verilog_logic_depth_validator.h"
 #include "plugins/verilog/verilog_module_scanner.h"
+#include "plugins/verilog/verilog_pnr_timing_validator.h"
 #include "plugins/verilog/verilog_project_settings_validator.h"
 #include "plugins/verilog/yosys_netlist_reader.h"
 #include "test_watchdog.h"
@@ -196,6 +198,59 @@ void test_logic_depth_injection_and_netlist_src_sandbox(const fs::path &sandbox_
 	assert(good_snip.find("assign y = a") != std::string::npos);
 }
 
+void test_pnr_timing_rejects_injection(const fs::path &sandbox_base)
+{
+	const fs::path proj_dir = sandbox_base / "pnr_proj";
+	const fs::path rtl_file = proj_dir / "src" / "top.sv";
+	write_text_file(rtl_file, "module top(input logic a, output logic y); assign y = a; endmodule\n");
+
+	agentlib::file_security_manager sec;
+	sec.set_working_directory(proj_dir.string());
+	sec.add_allowed_root(proj_dir, agentlib::access_type::read);
+	agentlib::tool_context ctx{.fs_security = sec};
+
+	// 1. Read-only verilog_pnr_timing validator must reject injection in 'module'
+	tools::verilog_pnr_timing_validator pnr_val;
+	std::string err;
+	assert(!pnr_val.validate_args(
+		nlohmann::json{{"module", "top; !touch /tmp/pwned #"}}, ctx, err));
+	assert(pnr_val.validate_args(
+		nlohmann::json{{"module", "top"}}, ctx, err));
+
+	// 2. nextpnr_timing_analyzer::synthesize_and_route must reject malicious fpga_target_config
+	//    fields BEFORE launching Yosys or nextpnr
+	verilog::nextpnr_timing_analyzer pnr;
+	std::vector<std::string> srcs{rtl_file.string()};
+
+	verilog::fpga_target_config bad_mod;
+	bad_mod.target = "ice40";
+	bad_mod.top_module = "top; !id #";
+	assert(!pnr.synthesize_and_route(bad_mod, srcs, err));
+	assert(err.find("Invalid") != std::string::npos);
+
+	verilog::fpga_target_config bad_yosys;
+	bad_yosys.target = "ice40";
+	bad_yosys.top_module = "top";
+	bad_yosys.yosys_synth_args = "-abc9; !id";
+	assert(!pnr.synthesize_and_route(bad_yosys, srcs, err));
+	assert(err.find("Invalid") != std::string::npos);
+
+	verilog::fpga_target_config bad_dev;
+	bad_dev.target = "ice40";
+	bad_dev.top_module = "top";
+	bad_dev.device = "hx8k; touch /tmp/pwned";
+	assert(!pnr.synthesize_and_route(bad_dev, srcs, err));
+	assert(err.find("Invalid") != std::string::npos);
+
+	verilog::fpga_target_config bad_pkg;
+	bad_pkg.target = "ice40";
+	bad_pkg.top_module = "top";
+	bad_pkg.device = "hx8k";
+	bad_pkg.package = "ct256 $(id)";
+	assert(!pnr.synthesize_and_route(bad_pkg, srcs, err));
+	assert(err.find("Invalid") != std::string::npos);
+}
+
 } // namespace
 
 int main()
@@ -210,6 +265,7 @@ int main()
 	test_readmem_sandbox_blocks_ancestor_and_symlink_escape(tmp_dir);
 	test_fpga_settings_and_compile_reject_injection(tmp_dir);
 	test_logic_depth_injection_and_netlist_src_sandbox(tmp_dir);
+	test_pnr_timing_rejects_injection(tmp_dir);
 
 	fs::remove_all(tmp_dir, ec);
 	std::cout << "All test_verilog_security tests passed!\n";
