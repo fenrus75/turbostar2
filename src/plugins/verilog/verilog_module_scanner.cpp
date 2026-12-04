@@ -96,7 +96,8 @@ std::vector<std::string> verilog_module_scanner::find_synthesizable_files(const 
 	std::error_code ec;
 
 	if (std::filesystem::is_regular_file(root, ec)) {
-		if (!is_ignored_file(root)) {
+		// Check only filename rules for an explicitly passed single file (not ancestor dirs above root)
+		if (!is_ignored_file(root.filename())) {
 			auto ext = root.extension().string();
 			if (ext == ".sv" || ext == ".v") {
 				sv_files.push_back(root.string());
@@ -108,11 +109,24 @@ std::vector<std::string> verilog_module_scanner::find_synthesizable_files(const 
 		std::filesystem::recursive_directory_iterator end;
 		while (!ec && it != end) {
 			std::error_code entry_ec;
-			if (it->is_regular_file(entry_ec) && !entry_ec) {
-				if (!is_ignored_file(it->path())) {
-					auto ext = it->path().extension().string();
-					if (ext == ".sv" || ext == ".v") {
-						sv_files.push_back(it->path().string());
+			if (it->is_directory(entry_ec) && !entry_ec) {
+				std::string dname = it->path().filename().string();
+				if ((dname.size() > 1 && dname[0] == '.' && dname != "..") ||
+				    dname == "build" || dname == "obj_dir" || dname == "tb" ||
+				    dname == "testbench" || dname == "formal" || dname == "templates" ||
+				    dname == "subprojects" || dname == "node_modules") {
+					it.disable_recursion_pending();
+				}
+			} else {
+				entry_ec.clear();
+				if (it->is_regular_file(entry_ec) && !entry_ec) {
+					std::filesystem::path rel = std::filesystem::relative(it->path(), root, entry_ec);
+					const std::filesystem::path &check_p = (!entry_ec && !rel.empty()) ? rel : it->path().filename();
+					if (!is_ignored_file(check_p)) {
+						auto ext = it->path().extension().string();
+						if (ext == ".sv" || ext == ".v") {
+							sv_files.push_back(it->path().string());
+						}
 					}
 				}
 			}
@@ -245,8 +259,22 @@ std::vector<std::string> verilog_module_scanner::find_testbench_files(const std:
 		std::filesystem::recursive_directory_iterator end;
 		while (!ec && it != end) {
 			std::error_code entry_ec;
-			if (it->is_regular_file(entry_ec) && !entry_ec && is_testbench_file(it->path())) {
-				tb_files.push_back(it->path().string());
+			if (it->is_directory(entry_ec) && !entry_ec) {
+				std::string dname = it->path().filename().string();
+				if ((dname.size() > 1 && dname[0] == '.' && dname != "..") ||
+				    dname == "build" || dname == "obj_dir" || dname == "templates" ||
+				    dname == "subprojects" || dname == "node_modules") {
+					it.disable_recursion_pending();
+				}
+			} else {
+				entry_ec.clear();
+				if (it->is_regular_file(entry_ec) && !entry_ec) {
+					std::filesystem::path rel = std::filesystem::relative(it->path(), root, entry_ec);
+					const std::filesystem::path &check_p = (!entry_ec && !rel.empty()) ? rel : it->path().filename();
+					if (is_testbench_file(check_p)) {
+						tb_files.push_back(it->path().string());
+					}
+				}
 			}
 			it.increment(ec);
 			if (ec) {

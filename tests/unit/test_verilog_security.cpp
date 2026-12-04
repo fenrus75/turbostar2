@@ -344,6 +344,30 @@ void test_vcd_tools_purity_and_sidecar_write_validation(const fs::path &sandbox_
 		nlohmann::json{{"path", "dump.vcd"}, {"clear", true}}, ro_ctx, err));
 }
 
+void test_module_scanner_ignores_ancestor_dot_or_build_dirs(const fs::path &sandbox_base)
+{
+	// Workspace nested inside dot-prefixed and "build" ancestor directories
+	// (e.g. ~/.cache/..., .worktrees/..., /build/workspace/...)
+	const fs::path proj_root = sandbox_base / ".dot_cache" / "build" / "rtl_proj";
+	const fs::path rtl_file = proj_root / "src" / "alu.sv";
+	const fs::path tb_file = proj_root / "tb" / "tb_alu.sv";
+	const fs::path git_junk = proj_root / ".git" / "junk.sv";
+	const fs::path build_junk = proj_root / "build" / "gen.sv";
+
+	write_text_file(rtl_file, "module alu(input logic a, output logic y); assign y = a; endmodule\n");
+	write_text_file(tb_file, "module tb_alu; endmodule\n");
+	write_text_file(git_junk, "module junk; endmodule\n");
+	write_text_file(build_junk, "module gen; endmodule\n");
+
+	auto rtl = verilog::verilog_module_scanner::find_synthesizable_files(proj_root);
+	assert(rtl.size() == 1);
+	assert(fs::path(rtl[0]).filename() == "alu.sv");
+
+	auto tbs = verilog::verilog_module_scanner::find_testbench_files(proj_root);
+	assert(tbs.size() == 1);
+	assert(fs::path(tbs[0]).filename() == "tb_alu.sv");
+}
+
 } // namespace
 
 int main()
@@ -361,6 +385,7 @@ int main()
 	test_pnr_timing_rejects_injection(tmp_dir);
 	test_stale_rtl_warning_blocks_parent_escape(tmp_dir);
 	test_vcd_tools_purity_and_sidecar_write_validation(tmp_dir);
+	test_module_scanner_ignores_ancestor_dot_or_build_dirs(tmp_dir);
 
 	fs::remove_all(tmp_dir, ec);
 	std::cout << "All test_verilog_security tests passed!\n";
