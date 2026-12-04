@@ -1,12 +1,18 @@
-// Tested source file: src/plugins/verilog/verilog_module_scanner.cpp
+// Tested source file: src/plugins/verilog/verilog_module_scanner.cpp, src/plugins/verilog/fpga_project_settings.cpp, src/plugins/verilog/verilog_project_settings_validator.cpp, src/plugins/verilog/verilog_compile_validator.cpp, src/plugins/verilog/verilog_compile_tool.cpp
 
+#include "agentlib/file_security_manager.h"
+#include "agentlib/tool_context.h"
+#include "plugins/verilog/fpga_project_settings.h"
+#include "plugins/verilog/verilog_compile_validator.h"
 #include "plugins/verilog/verilog_module_scanner.h"
+#include "plugins/verilog/verilog_project_settings_validator.h"
 #include "test_watchdog.h"
 
 #include <cassert>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <nlohmann/json.hpp>
 #include <string>
 #include <vector>
 
@@ -81,6 +87,55 @@ void test_readmem_sandbox_blocks_ancestor_and_symlink_escape(const fs::path &san
 	assert(staged.size() == 1 && staged[0] == "data/init.hex");
 }
 
+void test_fpga_settings_and_compile_reject_injection(const fs::path &sandbox_base)
+{
+	const fs::path proj_dir = sandbox_base / "fpga_proj";
+	std::error_code ec;
+	fs::create_directories(proj_dir, ec);
+
+	agentlib::file_security_manager sec;
+	sec.set_working_directory(proj_dir.string());
+	sec.add_allowed_root(proj_dir, agentlib::access_type::write);
+
+	agentlib::tool_context ctx{.fs_security = sec};
+	tools::verilog_project_settings_validator settings_val;
+	std::string err;
+
+	// Shell injection via device
+	assert(!settings_val.validate_args(
+		nlohmann::json{{"action", "set"}, {"device", "hx8k; touch /tmp/pwned"}}, ctx, err));
+	// Shell injection via package
+	assert(!settings_val.validate_args(
+		nlohmann::json{{"action", "set"}, {"package", "ct256 $(id)"}}, ctx, err));
+	// Yosys -p shell escape (!cmd) via yosys_synth_args
+	assert(!settings_val.validate_args(
+		nlohmann::json{{"action", "set"}, {"yosys_synth_args", "-abc9; !touch /tmp/pwned"}}, ctx, err));
+	// Yosys -p shell escape via top_module
+	assert(!settings_val.validate_args(
+		nlohmann::json{{"action", "set"}, {"top_module", "top; !id #"}}, ctx, err));
+	// Invalid target
+	assert(!settings_val.validate_args(
+		nlohmann::json{{"action", "set"}, {"target", "ice40; id"}}, ctx, err));
+
+	// Valid settings must still be accepted
+	assert(settings_val.validate_args(
+		nlohmann::json{
+			{"action", "set"},
+			{"target", "ice40"},
+			{"device", "hx8k"},
+			{"package", "ct256"},
+			{"top_module", "cpu_top"},
+			{"yosys_synth_args", "-abc9 -dffe_min_ce_use 4"}},
+		ctx, err));
+
+	// verilog_compile must also reject Yosys -p injection in module name
+	tools::verilog_compile_validator compile_val;
+	assert(!compile_val.validate_args(
+		nlohmann::json{{"module", "top; !touch /tmp/pwned"}}, ctx, err));
+	assert(compile_val.validate_args(
+		nlohmann::json{{"module", "cpu_top"}}, ctx, err));
+}
+
 } // namespace
 
 int main()
@@ -93,6 +148,7 @@ int main()
 	fs::create_directories(tmp_dir, ec);
 
 	test_readmem_sandbox_blocks_ancestor_and_symlink_escape(tmp_dir);
+	test_fpga_settings_and_compile_reject_injection(tmp_dir);
 
 	fs::remove_all(tmp_dir, ec);
 	std::cout << "All test_verilog_security tests passed!\n";

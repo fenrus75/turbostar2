@@ -637,29 +637,50 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 	// Stage 2: Yosys Synthesis
 	// =========================================================================
 	std::string tmp_dir = fs_utils::get_project_tmp_dir();
+	if (!verilog::fpga_project_settings::is_valid_verilog_identifier(target_mod)) {
+		set_failure(ctx, "Invalid target module identifier");
+		return std::format("Error: Invalid target module identifier '{}'", target_mod);
+	}
+
 	fs::path synth_json = fs::path(tmp_dir) / std::format("compile_{}_synth.json", target_mod);
 	std::error_code ec_rm;
 	fs::remove(synth_json, ec_rm);
 
+	std::string safe_synth_json;
+	std::string path_err;
+	if (!verilog::fpga_project_settings::quote_yosys_path(synth_json.string(), safe_synth_json, path_err)) {
+		set_failure(ctx, path_err);
+		return std::format("Error: {}", path_err);
+	}
+
+	std::string safe_yosys_args;
+	if (!cfg.yosys_synth_args.empty()) {
+		std::string ys_err;
+		if (!verilog::fpga_project_settings::format_safe_yosys_args(cfg.yosys_synth_args, safe_yosys_args, ys_err)) {
+			set_failure(ctx, std::format("Invalid yosys_synth_args: {}", ys_err));
+			return std::format("Error: Invalid `yosys_synth_args` in project configuration: {}", ys_err);
+		}
+	}
+
 	std::string synth_pass;
 	if (cfg.target == "ice40") {
 		synth_pass = "synth_ice40";
-		if (!cfg.yosys_synth_args.empty()) {
-			synth_pass += " " + cfg.yosys_synth_args;
+		if (!safe_yosys_args.empty()) {
+			synth_pass += " " + safe_yosys_args;
 		} else {
 			synth_pass += " -abc9";
 		}
-		synth_pass += " -top " + target_mod + " -json " + synth_json.string() + "; check";
+		synth_pass += std::format(" -top {} -json {}; check", target_mod, safe_synth_json);
 	} else if (cfg.target == "ecp5") {
 		synth_pass = "synth_ecp5";
-		if (!cfg.yosys_synth_args.empty()) {
-			synth_pass += " " + cfg.yosys_synth_args;
+		if (!safe_yosys_args.empty()) {
+			synth_pass += " " + safe_yosys_args;
 		} else {
 			synth_pass += " -abc9";
 		}
-		synth_pass += " -top " + target_mod + " -json " + synth_json.string() + "; check";
+		synth_pass += std::format(" -top {} -json {}; check", target_mod, safe_synth_json);
 	} else {
-		synth_pass = "synth -top " + target_mod + "; check; stat; write_json " + synth_json.string();
+		synth_pass = std::format("synth -top {}; check; stat; write_json {}", target_mod, safe_synth_json);
 	}
 	std::string yosys_cmd = fs_utils::escape_shell_arg(yosys_bin) + " -p " + fs_utils::escape_shell_arg(synth_pass);
 	for (const auto &src : active_sources) {
@@ -735,15 +756,35 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 					pnr_args += " --asc " + fs_utils::escape_shell_arg(asc_file.string());
 					pnr_args += " --placer heap";
 					if (!cfg.device.empty()) {
-						pnr_args += cfg.device.starts_with("-") ? (" " + cfg.device) : (" --" + cfg.device);
+						std::string safe_dev;
+						std::string dev_err;
+						if (!verilog::fpga_project_settings::format_safe_device_flag(cfg.device, safe_dev, dev_err)) {
+							set_failure(ctx, std::format("Invalid device: {}", dev_err));
+							return std::format("Error: Invalid `device` in project configuration: {}", dev_err);
+						}
+						pnr_args += " " + safe_dev;
 					} else {
 						pnr_args += " --hx8k";
 					}
 					if (!cfg.package.empty()) {
-						pnr_args += cfg.package.starts_with("-") ? (" " + cfg.package) : (" --package " + cfg.package);
+						std::string safe_pkg;
+						std::string pkg_err;
+						if (!verilog::fpga_project_settings::format_safe_package_flag(cfg.package, safe_pkg, pkg_err)) {
+							set_failure(ctx, std::format("Invalid package: {}", pkg_err));
+							return std::format("Error: Invalid `package` in project configuration: {}", pkg_err);
+						}
+						pnr_args += " " + safe_pkg;
 					}
 					if (!cfg.pcf_file.empty()) {
-						pnr_args += " --pcf " + fs_utils::escape_shell_arg(cfg.pcf_file);
+						std::string safe_pcf;
+						std::string pcf_err;
+						if (!ctx.fs_security.validate_access(cfg.pcf_file, agentlib::access_type::read, safe_pcf, pcf_err) ||
+						    !fs_utils::is_regular_file(safe_pcf)) {
+							set_failure(ctx, std::format("Invalid pcf_file: {}", pcf_err.empty() ? "not a regular file" : pcf_err));
+							return std::format("Error: Invalid `pcf_file` in project configuration: {}",
+							                   pcf_err.empty() ? cfg.pcf_file : pcf_err);
+						}
+						pnr_args += " --pcf " + fs_utils::escape_shell_arg(safe_pcf);
 					}
 					if (cfg.freq_mhz > 0.0) {
 						pnr_args += std::format(" --freq {:.1f}", cfg.freq_mhz);

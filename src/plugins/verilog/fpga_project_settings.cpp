@@ -101,6 +101,169 @@ bool fpga_project_settings::format_safe_cli_args(std::string_view untrusted_args
 	return true;
 }
 
+bool fpga_project_settings::is_valid_verilog_identifier(std::string_view untrusted_ident) noexcept
+{
+	if (untrusted_ident.empty() || untrusted_ident.size() > 256) {
+		return false;
+	}
+	unsigned char first = static_cast<unsigned char>(untrusted_ident.front());
+	if (!std::isalpha(first) && first != '_') {
+		return false;
+	}
+	for (unsigned char c : untrusted_ident.substr(1)) {
+		if (!std::isalnum(c) && c != '_' && c != '$') {
+			return false;
+		}
+	}
+	return true;
+}
+
+bool fpga_project_settings::is_valid_target(std::string_view untrusted_target) noexcept
+{
+	return untrusted_target == "ice40" || untrusted_target == "ecp5" || untrusted_target == "generic" ||
+	       untrusted_target == "xilinx" || untrusted_target == "gowin";
+}
+
+bool fpga_project_settings::format_safe_device_flag(std::string_view untrusted_device,
+                                                    std::string &out_escaped,
+                                                    std::string &out_error)
+{
+	out_escaped.clear();
+	out_error.clear();
+	if (untrusted_device.empty() || untrusted_device.size() > 128) {
+		out_error = "Device name must be 1..128 characters";
+		return false;
+	}
+	if (untrusted_device.find("..") != std::string_view::npos) {
+		out_error = std::format("Unsafe '..' sequence in device '{}'", untrusted_device);
+		return false;
+	}
+	for (unsigned char c : untrusted_device) {
+		if (!std::isalnum(c) && c != '-' && c != '_' && c != '.') {
+			out_error = std::format("Disallowed character in device '{}'", untrusted_device);
+			return false;
+		}
+	}
+	std::string flag = untrusted_device.starts_with("-")
+	                       ? std::string(untrusted_device)
+	                       : std::format("--{}", untrusted_device);
+	out_escaped = fs_utils::escape_shell_arg(flag);
+	return true;
+}
+
+bool fpga_project_settings::format_safe_package_flag(std::string_view untrusted_package,
+                                                     std::string &out_escaped,
+                                                     std::string &out_error)
+{
+	out_escaped.clear();
+	out_error.clear();
+	if (untrusted_package.empty() || untrusted_package.size() > 128) {
+		out_error = "Package name must be 1..128 characters";
+		return false;
+	}
+	// Tokenize on spaces/tabs only (reject newlines/control chars)
+	std::vector<std::string_view> tokens;
+	size_t pos = 0;
+	while (pos < untrusted_package.size()) {
+		while (pos < untrusted_package.size() && (untrusted_package[pos] == ' ' || untrusted_package[pos] == '\t')) {
+			++pos;
+		}
+		if (pos >= untrusted_package.size()) {
+			break;
+		}
+		size_t end = pos;
+		while (end < untrusted_package.size() && untrusted_package[end] != ' ' && untrusted_package[end] != '\t') {
+			++end;
+		}
+		tokens.push_back(untrusted_package.substr(pos, end - pos));
+		pos = end;
+	}
+	if (tokens.empty() || tokens.size() > 2) {
+		out_error = std::format("Invalid package specification '{}'", untrusted_package);
+		return false;
+	}
+	for (std::string_view tok : tokens) {
+		if (tok.find("..") != std::string_view::npos) {
+			out_error = std::format("Unsafe '..' sequence in package '{}'", tok);
+			return false;
+		}
+		for (unsigned char c : tok) {
+			if (!std::isalnum(c) && c != '-' && c != '_' && c != '.') {
+				out_error = std::format("Disallowed character in package '{}'", tok);
+				return false;
+			}
+		}
+	}
+	if (tokens.size() == 1 && !tokens[0].starts_with("-")) {
+		out_escaped = std::format("--package {}", fs_utils::escape_shell_arg(tokens[0]));
+	} else {
+		for (std::string_view tok : tokens) {
+			if (!out_escaped.empty()) {
+				out_escaped.push_back(' ');
+			}
+			out_escaped += fs_utils::escape_shell_arg(tok);
+		}
+	}
+	return true;
+}
+
+bool fpga_project_settings::format_safe_yosys_args(std::string_view untrusted_args,
+                                                   std::string &out_safe,
+                                                   std::string &out_error)
+{
+	out_safe.clear();
+	out_error.clear();
+	size_t pos = 0;
+	while (pos < untrusted_args.size()) {
+		while (pos < untrusted_args.size() && (untrusted_args[pos] == ' ' || untrusted_args[pos] == '\t')) {
+			++pos;
+		}
+		if (pos >= untrusted_args.size()) {
+			break;
+		}
+		size_t end = pos;
+		while (end < untrusted_args.size() && untrusted_args[end] != ' ' && untrusted_args[end] != '\t') {
+			++end;
+		}
+		std::string_view tok = untrusted_args.substr(pos, end - pos);
+		if (tok.find("..") != std::string_view::npos) {
+			out_error = std::format("Unsafe '..' sequence in Yosys argument '{}'", tok);
+			return false;
+		}
+		for (unsigned char c : tok) {
+			bool ok = std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '=';
+			if (!ok) {
+				out_error = std::format("Disallowed character in Yosys argument '{}'", tok);
+				return false;
+			}
+		}
+		if (!out_safe.empty()) {
+			out_safe.push_back(' ');
+		}
+		out_safe.append(tok);
+		pos = end;
+	}
+	return true;
+}
+
+bool fpga_project_settings::quote_yosys_path(std::string_view path, std::string &out_quoted, std::string &out_error)
+{
+	out_quoted.clear();
+	out_error.clear();
+	if (path.empty()) {
+		out_error = "Empty path for Yosys script";
+		return false;
+	}
+	for (unsigned char c : path) {
+		if (c == '"' || c == '\n' || c == '\r' || c == '\0' || c == ';' || c == '`') {
+			out_error = "Disallowed control or quote character in Yosys path";
+			return false;
+		}
+	}
+	out_quoted = std::format("\"{}\"", path);
+	return true;
+}
+
 fpga_system_tools fpga_project_settings::detect_system_tools(std::string_view configured_sby_path, bool probe_versions)
 {
 	fpga_system_tools tools;

@@ -2,6 +2,7 @@
 
 #include "agentlib/tool_registry.h"
 #include "fs_utils.h"
+#include "plugins/verilog/fpga_project_settings.h"
 
 namespace tools
 {
@@ -87,6 +88,9 @@ bool verilog_compile_validator::validate_args_impl(const nlohmann::json &untrust
 					return false;
 				}
 				args_.safe_file = safe_file;
+			} else if (!verilog::fpga_project_settings::is_valid_verilog_identifier(untrusted_mod)) {
+				out_error = "Invalid 'module' parameter: must be a valid Verilog identifier or .sv/.v file path";
+				return false;
 			}
 		}
 	}

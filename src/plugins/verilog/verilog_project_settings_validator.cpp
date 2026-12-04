@@ -94,7 +94,7 @@ std::unordered_map<std::string, std::string> verilog_project_settings_validator:
 }
 
 bool verilog_project_settings_validator::validate_args_impl(const nlohmann::json &untrusted_args,
-                                                           const agentlib::tool_context &/*ctx*/,
+                                                           const agentlib::tool_context &ctx,
                                                            std::string &out_error) const
 {
 	args_ = verilog_project_settings_args{};
@@ -109,30 +109,92 @@ bool verilog_project_settings_validator::validate_args_impl(const nlohmann::json
 	}
 
 	if (untrusted_args.contains("target") && untrusted_args["target"].is_string()) {
-		args_.target = untrusted_args["target"].get<std::string>();
+		std::string untrusted_target = untrusted_args["target"].get<std::string>();
+		if (!untrusted_target.empty() && !verilog::fpga_project_settings::is_valid_target(untrusted_target)) {
+			out_error = "Invalid 'target' parameter: must be one of 'ice40', 'ecp5', 'generic', 'xilinx', or 'gowin'";
+			return false;
+		}
+		args_.target = untrusted_target;
 	}
 	if (untrusted_args.contains("device") && untrusted_args["device"].is_string()) {
-		args_.device = untrusted_args["device"].get<std::string>();
+		std::string untrusted_dev = untrusted_args["device"].get<std::string>();
+		if (!untrusted_dev.empty()) {
+			std::string safe_dev;
+			std::string dev_err;
+			if (!verilog::fpga_project_settings::format_safe_device_flag(untrusted_dev, safe_dev, dev_err)) {
+				out_error = std::format("Invalid 'device': {}", dev_err);
+				return false;
+			}
+		}
+		args_.device = untrusted_dev;
 	}
 	if (untrusted_args.contains("package") && untrusted_args["package"].is_string()) {
-		args_.package = untrusted_args["package"].get<std::string>();
+		std::string untrusted_pkg = untrusted_args["package"].get<std::string>();
+		if (!untrusted_pkg.empty()) {
+			std::string safe_pkg;
+			std::string pkg_err;
+			if (!verilog::fpga_project_settings::format_safe_package_flag(untrusted_pkg, safe_pkg, pkg_err)) {
+				out_error = std::format("Invalid 'package': {}", pkg_err);
+				return false;
+			}
+		}
+		args_.package = untrusted_pkg;
 	}
 	if (untrusted_args.contains("top_module") && untrusted_args["top_module"].is_string()) {
-		args_.top_module = untrusted_args["top_module"].get<std::string>();
+		std::string untrusted_top = untrusted_args["top_module"].get<std::string>();
+		if (!untrusted_top.empty() && !verilog::fpga_project_settings::is_valid_verilog_identifier(untrusted_top)) {
+			out_error = "Invalid 'top_module': must be a valid Verilog identifier";
+			return false;
+		}
+		args_.top_module = untrusted_top;
 	}
 	if (untrusted_args.contains("freq_mhz") && untrusted_args["freq_mhz"].is_number()) {
 		args_.freq_mhz = untrusted_args["freq_mhz"].get<double>();
 	}
 	if (untrusted_args.contains("pcf_file") && untrusted_args["pcf_file"].is_string()) {
-		args_.pcf_file = untrusted_args["pcf_file"].get<std::string>();
+		std::string untrusted_pcf = untrusted_args["pcf_file"].get<std::string>();
+		if (!untrusted_pcf.empty()) {
+			std::string safe_pcf;
+			if (!ctx.fs_security.validate_access(untrusted_pcf, agentlib::access_type::read, safe_pcf, out_error)) {
+				return false;
+			}
+			if (!fs_utils::is_regular_file(safe_pcf)) {
+				out_error = std::format("Invalid 'pcf_file': not a regular file: {}", untrusted_pcf);
+				return false;
+			}
+		}
+		args_.pcf_file = untrusted_pcf;
 	}
 	if (untrusted_args.contains("sv_path") && untrusted_args["sv_path"].is_string()) {
-		args_.sv_path = untrusted_args["sv_path"].get<std::string>();
+		std::string untrusted_sv = untrusted_args["sv_path"].get<std::string>();
+		if (!untrusted_sv.empty()) {
+			std::string safe_sv;
+			if (!ctx.fs_security.validate_access(untrusted_sv, agentlib::access_type::read, safe_sv, out_error)) {
+				return false;
+			}
+		}
+		args_.sv_path = untrusted_sv;
 	} else if (untrusted_args.contains("default_sv_path") && untrusted_args["default_sv_path"].is_string()) {
-		args_.sv_path = untrusted_args["default_sv_path"].get<std::string>();
+		std::string untrusted_sv = untrusted_args["default_sv_path"].get<std::string>();
+		if (!untrusted_sv.empty()) {
+			std::string safe_sv;
+			if (!ctx.fs_security.validate_access(untrusted_sv, agentlib::access_type::read, safe_sv, out_error)) {
+				return false;
+			}
+		}
+		args_.sv_path = untrusted_sv;
 	}
 	if (untrusted_args.contains("yosys_synth_args") && untrusted_args["yosys_synth_args"].is_string()) {
-		args_.yosys_synth_args = untrusted_args["yosys_synth_args"].get<std::string>();
+		std::string untrusted_ys = untrusted_args["yosys_synth_args"].get<std::string>();
+		if (!untrusted_ys.empty()) {
+			std::string safe_ys;
+			std::string ys_err;
+			if (!verilog::fpga_project_settings::format_safe_yosys_args(untrusted_ys, safe_ys, ys_err)) {
+				out_error = std::format("Invalid 'yosys_synth_args': {}", ys_err);
+				return false;
+			}
+		}
+		args_.yosys_synth_args = untrusted_ys;
 	}
 	if (untrusted_args.contains("nextpnr_args") && untrusted_args["nextpnr_args"].is_string()) {
 		std::string untrusted_pnr = untrusted_args["nextpnr_args"].get<std::string>();
@@ -164,6 +226,19 @@ bool verilog_project_settings_validator::validate_args_impl(const nlohmann::json
 	}
 	if (untrusted_args.contains("port_depth_goal") && untrusted_args["port_depth_goal"].is_number_integer()) {
 		args_.port_depth_goal = std::clamp(untrusted_args["port_depth_goal"].get<int>(), 0, 100);
+	}
+
+	const bool is_set_action = (args_.action == "set") ||
+	                           !args_.target.empty() || !args_.device.empty() || args_.package.has_value() ||
+	                           !args_.top_module.empty() || (args_.freq_mhz > 0.0) || args_.pcf_file.has_value() ||
+	                           args_.sv_path.has_value() || args_.yosys_synth_args.has_value() ||
+	                           args_.nextpnr_args.has_value() || args_.sby_path.has_value() ||
+	                           !args_.toggle_info.empty() || args_.port_depth_goal.has_value();
+	if (is_set_action) {
+		std::string safe_cfg;
+		if (!ctx.fs_security.validate_access("turbostar.json", agentlib::access_type::write, safe_cfg, out_error)) {
+			return false;
+		}
 	}
 
 	return true;

@@ -91,9 +91,32 @@ public:
 	static void set_cli_mode(bool cli) noexcept;
 	static bool is_cli_mode() noexcept;
 
-	// Validate and shell-escape whitespace-separated CLI flags (e.g. nextpnr_args / yosys_synth_args).
+	// Validate and shell-escape whitespace-separated CLI flags (e.g. nextpnr_args).
 	// Rejects shell metacharacters and '..' traversal; escapes each token with fs_utils::escape_shell_arg.
 	static bool format_safe_cli_args(std::string_view untrusted_args, std::string &out_escaped, std::string &out_error);
+
+	// Validate a strict Verilog/SystemVerilog identifier (^[a-zA-Z_][a-zA-Z0-9_$]*$, max 256 chars).
+	// Blocks shell/Yosys injection characters (;, !, spaces, quotes, $, /, ..).
+	static bool is_valid_verilog_identifier(std::string_view untrusted_ident) noexcept;
+
+	// Validate an FPGA target architecture name against the supported allowlist
+	// ("ice40", "ecp5", "generic", "xilinx", "gowin").
+	static bool is_valid_target(std::string_view untrusted_target) noexcept;
+
+	// Validate and shell-escape a single nextpnr device flag (e.g. "hx8k" -> "'--hx8k'", "--up5k" -> "'--up5k'").
+	static bool format_safe_device_flag(std::string_view untrusted_device, std::string &out_escaped, std::string &out_error);
+
+	// Validate and shell-escape a nextpnr package flag (e.g. "ct256" -> "--package 'ct256'",
+	// or "--package ct256" -> "'--package' 'ct256'").
+	static bool format_safe_package_flag(std::string_view untrusted_package, std::string &out_escaped, std::string &out_error);
+
+	// Validate whitespace-separated Yosys pass flags (e.g. "-abc9 -dffe_min_ce_use 4").
+	// Strictly blocks Yosys command separators (';'), shell escapes ('!'), quotes, newlines, and '..'.
+	static bool format_safe_yosys_args(std::string_view untrusted_args, std::string &out_safe, std::string &out_error);
+
+	// Safely double-quote a filesystem path for embedding inside a Yosys -p script,
+	// rejecting paths containing quotes or control characters.
+	static bool quote_yosys_path(std::string_view path, std::string &out_quoted, std::string &out_error);
 
 	// Detect EDA tool binaries installed on PATH (and optional configured sby_path).
 	// Set probe_versions=true to also query concise --version strings for core tools.
