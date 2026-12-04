@@ -1629,7 +1629,148 @@ std::string netlist_graph_analyzer::format_port_timing_tag(const port_timing_inf
 	}
 }
 
-std::string netlist_graph_analyzer::annotate_verilog_source(std::string_view untrusted_sv_content, size_t &out_ports_annotated, int port_depth_goal) const
+std::optional<port_timing_change> netlist_graph_analyzer::classify_port_timing_change(
+    std::string_view module_name,
+    std::string_view port_name,
+    std::string_view old_tag,
+    std::string_view new_tag,
+    int port_depth_goal,
+    int new_layers)
+{
+	auto trim_sv = [](std::string_view sv) -> std::string_view {
+		while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+		while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) sv.remove_suffix(1);
+		return sv;
+	};
+
+	std::string_view otag = trim_sv(old_tag);
+	std::string_view ntag = trim_sv(new_tag);
+	if (otag.empty() || ntag.empty() || otag == ntag) {
+		return std::nullopt;
+	}
+
+	enum class timing_tier : uint8_t {
+		other,
+		zero,
+		in_spec,
+		over_spec,
+	};
+
+	auto parse_tier = [port_depth_goal](std::string_view tag) -> std::pair<timing_tier, int> {
+		if (tag == "clock" || tag == "const" || tag == "unused") {
+			return {timing_tier::other, -1};
+		}
+		if (tag == "FLOATING") {
+			return {timing_tier::over_spec, 999999};
+		}
+		if (tag.starts_with("comb") && (tag.size() == 4 || tag[4] == ' ')) {
+			return {timing_tier::in_spec, -1};
+		}
+		if (!tag.empty() && tag[0] >= '0' && tag[0] <= '9') {
+			int val = 0;
+			size_t i = 0;
+			while (i < tag.size() && tag[i] >= '0' && tag[i] <= '9') {
+				if (val < 100000) {
+					val = val * 10 + (tag[i] - '0');
+				}
+				++i;
+			}
+			if (val == 0) {
+				return {timing_tier::zero, 0};
+			}
+			const bool has_bang = (tag.find('!') != std::string_view::npos);
+			if (has_bang || (port_depth_goal > 0 && val > port_depth_goal)) {
+				return {timing_tier::over_spec, val};
+			}
+			return {timing_tier::in_spec, val};
+		}
+		return {timing_tier::other, -1};
+	};
+
+	const auto [old_tier, old_depth] = parse_tier(otag);
+	const auto [new_tier, new_depth] = parse_tier(ntag);
+
+	std::optional<port_timing_change_kind> kind;
+	if (new_tier == timing_tier::over_spec && old_tier != timing_tier::over_spec) {
+		kind = port_timing_change_kind::regressed_over_spec;
+	} else if (old_tier == timing_tier::over_spec && new_tier == timing_tier::over_spec &&
+	           old_depth >= 0 && new_depth > old_depth) {
+		kind = port_timing_change_kind::regressed_over_spec;
+	} else if (old_tier == timing_tier::zero && new_tier == timing_tier::in_spec) {
+		kind = port_timing_change_kind::regressed_from_zero;
+	} else if (old_tier == timing_tier::over_spec &&
+	           (new_tier == timing_tier::in_spec || new_tier == timing_tier::zero)) {
+		kind = port_timing_change_kind::improved_into_spec;
+	} else if (old_tier == timing_tier::in_spec && new_tier == timing_tier::zero) {
+		kind = port_timing_change_kind::improved_to_zero;
+	}
+
+	if (!kind.has_value()) {
+		return std::nullopt;
+	}
+
+	port_timing_change chg;
+	chg.module_name = std::string(module_name);
+	chg.port_name = std::string(port_name);
+	chg.old_tag = std::string(otag);
+	chg.new_tag = std::string(ntag);
+	chg.kind = *kind;
+	chg.new_layers = (new_depth >= 0) ? new_depth : std::max(0, new_layers);
+	return chg;
+}
+
+std::string netlist_graph_analyzer::format_notable_changes_markdown(std::span<const port_timing_change> changes,
+                                                                    size_t max_items)
+{
+	if (changes.empty() || max_items == 0) {
+		return "";
+	}
+
+	std::vector<port_timing_change> sorted(changes.begin(), changes.end());
+	std::stable_sort(sorted.begin(), sorted.end(), [](const port_timing_change &a, const port_timing_change &b) {
+		if (a.kind != b.kind) {
+			return static_cast<uint8_t>(a.kind) < static_cast<uint8_t>(b.kind);
+		}
+		// On regressions, surface the deepest port first.
+		if (a.kind == port_timing_change_kind::regressed_over_spec ||
+		    a.kind == port_timing_change_kind::regressed_from_zero) {
+			if (a.new_layers != b.new_layers) {
+				return a.new_layers > b.new_layers;
+			}
+		}
+		if (a.module_name != b.module_name) {
+			return a.module_name < b.module_name;
+		}
+		return a.port_name < b.port_name;
+	});
+
+	auto kind_label = [](port_timing_change_kind k) -> std::string_view {
+		switch (k) {
+		case port_timing_change_kind::regressed_over_spec: return "[REGRESSION: over goal]";
+		case port_timing_change_kind::regressed_from_zero: return "[REGRESSION: lost reg]";
+		case port_timing_change_kind::improved_into_spec:  return "[IMPROVED: in goal]";
+		case port_timing_change_kind::improved_to_zero:    return "[IMPROVED: registered]";
+		}
+		return "[CHANGED]";
+	};
+
+	std::string md = "\n#### Notable Port Timing Changes\n";
+	const size_t show = std::min(sorted.size(), max_items);
+	for (size_t i = 0; i < show; ++i) {
+		const auto &c = sorted[i];
+		md += std::format("- **{}** `{}.{}`: `{}` -> `{}`\n",
+		                  kind_label(c.kind), c.module_name, c.port_name, c.old_tag, c.new_tag);
+	}
+	if (sorted.size() > show) {
+		md += std::format("_- ... and {} more port timing change(s)._\n", sorted.size() - show);
+	}
+	return md;
+}
+
+std::string netlist_graph_analyzer::annotate_verilog_source(std::string_view untrusted_sv_content,
+                                                            size_t &out_ports_annotated,
+                                                            int port_depth_goal,
+                                                            std::vector<port_timing_change> *out_changes) const
 {
 	out_ports_annotated = 0;
 	if (untrusted_sv_content.empty() || module_name_.empty()) {
@@ -1927,23 +2068,77 @@ std::string netlist_graph_analyzer::annotate_verilog_source(std::string_view unt
 		}
 		line_edit_info info;
 		size_t cpos = line_comment_pos[li];
+		std::map<std::string, std::string> old_port_tags;
 		if (cpos == std::string::npos) {
 			info.code_part = rtrim_str(lines[li]);
 		} else {
 			info.code_part = rtrim_str(std::string_view(lines[li]).substr(0, cpos));
-			std::string cleaned_comment = strip_timing_tags(std::string_view(lines[li]).substr(cpos + 2));
+			std::string_view comment_body = std::string_view(lines[li]).substr(cpos + 2);
+			if (out_changes != nullptr) {
+				size_t tag_start = comment_body.find("[timing:");
+				if (tag_start != std::string_view::npos) {
+					size_t tag_end = comment_body.find(']', tag_start);
+					if (tag_end != std::string_view::npos && tag_end > tag_start + 8) {
+						std::string inner = trim_str(comment_body.substr(tag_start + 8, tag_end - (tag_start + 8)));
+						if (ports_vec.size() == 1 && inner.find(':') == std::string::npos) {
+							old_port_tags[ports_vec[0]->name] = std::move(inner);
+						} else {
+							size_t seg_pos = 0;
+							while (seg_pos < inner.size()) {
+								size_t comma = inner.find(',', seg_pos);
+								std::string_view seg = (comma == std::string::npos)
+								                           ? std::string_view(inner).substr(seg_pos)
+								                           : std::string_view(inner).substr(seg_pos, comma - seg_pos);
+								size_t colon = seg.find(':');
+								if (colon != std::string_view::npos) {
+									std::string pname = trim_str(seg.substr(0, colon));
+									std::string ptag = trim_str(seg.substr(colon + 1));
+									if (!pname.empty() && !ptag.empty()) {
+										old_port_tags[std::move(pname)] = std::move(ptag);
+									}
+								} else if (ports_vec.size() == 1 && seg_pos == 0 && comma == std::string::npos) {
+									old_port_tags[ports_vec[0]->name] = trim_str(seg);
+								}
+								if (comma == std::string::npos) {
+									break;
+								}
+								seg_pos = comma + 1;
+							}
+						}
+					}
+				}
+			}
+			std::string cleaned_comment = strip_timing_tags(comment_body);
 			if (!trim_str(cleaned_comment).empty()) {
 				info.user_comment = cleaned_comment;
 			}
 		}
 
 		if (ports_vec.size() == 1) {
-			info.tag_str = std::format("[timing: {}]", format_port_timing_tag(*ports_vec[0], port_depth_goal));
+			std::string new_tag = format_port_timing_tag(*ports_vec[0], port_depth_goal);
+			if (out_changes != nullptr) {
+				if (auto oit = old_port_tags.find(ports_vec[0]->name); oit != old_port_tags.end()) {
+					if (auto chg = classify_port_timing_change(module_name_, ports_vec[0]->name, oit->second, new_tag,
+					                                           port_depth_goal, ports_vec[0]->layers)) {
+						out_changes->push_back(std::move(*chg));
+					}
+				}
+			}
+			info.tag_str = std::format("[timing: {}]", new_tag);
 		} else {
 			std::string joined;
 			for (size_t p_i = 0; p_i < ports_vec.size(); ++p_i) {
 				if (p_i > 0) joined += ", ";
-				joined += std::format("{}: {}", ports_vec[p_i]->name, format_port_timing_tag(*ports_vec[p_i], port_depth_goal));
+				std::string new_tag = format_port_timing_tag(*ports_vec[p_i], port_depth_goal);
+				if (out_changes != nullptr) {
+					if (auto oit = old_port_tags.find(ports_vec[p_i]->name); oit != old_port_tags.end()) {
+						if (auto chg = classify_port_timing_change(module_name_, ports_vec[p_i]->name, oit->second,
+						                                           new_tag, port_depth_goal, ports_vec[p_i]->layers)) {
+							out_changes->push_back(std::move(*chg));
+						}
+					}
+				}
+				joined += std::format("{}: {}", ports_vec[p_i]->name, new_tag);
 			}
 			info.tag_str = std::format("[timing: {}]", joined);
 		}
@@ -1987,7 +2182,11 @@ std::string netlist_graph_analyzer::annotate_verilog_source(std::string_view unt
 	return result;
 }
 
-bool netlist_graph_analyzer::update_verilog_file_annotations(std::string_view safe_sv_path, size_t &out_ports_annotated, std::string &out_error, int port_depth_goal) const
+bool netlist_graph_analyzer::update_verilog_file_annotations(std::string_view safe_sv_path,
+                                                             size_t &out_ports_annotated,
+                                                             std::string &out_error,
+                                                             int port_depth_goal,
+                                                             std::vector<port_timing_change> *out_changes) const
 {
 	out_ports_annotated = 0;
 	std::string err;
@@ -1997,7 +2196,7 @@ bool netlist_graph_analyzer::update_verilog_file_annotations(std::string_view sa
 		return false;
 	}
 	std::string_view original_sv = mf->string_view();
-	std::string updated = annotate_verilog_source(original_sv, out_ports_annotated, port_depth_goal);
+	std::string updated = annotate_verilog_source(original_sv, out_ports_annotated, port_depth_goal, out_changes);
 	if (updated != original_sv) {
 		mf.reset();
 		std::filesystem::path p(safe_sv_path);

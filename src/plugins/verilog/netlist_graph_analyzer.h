@@ -90,6 +90,24 @@ struct area_summary {
 	size_t total_cells{0};
 };
 
+// Priority-ordered categories for notable per-port boundary timing transitions
+// detected when re-annotating a module's `.sv` header.
+enum class port_timing_change_kind : uint8_t {
+	regressed_over_spec = 0, // Entered over-goal / FLOATING, or over-goal depth increased
+	regressed_from_zero = 1, // Lost boundary register (0 -> comb)
+	improved_into_spec = 2,  // Recovered from over-goal / FLOATING into goal (comb or 0)
+	improved_to_zero = 3,    // Gained boundary register (comb -> 0)
+};
+
+struct port_timing_change {
+	std::string module_name;
+	std::string port_name;
+	std::string old_tag;
+	std::string new_tag;
+	port_timing_change_kind kind{port_timing_change_kind::improved_to_zero};
+	int new_layers{0};
+};
+
 class netlist_graph_analyzer
 {
       public:
@@ -132,8 +150,23 @@ class netlist_graph_analyzer
 	                                                 std::string_view base_dir = "") const;
 	std::string format_area_markdown(std::string_view target_mode = "Generic LUT4") const;
 	static std::string format_port_timing_tag(const port_timing_info &port, int port_depth_goal = 0);
-	std::string annotate_verilog_source(std::string_view untrusted_sv_content, size_t &out_ports_annotated, int port_depth_goal = 0) const;
-	bool update_verilog_file_annotations(std::string_view safe_sv_path, size_t &out_ports_annotated, std::string &out_error, int port_depth_goal = 0) const;
+	static std::optional<port_timing_change> classify_port_timing_change(std::string_view module_name,
+	                                                                     std::string_view port_name,
+	                                                                     std::string_view old_tag,
+	                                                                     std::string_view new_tag,
+	                                                                     int port_depth_goal = 0,
+	                                                                     int new_layers = 0);
+	static std::string format_notable_changes_markdown(std::span<const port_timing_change> changes,
+	                                                   size_t max_items = 5);
+	std::string annotate_verilog_source(std::string_view untrusted_sv_content,
+	                                    size_t &out_ports_annotated,
+	                                    int port_depth_goal = 0,
+	                                    std::vector<port_timing_change> *out_changes = nullptr) const;
+	bool update_verilog_file_annotations(std::string_view safe_sv_path,
+	                                     size_t &out_ports_annotated,
+	                                     std::string &out_error,
+	                                     int port_depth_goal = 0,
+	                                     std::vector<port_timing_change> *out_changes = nullptr) const;
 
 	// Helper to check if a cell type is a sequential element
 	static bool is_sequential_cell_type(std::string_view type) noexcept;

@@ -423,6 +423,122 @@ void test_project_map_family_and_compile_settings_purity()
 	fs::remove_all(ro_dir, ec);
 }
 
+void test_port_timing_change_tracking_and_ranking()
+{
+	using verilog::netlist_graph_analyzer;
+	using verilog::port_timing_change;
+	using verilog::port_timing_change_kind;
+
+	// 1. Classification of all 4 priority tiers
+	auto c_over = netlist_graph_analyzer::classify_port_timing_change("alu", "res", "comb <- Reg", "24 <- Reg!", 20, 24);
+	assert(c_over.has_value() && c_over->kind == port_timing_change_kind::regressed_over_spec);
+
+	auto c_deeper = netlist_graph_analyzer::classify_port_timing_change("alu", "res", "21 <- Reg!", "25 <- Reg!", 20, 25);
+	assert(c_deeper.has_value() && c_deeper->kind == port_timing_change_kind::regressed_over_spec);
+
+	auto c_lost_reg = netlist_graph_analyzer::classify_port_timing_change("fetch", "inst_len", "0 <- Reg", "comb <- Reg", 20, 4);
+	assert(c_lost_reg.has_value() && c_lost_reg->kind == port_timing_change_kind::regressed_from_zero);
+
+	auto c_in_spec = netlist_graph_analyzer::classify_port_timing_change("alu", "flags", "23 <- Reg!", "comb <- Reg", 20, 10);
+	assert(c_in_spec.has_value() && c_in_spec->kind == port_timing_change_kind::improved_into_spec);
+
+	auto c_to_zero = netlist_graph_analyzer::classify_port_timing_change("fetch", "valid", "comb <- Reg", "0 <- Reg", 20, 0);
+	assert(c_to_zero.has_value() && c_to_zero->kind == port_timing_change_kind::improved_to_zero);
+
+	// 2. Legacy exact-number migration within goal produces no false noise; over-goal -> in-spec is an improvement
+	assert(!netlist_graph_analyzer::classify_port_timing_change("alu", "a", "7 -> Reg", "comb -> Reg", 20, 7).has_value());
+	assert(!netlist_graph_analyzer::classify_port_timing_change("alu", "a", "comb -> Reg", "comb -> Reg", 20, 9).has_value());
+	auto c_legacy_fix = netlist_graph_analyzer::classify_port_timing_change("alu", "b", "24 -> Reg", "comb -> Reg", 20, 12);
+	assert(c_legacy_fix.has_value() && c_legacy_fix->kind == port_timing_change_kind::improved_into_spec);
+
+	// 3. Ranking & top-5 cap in format_notable_changes_markdown
+	std::vector<port_timing_change> many{
+	    *c_to_zero,
+	    *c_in_spec,
+	    *c_lost_reg,
+	    *c_over,
+	    *c_deeper,
+	    *netlist_graph_analyzer::classify_port_timing_change("dec", "op", "comb -> Reg", "0 -> Reg", 20, 0),
+	};
+	std::string md = netlist_graph_analyzer::format_notable_changes_markdown(many, 5);
+	size_t pos_deeper = md.find("21 <- Reg!` -> `25 <- Reg!");
+	size_t pos_over = md.find("comb <- Reg` -> `24 <- Reg!");
+	size_t pos_lost = md.find("fetch.inst_len");
+	size_t pos_inspec = md.find("alu.flags");
+	size_t pos_tozero = md.find("dec.op");
+	assert(pos_deeper != std::string::npos);
+	assert(pos_over != std::string::npos);
+	assert(pos_lost != std::string::npos);
+	assert(pos_inspec != std::string::npos);
+	assert(pos_tozero != std::string::npos);
+	assert(pos_deeper < pos_over);
+	assert(pos_over < pos_lost);
+	assert(pos_lost < pos_inspec);
+	assert(pos_inspec < pos_tozero);
+	assert(md.find("and 1 more port timing change") != std::string::npos);
+
+	// 4. End-to-end annotate_verilog_source change extraction (first run = 0 changes, re-run = exact changes)
+	const std::string netlist_json = R"JSON({
+	  "modules": {
+	    "mini": {
+	      "ports": {
+	        "clk":  { "direction": "input",  "bits": [2] },
+	        "in_a": { "direction": "input",  "bits": [3] },
+	        "out_y":{ "direction": "output", "bits": [5] }
+	      },
+	      "cells": {
+	        "u_ff": {
+	          "type": "$dff",
+	          "port_directions": { "CLK": "input", "D": "input", "Q": "output" },
+	          "connections": { "CLK": [2], "D": [3], "Q": [4] }
+	        },
+	        "u_lut": {
+	          "type": "$lut",
+	          "port_directions": { "A": "input", "Y": "output" },
+	          "connections": { "A": [4], "Y": [5] }
+	        }
+	      }
+	    }
+	  }
+	})JSON";
+	netlist_graph_analyzer analyzer;
+	std::string err;
+	assert(analyzer.load_from_json_string(netlist_json, err, "mini"));
+
+	// First-time annotation: no prior [timing: ...] -> 0 notable changes
+	const std::string sv_fresh =
+	    "module mini (\n"
+	    "    input logic clk,\n"
+	    "    input logic in_a,\n"
+	    "    output logic out_y\n"
+	    ");\n"
+	    "endmodule\n";
+	size_t count = 0;
+	std::vector<port_timing_change> changes_fresh;
+	(void)analyzer.annotate_verilog_source(sv_fresh, count, 20, &changes_fresh);
+	assert(count == 3);
+	assert(changes_fresh.empty());
+
+	// Re-annotation: in_a improved from 25 -> Reg! to 0 -> Reg, out_y regressed from 0 <- Reg to comb <- Reg
+	const std::string sv_prev =
+	    "module mini (\n"
+	    "    input logic clk,    // [timing: clock]\n"
+	    "    input logic in_a,   // [timing: 25 -> Reg!]\n"
+	    "    output logic out_y  // [timing: 0 <- Reg]\n"
+	    ");\n"
+	    "endmodule\n";
+	std::vector<port_timing_change> changes_rerun;
+	(void)analyzer.annotate_verilog_source(sv_prev, count, 20, &changes_rerun);
+	assert(changes_rerun.size() == 2);
+	std::string rerun_md = netlist_graph_analyzer::format_notable_changes_markdown(changes_rerun, 5);
+	// Regression (out_y lost reg) must appear before improvement (in_a in goal)
+	size_t p_out = rerun_md.find("mini.out_y");
+	size_t p_in = rerun_md.find("mini.in_a");
+	assert(p_out != std::string::npos && p_in != std::string::npos && p_out < p_in);
+	assert(rerun_md.find("[REGRESSION: lost reg]") != std::string::npos);
+	assert(rerun_md.find("[IMPROVED: in goal]") != std::string::npos);
+}
+
 } // namespace
 
 int main()
@@ -442,6 +558,7 @@ int main()
 	test_vcd_tools_purity_and_sidecar_write_validation(tmp_dir);
 	test_module_scanner_ignores_ancestor_dot_or_build_dirs(tmp_dir);
 	test_project_map_family_and_compile_settings_purity();
+	test_port_timing_change_tracking_and_ranking();
 
 	fs::remove_all(tmp_dir, ec);
 	std::cout << "All test_verilog_security tests passed!\n";

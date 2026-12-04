@@ -119,6 +119,7 @@ std::string verilog_update_timing_tool::execute_with_handle(agentlib::tool_conte
 	};
 
 	std::vector<update_stat> stats;
+	std::vector<verilog::port_timing_change> notable_changes;
 	bool cancelled = false;
 
 	for (size_t mi = 0; mi < declared_modules.size(); ++mi) {
@@ -159,7 +160,8 @@ std::string verilog_update_timing_tool::execute_with_handle(agentlib::tool_conte
 			std::string sec_err;
 			if (ctx.fs_security.validate_access(st.source_file, agentlib::access_type::write, safe_out_path, sec_err)) {
 				std::string up_err;
-				if (analyzer.update_verilog_file_annotations(safe_out_path, st.annotated_ports, up_err, cfg.port_depth_goal)) {
+				if (analyzer.update_verilog_file_annotations(safe_out_path, st.annotated_ports, up_err,
+				                                             cfg.port_depth_goal, &notable_changes)) {
 					st.success = true;
 				} else {
 					st.err = up_err;
@@ -217,6 +219,9 @@ std::string verilog_update_timing_tool::execute_with_handle(agentlib::tool_conte
 			report += std::format("| `{}` | `{}` | - | - | - | - | - | Failed ({}) |\n",
 			                      st.module_name, disp_src, sanitize_md_cell(st.err));
 		}
+	}
+	if (!notable_changes.empty()) {
+		report += verilog::netlist_graph_analyzer::format_notable_changes_markdown(notable_changes, 5);
 	}
 	report += std::format("\n_Note: Port lines in each module are annotated in-place with `// [timing: ...]`. Area ({}/FFs) is for each module only; cross-module optimizations may reduce final area._\n", comb_col);
 
