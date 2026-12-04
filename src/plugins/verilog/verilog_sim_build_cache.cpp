@@ -72,7 +72,7 @@ bool is_package_or_header_file(const std::string &filepath)
 	return sv.find("package ") != std::string_view::npos || sv.find("interface ") != std::string_view::npos;
 }
 
-uint64_t fnv1a_hash_update(uint64_t h, std::string_view data) noexcept
+[[nodiscard]] uint64_t fnv1a_hash_update(uint64_t h, std::string_view data) noexcept
 {
 	for (unsigned char c : data) {
 		h ^= static_cast<uint64_t>(c);
@@ -241,11 +241,14 @@ fs::path verilog_sim_build_cache::compute_mdir_path(const fs::path &root_path,
 	for (unsigned char c : tb_stem) {
 		safe_stem.push_back(std::isalnum(c) ? static_cast<char>(c) : '_');
 	}
+	// Include a deterministic hash of the full display_tb path so same-named testbenches
+	// in different subdirectories (e.g. tb/alu/tb_unit.sv vs tb/fpu/tb_unit.sv) never collide.
+	uint64_t tb_hash = fnv1a_hash_update(14695981039346656037ULL, display_tb);
 	std::string mdir_leaf;
 	if (safe_stem.empty() || safe_stem == top_mod) {
-		mdir_leaf = std::format("verilator_{}", top_mod);
+		mdir_leaf = std::format("verilator_{}_{:08x}", top_mod, static_cast<uint32_t>(tb_hash & 0xFFFFFFFFULL));
 	} else {
-		mdir_leaf = std::format("verilator_{}_{}", safe_stem, top_mod);
+		mdir_leaf = std::format("verilator_{}_{}_{:08x}", safe_stem, top_mod, static_cast<uint32_t>(tb_hash & 0xFFFFFFFFULL));
 	}
 	if (plan_idx > 0 && safe_stem.empty()) {
 		mdir_leaf += std::format("_{}", plan_idx);
@@ -257,10 +260,23 @@ fs::path verilog_sim_build_cache::compute_mdir_path(const fs::path &root_path,
 		mdir_leaf += "_formal";
 	}
 
-	fs::path base_tmp = (fs::weakly_canonical(root_path, ec) == fs::weakly_canonical(fs::current_path(ec), ec))
-		? fs::path(fs_utils::get_project_tmp_dir())
-		: (root_path / ".turbostar_tmp");
+	// Keep Verilator build caches & ccache under ~/.cache/turbostar (get_project_tmp_dir) rather than
+	// creating <root_path>/.turbostar_tmp inside the user's repository when cwd != project_dir.
+	fs::path canon_root = fs::weakly_canonical(root_path, ec);
+	std::string root_key = ec ? root_path.string() : canon_root.string();
 	ec.clear();
+	std::string proj_dir = fs_utils::get_project_dir();
+	fs::path canon_proj = proj_dir.empty() ? fs::path{} : fs::weakly_canonical(fs::path(proj_dir), ec);
+	ec.clear();
+
+	fs::path proj_tmp = fs::path(fs_utils::get_project_tmp_dir());
+	fs::path base_tmp;
+	if (!canon_proj.empty() && canon_root == canon_proj) {
+		base_tmp = proj_tmp;
+	} else {
+		uint64_t root_hash = fnv1a_hash_update(14695981039346656037ULL, root_key);
+		base_tmp = proj_tmp.parent_path() / std::format("verilog_sim_{:016x}", root_hash);
+	}
 	return fs::absolute(base_tmp / mdir_leaf, ec);
 }
 
@@ -477,12 +493,47 @@ sim_compile_result verilog_sim_build_cache::compile_or_join(const sim_compile_re
 		// Stale build finished; loop around to check cache or start our fresh build
 	}
 
-	// Perform the actual Verilator compilation
+	// Perform the actual Verilator compilation, guarded by RAII so exceptions can never
+	// leave a dangling entry or broken promise in in_flight_builds_.
 	sim_compile_result res;
 	res.top_mod = req.top_mod;
 	res.all_sources = req.all_sources;
 	res.mdir = req.mdir;
 	res.sim_bin = req.sim_bin;
+
+	struct in_flight_cleanup_guard {
+		verilog_sim_build_cache *self;
+		std::string key;
+		std::shared_ptr<std::promise<sim_compile_result>> prom;
+		sim_compile_result *result_ptr;
+		bool published{false};
+
+		void publish()
+		{
+			if (published) {
+				return;
+			}
+			published = true;
+			{
+				std::lock_guard<std::mutex> lk(self->in_flight_mutex_);
+				self->in_flight_builds_.erase(key);
+			}
+			if (prom) {
+				prom->set_value(*result_ptr);
+			}
+		}
+
+		~in_flight_cleanup_guard()
+		{
+			if (!published) {
+				result_ptr->compile_failed = true;
+				if (result_ptr->error_markdown.empty()) {
+					result_ptr->error_markdown = "Internal error during Verilator build setup.";
+				}
+				publish();
+			}
+		}
+	} guard{this, mdir_key, my_promise, &res};
 
 	fs::create_directories(req.mdir, ec);
 	ec.clear();
@@ -543,11 +594,7 @@ sim_compile_result verilog_sim_build_cache::compile_or_join(const sim_compile_re
 	prune_intermediate_mdir_artifacts(req.mdir, req.sim_bin);
 
 	// Publish result and remove from in-flight map
-	{
-		std::lock_guard<std::mutex> lk(in_flight_mutex_);
-		in_flight_builds_.erase(mdir_key);
-	}
-	my_promise->set_value(res);
+	guard.publish();
 	return res;
 }
 

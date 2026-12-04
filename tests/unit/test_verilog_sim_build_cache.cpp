@@ -237,6 +237,21 @@ static void test_timing_comment_does_not_invalidate_build_or_vcd()
 	fs::remove_all(tmp);
 }
 
+static void test_mdir_no_cross_dir_collision_and_no_workspace_pollution()
+{
+	fs::path fake_repo = fs::temp_directory_path() / "turbostar_test_mdir_repo";
+	fs::path mdir_alu = verilog::verilog_sim_build_cache::compute_mdir_path(
+		fake_repo, "tb/alu/tb_unit.sv", "tb_unit", 0, false, false);
+	fs::path mdir_fpu = verilog::verilog_sim_build_cache::compute_mdir_path(
+		fake_repo, "tb/fpu/tb_unit.sv", "tb_unit", 0, false, false);
+
+	// Same filename in different subdirectories MUST map to distinct Mdirs
+	assert(mdir_alu != mdir_fpu);
+
+	// Must NOT place .turbostar_tmp directly inside the user's repository
+	assert(mdir_alu.string().find(".turbostar_tmp") == std::string::npos);
+}
+
 int main()
 {
 	test_watchdog::setup_watchdog(30);
@@ -245,6 +260,7 @@ int main()
 	test_aot_session_gate_and_listener();
 	test_immediate_binary_invalidation_on_edit();
 	test_timing_comment_does_not_invalidate_build_or_vcd();
+	test_mdir_no_cross_dir_collision_and_no_workspace_pollution();
 
 	std::cout << "PASS: test_verilog_sim_build_cache\n";
 	return 0;
