@@ -64,7 +64,7 @@ std::string verilog_pnr_timing_tool::execute(agentlib::tool_context &ctx)
 	if (run_res.succeeded) {
 		set_success(ctx);
 	} else {
-		set_failure(ctx);
+		set_failure(ctx, run_res.status_text.empty() ? "PnR timing failed" : run_res.status_text);
 	}
 	return run_res.output;
 }
@@ -115,7 +115,9 @@ std::string verilog_pnr_timing_tool::execute_with_handle(agentlib::tool_context 
 
 	std::vector<std::string> missing;
 	if (!verilog::fpga_project_settings::is_complete(cfg, missing)) {
-		set_success(ctx);
+		out_ok = true;
+		out_summary = "FPGA project settings incomplete (setup guidance)";
+		set_success(ctx, out_summary);
 		return verilog::fpga_project_settings::format_guidance(project_root, cfg, sys_tools, pcfs);
 	}
 
