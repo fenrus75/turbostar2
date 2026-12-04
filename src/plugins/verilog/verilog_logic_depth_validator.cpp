@@ -1,5 +1,7 @@
 #include "plugins/verilog/verilog_logic_depth_validator.h"
 #include "agentlib/tool_registry.h"
+#include "fs_utils.h"
+#include "plugins/verilog/fpga_project_settings.h"
 
 namespace tools
 {
@@ -72,6 +74,12 @@ bool verilog_logic_depth_validator::validate_args_impl(const nlohmann::json &raw
 		args_.requested_module = raw_json["Module"].get<std::string>();
 	}
 
+	if (!args_.requested_module.empty() &&
+	    !verilog::fpga_project_settings::is_valid_verilog_identifier(args_.requested_module)) {
+		out_error = "Invalid 'module' parameter: must be a valid Verilog identifier";
+		return false;
+	}
+
 	if (raw_json.contains("file") && raw_json["file"].is_string()) {
 		args_.requested_file = raw_json["file"].get<std::string>();
 	} else if (raw_json.contains("File") && raw_json["File"].is_string()) {
@@ -83,6 +91,10 @@ bool verilog_logic_depth_validator::validate_args_impl(const nlohmann::json &raw
 		if (!ctx.fs_security.validate_access(args_.requested_file, agentlib::access_type::read,
 		                                    args_.safe_file, sec_err)) {
 			out_error = sec_err;
+			return false;
+		}
+		if (!fs_utils::is_regular_file(args_.safe_file)) {
+			out_error = "Parameter 'file' is not a regular file: " + args_.requested_file;
 			return false;
 		}
 	}
@@ -100,12 +112,24 @@ bool verilog_logic_depth_validator::validate_args_impl(const nlohmann::json &raw
 			out_error = sec_err;
 			return false;
 		}
+		if (!fs_utils::is_regular_file(args_.safe_netlist)) {
+			out_error = "Parameter 'netlist' is not a regular file: " + args_.requested_netlist;
+			return false;
+		}
 	}
 
 	if (raw_json.contains("target") && raw_json["target"].is_string()) {
 		args_.target_mode = raw_json["target"].get<std::string>();
 	} else if (raw_json.contains("Target") && raw_json["Target"].is_string()) {
 		args_.target_mode = raw_json["Target"].get<std::string>();
+	}
+
+	if (!args_.target_mode.empty() &&
+	    args_.target_mode != "Generic LUT4" && args_.target_mode != "Generic LUT6" &&
+	    args_.target_mode != "Generic Gates" && args_.target_mode != "iCE40" &&
+	    args_.target_mode != "ECP5") {
+		out_error = "Invalid 'target' parameter: must be 'Generic LUT4', 'Generic LUT6', 'Generic Gates', 'iCE40', or 'ECP5'";
+		return false;
 	}
 
 	if (raw_json.contains("top_k") && raw_json["top_k"].is_number_integer()) {

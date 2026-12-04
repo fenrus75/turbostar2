@@ -1,11 +1,14 @@
-// Tested source file: src/plugins/verilog/verilog_module_scanner.cpp, src/plugins/verilog/fpga_project_settings.cpp, src/plugins/verilog/verilog_project_settings_validator.cpp, src/plugins/verilog/verilog_compile_validator.cpp, src/plugins/verilog/verilog_compile_tool.cpp
+// Tested source file: src/plugins/verilog/verilog_module_scanner.cpp, src/plugins/verilog/fpga_project_settings.cpp, src/plugins/verilog/verilog_project_settings_validator.cpp, src/plugins/verilog/verilog_compile_validator.cpp, src/plugins/verilog/verilog_compile_tool.cpp, src/plugins/verilog/verilog_logic_depth_validator.cpp, src/plugins/verilog/netlist_graph_analyzer.cpp, src/plugins/verilog/yosys_netlist_reader.cpp
 
 #include "agentlib/file_security_manager.h"
 #include "agentlib/tool_context.h"
 #include "plugins/verilog/fpga_project_settings.h"
+#include "plugins/verilog/netlist_graph_analyzer.h"
 #include "plugins/verilog/verilog_compile_validator.h"
+#include "plugins/verilog/verilog_logic_depth_validator.h"
 #include "plugins/verilog/verilog_module_scanner.h"
 #include "plugins/verilog/verilog_project_settings_validator.h"
+#include "plugins/verilog/yosys_netlist_reader.h"
 #include "test_watchdog.h"
 
 #include <cassert>
@@ -136,6 +139,63 @@ void test_fpga_settings_and_compile_reject_injection(const fs::path &sandbox_bas
 		nlohmann::json{{"module", "cpu_top"}}, ctx, err));
 }
 
+void test_logic_depth_injection_and_netlist_src_sandbox(const fs::path &sandbox_base)
+{
+	const fs::path outside_secret = sandbox_base / "host_secret.txt";
+	const fs::path proj_dir = sandbox_base / "depth_proj";
+	const fs::path good_rtl = proj_dir / "src" / "alu.sv";
+	const fs::path evil_link = proj_dir / "src" / "evil_link.sv";
+
+	write_text_file(outside_secret, "TOP_SECRET_CREDENTIAL=12345\n");
+	write_text_file(good_rtl, "module alu(input logic a, output logic y);\n  assign y = a;\nendmodule\n");
+	std::error_code ec;
+	fs::create_symlink(outside_secret, evil_link, ec);
+	assert(!ec);
+
+	agentlib::file_security_manager sec;
+	sec.set_working_directory(proj_dir.string());
+	sec.add_allowed_root(proj_dir, agentlib::access_type::read);
+	agentlib::tool_context ctx{.fs_security = sec};
+
+	// 1. Read-only verilog_logic_depth must reject Yosys -p injection in 'module' and invalid 'target'
+	tools::verilog_logic_depth_validator depth_val;
+	std::string err;
+	assert(!depth_val.validate_args(
+		nlohmann::json{{"module", "top; !touch /tmp/pwned #"}}, ctx, err));
+	assert(!depth_val.validate_args(
+		nlohmann::json{{"module", "alu"}, {"target", "iCE40; !id"}}, ctx, err));
+	assert(depth_val.validate_args(
+		nlohmann::json{{"module", "alu"}, {"target", "iCE40"}}, ctx, err));
+
+	// 2. netlist_graph_analyzer::synthesize_and_load must reject invalid module identifiers directly
+	verilog::netlist_graph_analyzer analyzer;
+	std::vector<std::string> srcs{good_rtl.string()};
+	assert(!analyzer.synthesize_and_load("top; !id #", srcs, "Generic LUT4", err));
+
+	// 3. yosys_netlist_reader::extract_source_snippet must block arbitrary host file reads
+	//    via crafted attributes.src (absolute path, .. traversal, ancestor walk, or symlink)
+	std::string abs_leak = verilog::yosys_netlist_reader::extract_source_snippet(
+		outside_secret.string() + ":1.1-1.20", "", proj_dir.string(), 5);
+	assert(abs_leak.empty());
+
+	std::string rel_leak = verilog::yosys_netlist_reader::extract_source_snippet(
+		"../host_secret.txt:1.1-1.20", "", proj_dir.string(), 5);
+	assert(rel_leak.empty());
+
+	std::string ancestor_leak = verilog::yosys_netlist_reader::extract_source_snippet(
+		"host_secret.txt:1.1-1.20", "", proj_dir.string(), 5);
+	assert(ancestor_leak.empty());
+
+	std::string symlink_leak = verilog::yosys_netlist_reader::extract_source_snippet(
+		"src/evil_link.sv:1.1-1.20", "", proj_dir.string(), 5);
+	assert(symlink_leak.empty());
+
+	// Legitimate in-project RTL snippet must still succeed
+	std::string good_snip = verilog::yosys_netlist_reader::extract_source_snippet(
+		"src/alu.sv:2.1-2.15", "", proj_dir.string(), 5);
+	assert(good_snip.find("assign y = a") != std::string::npos);
+}
+
 } // namespace
 
 int main()
@@ -149,6 +209,7 @@ int main()
 
 	test_readmem_sandbox_blocks_ancestor_and_symlink_escape(tmp_dir);
 	test_fpga_settings_and_compile_reject_injection(tmp_dir);
+	test_logic_depth_injection_and_netlist_src_sandbox(tmp_dir);
 
 	fs::remove_all(tmp_dir, ec);
 	std::cout << "All test_verilog_security tests passed!\n";

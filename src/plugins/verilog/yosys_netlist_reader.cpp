@@ -173,6 +173,111 @@ bool is_verilog_constant_rhs(std::string_view rhs)
 	return false;
 }
 
+bool is_path_within_root(const std::filesystem::path &canon_cand,
+                         const std::filesystem::path &canon_root) noexcept
+{
+	if (canon_root.empty() || canon_cand.empty()) {
+		return false;
+	}
+	auto rit = canon_root.begin();
+	auto cit = canon_cand.begin();
+	for (; rit != canon_root.end(); ++rit, ++cit) {
+		if (rit->empty()) {
+			continue;
+		}
+		if (cit == canon_cand.end() || *cit != *rit) {
+			return false;
+		}
+	}
+	return true;
+}
+
+// Resolve an untrusted netlist attributes.src file path strictly within canonical base_dir
+// (or project root when base_dir is empty), blocking absolute host paths, '..' traversal,
+// ancestor walks outside the workspace, symlinks escaping the workspace, and non-regular files.
+std::filesystem::path resolve_sandboxed_netlist_source(std::string_view untrusted_file_part,
+                                                       std::string_view base_dir,
+                                                       bool allow_subdir_search)
+{
+	namespace fs = std::filesystem;
+	if (untrusted_file_part.empty() || untrusted_file_part.find('\0') != std::string_view::npos) {
+		return {};
+	}
+
+	std::error_code ec;
+	fs::path root_path;
+	if (!base_dir.empty()) {
+		root_path = fs::path(base_dir);
+		if (fs::is_regular_file(root_path, ec)) {
+			root_path = root_path.parent_path();
+		}
+		ec.clear();
+	} else {
+		std::string proj = fs_utils::get_project_dir();
+		root_path = proj.empty() ? fs::current_path(ec) : fs::path(proj);
+		ec.clear();
+	}
+	fs::path canon_root = fs::weakly_canonical(root_path, ec);
+	if (ec || canon_root.empty()) {
+		return {};
+	}
+
+	auto accept_cand = [&](const fs::path &cand) -> fs::path {
+		if (cand.empty()) {
+			return {};
+		}
+		std::error_code cec;
+		fs::path canon_cand = fs::canonical(cand, cec);
+		if (cec || !fs::is_regular_file(canon_cand, cec) || cec) {
+			return {};
+		}
+		if (!is_path_within_root(canon_cand, canon_root)) {
+			return {};
+		}
+		return canon_cand;
+	};
+
+	fs::path fp(untrusted_file_part);
+	// Direct path (only accepted if its canonical target resides strictly within canon_root)
+	if (fs::path hit = accept_cand(fp); !hit.empty()) {
+		return hit;
+	}
+	if (fp.is_absolute()) {
+		return {};
+	}
+	for (const auto &comp : fp) {
+		if (comp == "..") {
+			return {};
+		}
+	}
+
+	if (fs::path hit = accept_cand(canon_root / fp); !hit.empty()) {
+		return hit;
+	}
+	if (allow_subdir_search) {
+		for (const char *sub : {"sv", "src", "rtl"}) {
+			if (fs::path hit = accept_cand(canon_root / sub / fp); !hit.empty()) {
+				return hit;
+			}
+		}
+		if (untrusted_file_part.find('/') == std::string_view::npos) {
+			for (const fs::path &search_root : {canon_root, canon_root / "sv", canon_root / "src", canon_root / "rtl"}) {
+				if (fs::is_directory(search_root, ec)) {
+					for (const auto &entry : fs::directory_iterator(search_root, ec)) {
+						if (entry.is_directory(ec)) {
+							if (fs::path hit = accept_cand(entry.path() / fp); !hit.empty()) {
+								return hit;
+							}
+						}
+					}
+				}
+				ec.clear();
+			}
+		}
+	}
+	return {};
+}
+
 always_ff_info parse_always_ff_block(std::string_view clean_seg, std::string_view base_dir)
 {
 	always_ff_info info;
@@ -197,25 +302,7 @@ always_ff_info parse_always_ff_block(std::string_view clean_seg, std::string_vie
 		return info;
 	}
 
-	std::filesystem::path resolved_path;
-	std::vector<std::filesystem::path> search_attempts = { std::filesystem::path(info.file_part) };
-	if (!base_dir.empty()) {
-		std::filesystem::path bp(base_dir);
-		search_attempts.push_back(bp / info.file_part);
-		if (bp.has_parent_path()) {
-			search_attempts.push_back(bp.parent_path() / info.file_part);
-			if (bp.parent_path().has_parent_path()) {
-				search_attempts.push_back(bp.parent_path().parent_path() / info.file_part);
-			}
-		}
-	}
-	for (const auto &cand_p : search_attempts) {
-		std::error_code ec;
-		if (std::filesystem::exists(cand_p, ec) && std::filesystem::is_regular_file(cand_p, ec)) {
-			resolved_path = cand_p;
-			break;
-		}
-	}
+	std::filesystem::path resolved_path = resolve_sandboxed_netlist_source(info.file_part, base_dir, /*allow_subdir_search=*/false);
 	if (resolved_path.empty()) {
 		return info;
 	}
@@ -1038,46 +1125,7 @@ std::string yosys_netlist_reader::extract_source_snippet(std::string_view src_lo
 		end_line = start_line;
 	}
 
-	namespace fs = std::filesystem;
-	std::error_code ec;
-	fs::path resolved;
-	auto try_resolve = [&](const fs::path &cand) -> bool {
-		if (!cand.empty() && fs::exists(cand, ec) && fs::is_regular_file(cand, ec)) {
-			resolved = cand;
-			return true;
-		}
-		return false;
-	};
-
-	auto try_resolve_in_dir = [&](const fs::path &dir) -> bool {
-		if (try_resolve(dir / file_part)) return true;
-		for (const char *sub : {"sv", "src", "rtl"}) {
-			if (try_resolve(dir / sub / file_part)) return true;
-		}
-		if (file_part.find('/') == std::string::npos) {
-			for (const fs::path &search_root : {dir, dir / "sv", dir / "src", dir / "rtl"}) {
-				if (fs::is_directory(search_root, ec)) {
-					for (const auto &entry : fs::directory_iterator(search_root, ec)) {
-						if (entry.is_directory(ec) && try_resolve(entry.path() / file_part)) {
-							return true;
-						}
-					}
-				}
-			}
-		}
-		return false;
-	};
-	if (!try_resolve(fs::path(file_part)) && !base_dir.empty()) {
-		fs::path bpath(base_dir);
-		if (fs::is_regular_file(bpath, ec)) {
-			bpath = bpath.parent_path();
-		}
-		if (!try_resolve_in_dir(bpath) && bpath.has_parent_path()) {
-			if (!try_resolve_in_dir(bpath.parent_path()) && bpath.parent_path().has_parent_path()) {
-				try_resolve_in_dir(bpath.parent_path().parent_path());
-			}
-		}
-	}
+	std::filesystem::path resolved = resolve_sandboxed_netlist_source(file_part, base_dir, /*allow_subdir_search=*/true);
 	if (resolved.empty()) {
 		return "";
 	}

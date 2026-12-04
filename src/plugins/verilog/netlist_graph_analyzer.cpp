@@ -1,4 +1,5 @@
 #include "plugins/verilog/netlist_graph_analyzer.h"
+#include "plugins/verilog/fpga_project_settings.h"
 #include "plugins/verilog/vcd_parser_cache.h"
 #include "plugins/verilog/verilog_sim_build_cache.h"
 #include "plugins/verilog/yosys_netlist_reader.h"
@@ -2329,6 +2330,11 @@ bool netlist_graph_analyzer::synthesize_and_load(std::string_view module_name, s
                                                  std::string_view target_mode, std::string &out_error,
                                                  int timeout_sec, std::function<bool()> is_cancelled)
 {
+	if (!module_name.empty() && !fpga_project_settings::is_valid_verilog_identifier(module_name)) {
+		out_error = std::format("Invalid Verilog module identifier '{}'", module_name);
+		return false;
+	}
+
 	std::string yosys_bin = fs_utils::find_executable("yosys");
 	if (yosys_bin.empty()) {
 		out_error = "yosys executable not found in PATH";
@@ -2365,7 +2371,13 @@ bool netlist_graph_analyzer::synthesize_and_load(std::string_view module_name, s
 
 	std::string file_args;
 	for (const auto &f : files_to_use) {
-		file_args += " " + f;
+		std::string quoted_f;
+		std::string qerr;
+		if (!fpga_project_settings::quote_yosys_path(f, quoted_f, qerr)) {
+			out_error = std::format("Invalid source file path for Yosys: {}", qerr);
+			return false;
+		}
+		file_args += " " + quoted_f;
 	}
 
 	std::error_code tmp_ec;
@@ -2409,32 +2421,39 @@ bool netlist_graph_analyzer::synthesize_and_load(std::string_view module_name, s
 		}
 	} cleanup{tmp_json};
 
+	std::string quoted_tmp_json;
+	std::string qjson_err;
+	if (!fpga_project_settings::quote_yosys_path(tmp_json, quoted_tmp_json, qjson_err)) {
+		out_error = std::format("Invalid temporary netlist path for Yosys: {}", qjson_err);
+		return false;
+	}
+
 	std::string synth_pipeline;
 	if (target_mode == "iCE40") {
 		if (module_name.empty()) {
-			synth_pipeline = std::format("synth_ice40 -abc9 -json {}", tmp_json);
+			synth_pipeline = std::format("synth_ice40 -abc9 -json {}", quoted_tmp_json);
 		} else {
-			synth_pipeline = std::format("synth_ice40 -abc9 -top {} -json {}", module_name, tmp_json);
+			synth_pipeline = std::format("synth_ice40 -abc9 -top {} -json {}", module_name, quoted_tmp_json);
 		}
 	} else if (target_mode == "ECP5") {
 		if (module_name.empty()) {
-			synth_pipeline = std::format("synth_ecp5 -abc9 -json {}", tmp_json);
+			synth_pipeline = std::format("synth_ecp5 -abc9 -json {}", quoted_tmp_json);
 		} else {
-			synth_pipeline = std::format("synth_ecp5 -abc9 -top {} -json {}", module_name, tmp_json);
+			synth_pipeline = std::format("synth_ecp5 -abc9 -top {} -json {}", module_name, quoted_tmp_json);
 		}
 	} else if (target_mode == "Generic LUT6") {
 		std::string top_arg = module_name.empty() ? "-auto-top" : std::format("-top {}", module_name);
 		synth_pipeline = std::format("hierarchy -check {}; proc; opt; flatten; opt; fsm; opt; memory -nomap; opt; techmap; abc -lut 6 -dress; write_json {}",
-		                             top_arg, tmp_json);
+		                             top_arg, quoted_tmp_json);
 	} else if (target_mode == "Generic Gates") {
 		std::string top_arg = module_name.empty() ? "-auto-top" : std::format("-top {}", module_name);
 		synth_pipeline = std::format("hierarchy -check {}; proc; opt; flatten; opt; fsm; opt; memory -nomap; opt; techmap; write_json {}",
-		                             top_arg, tmp_json);
+		                             top_arg, quoted_tmp_json);
 	} else {
 		// Default: Generic LUT4
 		std::string top_arg = module_name.empty() ? "-auto-top" : std::format("-top {}", module_name);
 		synth_pipeline = std::format("hierarchy -check {}; proc; opt; flatten; opt; fsm; opt; memory -nomap; opt; techmap; abc -lut 4 -dress; write_json {}",
-		                             top_arg, tmp_json);
+		                             top_arg, quoted_tmp_json);
 	}
 
 	std::string script = std::format("read_verilog -sv{}; {}", file_args, synth_pipeline);

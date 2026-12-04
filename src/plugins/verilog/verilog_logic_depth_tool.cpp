@@ -58,17 +58,35 @@ std::string verilog_logic_depth_tool::execute(agentlib::tool_context &ctx)
 			std::filesystem::path fp(args_.safe_file);
 			// Gather synthesizable sibling RTL files from the enclosing directory tree
 			std::filesystem::path scan_root = fp.parent_path();
+			std::error_code ec;
+			std::filesystem::path canon_proj = std::filesystem::weakly_canonical(std::filesystem::path(project_root), ec);
+			std::filesystem::path canon_scan = std::filesystem::weakly_canonical(scan_root, ec);
+			auto is_strictly_inside = [](const std::filesystem::path &child, const std::filesystem::path &root) {
+				if (root.empty() || child == root) {
+					return false;
+				}
+				auto rit = root.begin();
+				auto cit = child.begin();
+				for (; rit != root.end(); ++rit, ++cit) {
+					if (rit->empty()) continue;
+					if (cit == child.end() || *cit != *rit) return false;
+				}
+				return true;
+			};
 			auto is_rtl_root_dir = [&](const std::filesystem::path &d) {
 				std::string fname = d.filename().string();
-				std::error_code ec;
+				std::error_code lec;
 				return fname == "sv" || fname == "src" || fname == "rtl" ||
 				       (!cfg.sv_path.empty() && fname == cfg.sv_path) ||
-				       std::filesystem::equivalent(d, std::filesystem::path(project_root), ec);
+				       std::filesystem::equivalent(d, std::filesystem::path(project_root), lec);
 			};
-			if (scan_root.has_parent_path() && !is_rtl_root_dir(scan_root)) {
+			// Only walk up to parent if scan_root is strictly inside project_root (never scan /tmp or above workspace)
+			if (is_strictly_inside(canon_scan, canon_proj) && scan_root.has_parent_path() && !is_rtl_root_dir(scan_root)) {
 				scan_root = scan_root.parent_path();
 			}
-			sources = verilog::verilog_module_scanner::find_synthesizable_files(scan_root);
+			if (is_strictly_inside(canon_scan, canon_proj) || canon_scan == canon_proj) {
+				sources = verilog::verilog_module_scanner::find_synthesizable_files(scan_root);
+			}
 			if (sources.empty()) {
 				sources.push_back(args_.safe_file);
 			}
@@ -104,6 +122,10 @@ std::string verilog_logic_depth_tool::execute(agentlib::tool_context &ctx)
 					       "Please pass 'module' parameter or configure 'top_module' via verilog_project_settings.";
 				}
 			}
+		}
+		if (!verilog::fpga_project_settings::is_valid_verilog_identifier(resolved_module)) {
+			set_failure(ctx, "Invalid module identifier");
+			return std::format("Error: Invalid module identifier '{}'", resolved_module);
 		}
 		args_.requested_module = resolved_module;
 
