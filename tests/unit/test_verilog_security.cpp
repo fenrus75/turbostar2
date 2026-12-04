@@ -17,6 +17,7 @@
 #include "plugins/verilog/verilog_pnr_timing_validator.h"
 #include "plugins/verilog/verilog_project_map_validator.h"
 #include "plugins/verilog/verilog_project_settings_validator.h"
+#include "plugins/verilog/verilog_update_timing_validator.h"
 #include "plugins/verilog/yosys_netlist_reader.h"
 #include "test_watchdog.h"
 
@@ -398,6 +399,28 @@ void test_project_map_family_and_compile_settings_purity()
 	assert(!formal_val.validate_args(nlohmann::json{{"module", "../../etc/passwd"}}, ctx, err));
 	assert(!formal_val.validate_args(nlohmann::json{{"module", "top; !touch /tmp/pwned #"}}, ctx, err));
 	assert(formal_val.validate_args(nlohmann::json{{"module", "alu_mod"}}, ctx, err));
+
+	// HIGH-14: verilog_update_timing must require write access and validate 'target'
+	const fs::path ro_dir = fs::temp_directory_path() / "turbostar_test_upd_timing_ro";
+	std::error_code ec;
+	fs::create_directories(ro_dir, ec);
+	const fs::path ro_sv = ro_dir / "alu.sv";
+	write_text_file(ro_sv, "module alu; endmodule\n");
+	agentlib::file_security_manager ro_sec;
+	ro_sec.set_working_directory(ro_dir.string());
+	ro_sec.add_allowed_root(ro_dir, agentlib::access_type::read);
+	agentlib::tool_context ro_ctx{.fs_security = ro_sec};
+
+	tools::verilog_update_timing_validator upd_val;
+	assert(!upd_val.validate_args(nlohmann::json{{"path", "alu.sv"}}, ro_ctx, err));
+
+	agentlib::file_security_manager rw_sec;
+	rw_sec.set_working_directory(ro_dir.string());
+	rw_sec.add_allowed_root(ro_dir, agentlib::access_type::write);
+	agentlib::tool_context rw_ctx{.fs_security = rw_sec};
+	assert(!upd_val.validate_args(nlohmann::json{{"path", "alu.sv"}, {"target", "iCE40; !id"}}, rw_ctx, err));
+	assert(upd_val.validate_args(nlohmann::json{{"path", "alu.sv"}, {"target", "ECP5"}}, rw_ctx, err));
+	fs::remove_all(ro_dir, ec);
 }
 
 } // namespace

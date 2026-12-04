@@ -52,7 +52,7 @@ bool verilog_update_timing_validator::validate_args_impl(const nlohmann::json &r
 	}
 
 	std::string sec_err;
-	if (!ctx.fs_security.validate_access(args_.requested_path, agentlib::access_type::read,
+	if (!ctx.fs_security.validate_access(args_.requested_path, agentlib::access_type::write,
 	                                    args_.safe_path, sec_err)) {
 		out_error = sec_err;
 		return false;
@@ -76,6 +76,14 @@ bool verilog_update_timing_validator::validate_args_impl(const nlohmann::json &r
 		args_.target_mode = raw_json["target"].get<std::string>();
 	} else if (raw_json.contains("Target") && raw_json["Target"].is_string()) {
 		args_.target_mode = raw_json["Target"].get<std::string>();
+	}
+
+	if (!args_.target_mode.empty() &&
+	    args_.target_mode != "Generic LUT4" && args_.target_mode != "Generic LUT6" &&
+	    args_.target_mode != "Generic Gates" && args_.target_mode != "iCE40" &&
+	    args_.target_mode != "ECP5") {
+		out_error = "Invalid 'target' parameter: must be 'Generic LUT4', 'Generic LUT6', 'Generic Gates', 'iCE40', or 'ECP5'";
+		return false;
 	}
 
 	if (raw_json.contains("timeout_sec") && raw_json["timeout_sec"].is_number_integer()) {

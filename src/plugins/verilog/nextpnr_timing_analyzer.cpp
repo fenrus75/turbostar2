@@ -1,17 +1,19 @@
 #include "plugins/verilog/nextpnr_timing_analyzer.h"
+#include "plugins/verilog/verilog_sim_build_cache.h"
 #include "plugins/verilog/yosys_netlist_reader.h"
 #include "fs_utils.h"
 #include "mapped_file.h"
 
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <format>
 #include <algorithm>
 #include <charconv>
 #include <chrono>
-#include <regex>
 #include <map>
 #include <set>
+#include <unistd.h>
 namespace verilog {
 
 namespace fs = std::filesystem;
@@ -926,13 +928,27 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
                                                    std::string &out_error, int timeout_sec,
                                                    std::function<bool()> is_cancelled, int requested_seeds)
 {
-	std::string tmp_dir = fs_utils::get_project_tmp_dir();
-	fs::path synth_json = fs::path(tmp_dir) / "pnr_synth.json";
-	fs::path asc_file = fs::path(tmp_dir) / "pnr_out.asc";
+	// Per-invocation isolated temp directory guarded by RAII so concurrent verilog_pnr_timing
+	// calls never race on pnr_synth.json / pnr_out.asc / pnr_timing_seed*.json.
+	static std::atomic<uint64_t> run_seq{0};
+	const uint64_t seq = run_seq.fetch_add(1, std::memory_order_relaxed);
+	fs::path run_tmp_dir = fs::path(fs_utils::get_project_tmp_dir()) /
+	                       std::format("pnr_run_{}_{}", static_cast<long>(::getpid()), seq);
 	std::error_code ec_rm;
-	// Remove any prior synthesis/routing outputs so a Yosys failure never falls back to stale artifacts.
-	fs::remove(synth_json, ec_rm);
-	fs::remove(asc_file, ec_rm);
+	fs::create_directories(run_tmp_dir, ec_rm);
+	ec_rm.clear();
+	struct scoped_dir_cleanup {
+		fs::path dir;
+		~scoped_dir_cleanup()
+		{
+			std::error_code cec;
+			fs::remove_all(dir, cec);
+		}
+	} cleanup_guard{run_tmp_dir};
+
+	fs::path synth_json = run_tmp_dir / "pnr_synth.json";
+	fs::path asc_file = run_tmp_dir / "pnr_out.asc";
+	fs::path cfg_file = run_tmp_dir / "pnr_out.config";
 
 	std::vector<std::string> rtl_sources;
 	for (const auto &s : sources) {
@@ -1021,7 +1037,11 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 		yosys_cmd += " " + fs_utils::escape_shell_arg(src);
 	}
 
-	std::string y_out = fs_utils::execute_command_sync(yosys_cmd, timeout_sec, is_cancelled);
+	std::string y_out;
+	{
+		verilog_sim_build_cache::scoped_eda_permit permit(verilog_sim_build_cache::get_instance());
+		y_out = fs_utils::execute_command_sync(yosys_cmd, timeout_sec, is_cancelled);
+	}
 	bool yosys_has_error = y_out.starts_with("ERROR:") || y_out.find("\nERROR:") != std::string::npos;
 	if (!fs::exists(synth_json) || yosys_has_error) {
 		fs::remove(synth_json, ec_rm);
@@ -1051,6 +1071,25 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 
 		if (!cfg.pcf_file.empty()) {
 			pnr_args += " --pcf " + fs_utils::escape_shell_arg(cfg.pcf_file);
+		}
+
+		if (cfg.freq_mhz > 0.0) {
+			pnr_args += std::format(" --freq {:.1f}", cfg.freq_mhz);
+		}
+	} else if (cfg.target == "ecp5") {
+		pnr_args += " --textcfg " + fs_utils::escape_shell_arg(cfg_file.string());
+		if (!safe_device_flag.empty()) {
+			pnr_args += " " + safe_device_flag;
+		} else {
+			pnr_args += " --25k";
+		}
+
+		if (!safe_package_flag.empty()) {
+			pnr_args += " " + safe_package_flag;
+		}
+
+		if (!cfg.pcf_file.empty()) {
+			pnr_args += " --lpf " + fs_utils::escape_shell_arg(cfg.pcf_file);
 		}
 
 		if (cfg.freq_mhz > 0.0) {
@@ -1100,13 +1139,17 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 		}
 	};
 
-	fs::path seed1_timing = fs::path(tmp_dir) / "pnr_timing_seed1.json";
+	fs::path seed1_timing = run_tmp_dir / "pnr_timing_seed1.json";
 	fs::remove(seed1_timing, ec_rm);
 
 	auto t_start = std::chrono::steady_clock::now();
 	std::string full_pnr_cmd = std::format("{} {} --seed 1 --report {}",
 	                                       pnr_tool, pnr_args, fs_utils::escape_shell_arg(seed1_timing.string()));
-	std::string p_out = fs_utils::execute_command_sync(full_pnr_cmd, timeout_sec, is_cancelled);
+	std::string p_out;
+	{
+		verilog_sim_build_cache::scoped_eda_permit permit(verilog_sim_build_cache::get_instance());
+		p_out = fs_utils::execute_command_sync(full_pnr_cmd, timeout_sec, is_cancelled);
+	}
 	auto t_end = std::chrono::steady_clock::now();
 	double last_seed_sec = std::chrono::duration<double>(t_end - t_start).count();
 	double total_pnr_sec = last_seed_sec;
@@ -1139,13 +1182,16 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 				break;
 			}
 		}
-		fs::path seed_timing = fs::path(tmp_dir) / std::format("pnr_timing_seed{}.json", seed);
+		fs::path seed_timing = run_tmp_dir / std::format("pnr_timing_seed{}.json", seed);
 		fs::remove(seed_timing, ec_rm);
 
 		auto s_start = std::chrono::steady_clock::now();
 		std::string seed_cmd = std::format("{} {} --seed {} --report {}",
 		                                   pnr_tool, pnr_args, seed, fs_utils::escape_shell_arg(seed_timing.string()));
-		fs_utils::execute_command_sync(seed_cmd, timeout_sec, is_cancelled);
+		{
+			verilog_sim_build_cache::scoped_eda_permit permit(verilog_sim_build_cache::get_instance());
+			fs_utils::execute_command_sync(seed_cmd, timeout_sec, is_cancelled);
+		}
 		auto s_end = std::chrono::steady_clock::now();
 		last_seed_sec = std::chrono::duration<double>(s_end - s_start).count();
 		total_pnr_sec += last_seed_sec;
