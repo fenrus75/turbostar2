@@ -629,6 +629,8 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 			out += "\n*No lint warnings or errors reported.*\n";
 		}
 
+		out_ok = true;
+		out_summary = "Lint passed";
 		set_success(ctx, "Lint passed");
 		return out;
 	}

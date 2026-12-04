@@ -14,6 +14,21 @@ public:
 	~verilog_project_settings_validator() override = default;
 
 	bool is_pure() const override { return false; }
+	bool is_pure(const nlohmann::json &args) const override
+	{
+		if (args.contains("action") && args["action"].is_string() &&
+		    args["action"].get_ref<const std::string &>() == "set") {
+			return false;
+		}
+		for (const char *setter_key : {"target", "device", "package", "top_module", "freq_mhz", "pcf_file",
+		                               "sv_path", "default_sv_path", "yosys_synth_args", "nextpnr_args",
+		                               "sby_path", "toggle_info", "port_depth_goal"}) {
+			if (args.contains(setter_key)) {
+				return false;
+			}
+		}
+		return true;
+	}
 	std::string get_name() const override { return "verilog_project_settings"; }
 	std::string get_description() const override;
 	std::string get_family() const override { return "verilog"; }

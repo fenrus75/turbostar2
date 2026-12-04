@@ -14,6 +14,21 @@ class verilog_compile_validator : public agentlib::tool_validator
 	~verilog_compile_validator() override = default;
 
 	bool is_pure() const override { return false; }
+	bool is_pure(const nlohmann::json &args) const override
+	{
+		if (!args.contains("lint_only") || !args["lint_only"].is_boolean() || !args["lint_only"].get<bool>()) {
+			return false;
+		}
+		for (const char *key : {"output_file", "log_file", "log", "out"}) {
+			if (args.contains(key) && args[key].is_string()) {
+				const std::string &out = args[key].get_ref<const std::string &>();
+				if (!out.empty() && !out.starts_with("tmp://")) {
+					return false;
+				}
+			}
+		}
+		return true;
+	}
 	std::string get_name() const override { return "verilog_compile"; }
 	std::string get_description() const override;
 	std::string get_family() const override { return "verilog"; }
