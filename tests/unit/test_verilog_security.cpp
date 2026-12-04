@@ -110,7 +110,8 @@ void test_fpga_settings_and_compile_reject_injection(const fs::path &sandbox_bas
 	sec.set_working_directory(proj_dir.string());
 	sec.add_allowed_root(proj_dir, agentlib::access_type::write);
 
-	agentlib::tool_context ctx{.fs_security = sec};
+	agentlib::tool_context ctx;
+	ctx.fs_security = sec;
 	tools::verilog_project_settings_validator settings_val;
 	std::string err;
 
@@ -165,7 +166,8 @@ void test_logic_depth_injection_and_netlist_src_sandbox(const fs::path &sandbox_
 	agentlib::file_security_manager sec;
 	sec.set_working_directory(proj_dir.string());
 	sec.add_allowed_root(proj_dir, agentlib::access_type::read);
-	agentlib::tool_context ctx{.fs_security = sec};
+	agentlib::tool_context ctx;
+	ctx.fs_security = sec;
 
 	// 1. Read-only verilog_logic_depth must reject Yosys -p injection in 'module' and invalid 'target'
 	tools::verilog_logic_depth_validator depth_val;
@@ -215,7 +217,8 @@ void test_pnr_timing_rejects_injection(const fs::path &sandbox_base)
 	agentlib::file_security_manager sec;
 	sec.set_working_directory(proj_dir.string());
 	sec.add_allowed_root(proj_dir, agentlib::access_type::read);
-	agentlib::tool_context ctx{.fs_security = sec};
+	agentlib::tool_context ctx;
+	ctx.fs_security = sec;
 
 	// 1. Read-only verilog_pnr_timing validator must reject injection in 'module'
 	tools::verilog_pnr_timing_validator pnr_val;
@@ -331,7 +334,8 @@ void test_vcd_tools_purity_and_sidecar_write_validation(const fs::path &sandbox_
 	agentlib::file_security_manager ro_sec;
 	ro_sec.set_working_directory(proj_dir.string());
 	ro_sec.add_allowed_root(proj_dir, agentlib::access_type::read);
-	agentlib::tool_context ro_ctx{.fs_security = ro_sec};
+	agentlib::tool_context ro_ctx;
+	ro_ctx.fs_security = ro_sec;
 	std::string err;
 
 	assert(labels_val.validate_args(nlohmann::json{{"path", "dump.vcd"}}, ro_ctx, err));
@@ -393,7 +397,8 @@ void test_project_map_family_and_compile_settings_purity()
 
 	// HIGH-13: verilog_formal must reject path traversal & Yosys injection in 'module'
 	agentlib::file_security_manager sec;
-	agentlib::tool_context ctx{.fs_security = sec};
+	agentlib::tool_context ctx;
+	ctx.fs_security = sec;
 	tools::verilog_formal_validator formal_val;
 	std::string err;
 	assert(!formal_val.validate_args(nlohmann::json{{"module", "../../etc/passwd"}}, ctx, err));
@@ -409,7 +414,8 @@ void test_project_map_family_and_compile_settings_purity()
 	agentlib::file_security_manager ro_sec;
 	ro_sec.set_working_directory(ro_dir.string());
 	ro_sec.add_allowed_root(ro_dir, agentlib::access_type::read);
-	agentlib::tool_context ro_ctx{.fs_security = ro_sec};
+	agentlib::tool_context ro_ctx;
+	ro_ctx.fs_security = ro_sec;
 
 	tools::verilog_update_timing_validator upd_val;
 	assert(!upd_val.validate_args(nlohmann::json{{"path", "alu.sv"}}, ro_ctx, err));
@@ -417,7 +423,8 @@ void test_project_map_family_and_compile_settings_purity()
 	agentlib::file_security_manager rw_sec;
 	rw_sec.set_working_directory(ro_dir.string());
 	rw_sec.add_allowed_root(ro_dir, agentlib::access_type::write);
-	agentlib::tool_context rw_ctx{.fs_security = rw_sec};
+	agentlib::tool_context rw_ctx;
+	rw_ctx.fs_security = rw_sec;
 	assert(!upd_val.validate_args(nlohmann::json{{"path", "alu.sv"}, {"target", "iCE40; !id"}}, rw_ctx, err));
 	assert(upd_val.validate_args(nlohmann::json{{"path", "alu.sv"}, {"target", "ECP5"}}, rw_ctx, err));
 	fs::remove_all(ro_dir, ec);

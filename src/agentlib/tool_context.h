@@ -41,15 +41,15 @@ struct codemap_history_entry {
 class tool_context
 {
       public:
-	file_security_manager fs_security;
+	file_security_manager fs_security{};
 	document_provider *doc_provider = nullptr;
 	event_queue *queue = nullptr;
 	ai_agent *active_agent = nullptr;
-	agent_properties properties;
+	agent_properties properties{};
 	bool mutation_possible = true;
 	bool is_cli_mode = false;
 	bool is_mcp_mode = false;
-	std::string tool_call_id;
+	std::string tool_call_id{};
 	std::shared_ptr<agent_run_registry> run_registry{std::make_shared<agent_run_registry>()};
 
 	// Returns true when this tool context belongs to a native interactive TUI ai_agent
@@ -72,38 +72,38 @@ class tool_context
 	}
 
 	// Callback to trigger a UI redraw during long-running tool executions
-	std::function<void()> trigger_ui_update;
+	std::function<void()> trigger_ui_update{};
 
 	// Optional live progress callback for synchronous CLI invocations (wait_sec < 0).
 	// Signature: (current, total, stage) where total == 0 indicates indeterminate stage.
-	std::function<void(int64_t, int64_t, std::string_view)> progress_callback;
+	std::function<void(int64_t, int64_t, std::string_view)> progress_callback{};
 
 	// Optional reactive completion notification callback for native TUI ai_agent sessions.
 	// Signature: (source_label, message, trigger_wakeup). Registered by ai_agent using a
 	// weak_ptr to itself so background_task_manager does not link against ai_agent.cpp.
-	std::function<void(const std::string &, const std::string &, bool)> reactive_notify_callback;
+	std::function<void(const std::string &, const std::string &, bool)> reactive_notify_callback{};
 
 	// Callback to check if a tool family is active
-	std::function<bool(const std::string &)> is_family_active;
+	std::function<bool(const std::string &)> is_family_active{};
 
 	// File drift tracking state across a session
-	std::unordered_map<std::string, file_drift_state> file_drift_tracker;
+	std::unordered_map<std::string, file_drift_state> file_drift_tracker{};
 
 	// File health tracking state machine (CLEAN / DIRTY / UNKNOWN) across a session
-	std::unordered_map<std::string, file_health_state> file_health_tracker;
+	std::unordered_map<std::string, file_health_state> file_health_tracker{};
 	size_t edit_sequence_counter = 0;
 
 	// Recent grep search patterns for codemap relevance boosting
-	std::deque<std::string> recent_grep_patterns;
+	std::deque<std::string> recent_grep_patterns{};
 
 	// Per-file codemap history tracking for deduplication
-	std::unordered_map<std::string, codemap_history_entry> codemap_history;
+	std::unordered_map<std::string, codemap_history_entry> codemap_history{};
 
 	// One-time session hint flag for fs_file_codemap tool availability in truncated codemaps
 	bool has_hinted_fs_file_codemap = false;
 
 	// Set of type definitions already reported to the agent in this session (for deduplication)
-	std::set<std::string> reported_type_definitions;
+	std::set<std::string> reported_type_definitions{};
 
 	// Timestamp when the fs_batch_read tip was last shown (rate limited to once per 5 minutes)
 	std::chrono::steady_clock::time_point last_batch_read_tip_time{};
