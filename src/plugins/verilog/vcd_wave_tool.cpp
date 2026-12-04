@@ -499,7 +499,12 @@ std::string vcd_wave_tool::execute(agentlib::tool_context &ctx)
 
 				const auto *sig_obj = parser.find_signal(full_name);
 				int width = sig_obj ? sig_obj->bit_width : 1;
-				std::string slice = (sig_obj && !sig_obj->slice.empty()) ? std::format("[{}]", sig_obj->slice) : (width > 1 ? std::format("[{}:0]", width - 1) : "");
+				std::string slice;
+				if (sig_obj && !sig_obj->slice.empty()) {
+					slice = sig_obj->slice.starts_with('[') ? sig_obj->slice : std::format("[{}]", sig_obj->slice);
+				} else if (width > 1) {
+					slice = std::format("[{}:0]", width - 1);
+				}
 
 				if (is_hex || (!is_bin && width > 1)) {
 					ofs << "@22\n"; // Hexadecimal display in GTKWave
