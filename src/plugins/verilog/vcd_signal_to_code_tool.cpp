@@ -1,5 +1,6 @@
-#include "vcd_signal_to_code_tool.h"
-#include "yosys_netlist_reader.h"
+#include "plugins/verilog/vcd_signal_to_code_tool.h"
+#include "plugins/verilog/yosys_netlist_reader.h"
+#include "fs_utils.h"
 #include <format>
 #include <filesystem>
 
@@ -22,17 +23,15 @@ std::string vcd_signal_to_code_tool::execute(agentlib::tool_context &ctx)
 
 	auto discover_netlist = [&ctx]() -> std::string {
 		std::vector<std::string> candidates = {
-			"tests/fixtures/test_netlist.json",
 			"netlist.json",
 			"build/netlist.json"
 		};
 		for (const auto &cand : candidates) {
-			if (std::filesystem::exists(cand)) {
-				std::string clean_cand;
-				std::string sec_err;
-				if (ctx.fs_security.validate_access(cand, agentlib::access_type::read, clean_cand, sec_err)) {
-					return clean_cand;
-				}
+			std::string clean_cand;
+			std::string sec_err;
+			if (ctx.fs_security.validate_access(cand, agentlib::access_type::read, clean_cand, sec_err) &&
+			    fs_utils::is_regular_file(clean_cand)) {
+				return clean_cand;
 			}
 		}
 		return "";
