@@ -7,6 +7,7 @@
 #include <format>
 #include <algorithm>
 #include <nlohmann/json.hpp>
+#include <set>
 #include <unistd.h>
 
 namespace verilog {
@@ -269,6 +270,98 @@ bool fpga_project_settings::quote_yosys_path(std::string_view path, std::string 
 	// treat literal surrounding double quotes as part of the filename.
 	out_quoted = has_space ? std::format("\"{}\"", path) : std::string(path);
 	return true;
+}
+
+std::vector<std::string> fpga_project_settings::collect_include_dirs(std::string_view project_root,
+                                                                     std::string_view sv_path,
+                                                                     std::span<const std::string> source_files)
+{
+	std::vector<std::string> dirs;
+	std::set<std::string> seen;
+	constexpr size_t kMaxIncludeDirs = 32;
+
+	auto add_dir = [&](const fs::path &p) {
+		if (dirs.size() >= kMaxIncludeDirs || p.empty()) {
+			return;
+		}
+		std::error_code ec;
+		if (!fs::is_directory(p, ec)) {
+			return;
+		}
+		fs::path canon = fs::weakly_canonical(p, ec);
+		std::string s = ec ? p.lexically_normal().string() : canon.string();
+		if (!s.empty() && seen.insert(s).second) {
+			dirs.push_back(std::move(s));
+		}
+	};
+
+	const fs::path root_p(project_root);
+	add_dir(root_p);
+
+	fs::path sv_dir;
+	if (!sv_path.empty()) {
+		fs::path cand(sv_path);
+		sv_dir = cand.is_absolute() ? cand : (root_p / cand);
+		add_dir(sv_dir);
+
+		// Discover subdirectories under sv_path that contain .vh or .svh headers (bounded depth).
+		std::error_code ec;
+		if (fs::is_directory(sv_dir, ec)) {
+			std::set<fs::path> header_dirs;
+			fs::recursive_directory_iterator it(sv_dir, fs::directory_options::skip_permission_denied, ec);
+			for (fs::recursive_directory_iterator end; !ec && it != end; it.increment(ec)) {
+				if (it.depth() > 4) {
+					it.disable_recursion_pending();
+					continue;
+				}
+				const std::string fname = it->path().filename().string();
+				if (it->is_directory(ec)) {
+					if ((!fname.empty() && fname.front() == '.') || fname == "build" || fname == "obj_dir") {
+						it.disable_recursion_pending();
+					}
+					continue;
+				}
+				if (it->is_regular_file(ec)) {
+					const std::string ext = it->path().extension().string();
+					if (ext == ".vh" || ext == ".svh") {
+						header_dirs.insert(it->path().parent_path());
+					}
+				}
+			}
+			for (const auto &hd : header_dirs) {
+				add_dir(hd);
+			}
+		}
+	}
+
+	for (const auto &src : source_files) {
+		if (src.empty()) {
+			continue;
+		}
+		fs::path sp(src);
+		if (!sp.is_absolute() && !root_p.empty()) {
+			sp = root_p / sp;
+		}
+		add_dir(sp.parent_path());
+	}
+
+	return dirs;
+}
+
+std::string fpga_project_settings::format_yosys_include_flags(std::span<const std::string> include_dirs)
+{
+	std::string out;
+	for (const auto &dir : include_dirs) {
+		if (dir.empty()) {
+			continue;
+		}
+		std::string quoted;
+		std::string err;
+		if (quote_yosys_path(std::format("-I{}", dir), quoted, err)) {
+			out += " " + quoted;
+		}
+	}
+	return out;
 }
 
 fpga_system_tools fpga_project_settings::detect_system_tools(std::string_view configured_sby_path, bool probe_versions)

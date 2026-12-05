@@ -1846,6 +1846,12 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 			for (const auto &[pk, pv] : args_.parameters) {
 				param_slang += std::format(" -G {}={}", pk, pv);
 			}
+			const auto gold_inc_dirs = verilog::fpga_project_settings::collect_include_dirs(
+			    gold_tree.string(), cfg.sv_path, gold_sources);
+			const auto work_inc_dirs = verilog::fpga_project_settings::collect_include_dirs(
+			    project_root, cfg.sv_path, work_sources);
+			const std::string gold_inc_flags = verilog::fpga_project_settings::format_yosys_include_flags(gold_inc_dirs);
+			const std::string work_inc_flags = verilog::fpga_project_settings::format_yosys_include_flags(work_inc_dirs);
 
 			{
 				std::ofstream sf(sby_file, std::ios::binary | std::ios::trunc);
@@ -1857,9 +1863,9 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 				sf << "[script]\n";
 				if (use_slang_eq) {
 					sf << "plugin -i slang\n";
-					sf << std::format("read_slang --keep-hierarchy{} --top {}{}\n", param_slang, mod, gold_args);
+					sf << std::format("read_slang --single-unit --keep-hierarchy{}{} --top {}{}\n", gold_inc_flags, param_slang, mod, gold_args);
 				} else {
-					sf << std::format("read_verilog -sv{}\n", gold_args);
+					sf << std::format("read_verilog -sv{}{}\n", gold_inc_flags, gold_args);
 					for (const auto &[pk, pv] : args_.parameters) {
 						sf << std::format("chparam -set {} {} {}\n", pk, pv, mod);
 					}
@@ -1870,9 +1876,9 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 				sf << "design -stash gold\n\n";
 
 				if (use_slang_eq) {
-					sf << std::format("read_slang --keep-hierarchy{} --top {}{}\n", param_slang, mod, work_args);
+					sf << std::format("read_slang --single-unit --keep-hierarchy{}{} --top {}{}\n", work_inc_flags, param_slang, mod, work_args);
 				} else {
-					sf << std::format("read_verilog -sv{}\n", work_args);
+					sf << std::format("read_verilog -sv{}{}\n", work_inc_flags, work_args);
 					for (const auto &[pk, pv] : args_.parameters) {
 						sf << std::format("chparam -set {} {} {}\n", pk, pv, mod);
 					}
@@ -2459,15 +2465,18 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 			for (const auto &src : mod_sources) {
 				file_args += " " + fs::path(src).filename().string();
 			}
+			const auto inc_dirs = verilog::fpga_project_settings::collect_include_dirs(
+			    project_root, cfg.sv_path, mod_sources);
+			const std::string inc_flags = verilog::fpga_project_settings::format_yosys_include_flags(inc_dirs);
 			if (use_slang) {
 				std::string param_args;
 				for (const auto &[pk, pv] : args_.parameters) {
 					param_args += std::format(" -G {}={}", pk, pv);
 				}
 				sf << "plugin -i slang\n";
-				sf << std::format("read_slang{} --top {} -DFORMAL{}\n", param_args, mod, file_args);
+				sf << std::format("read_slang --single-unit{}{} --top {} -DFORMAL{}\n", inc_flags, param_args, mod, file_args);
 			} else {
-				sf << std::format("read -sv -formal{}\n", file_args);
+				sf << std::format("read -sv -formal{}{}\n", inc_flags, file_args);
 				for (const auto &[pk, pv] : args_.parameters) {
 					sf << std::format("chparam -set {} {} {}\n", pk, pv, mod);
 				}

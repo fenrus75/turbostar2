@@ -353,6 +353,9 @@ std::vector<mutation_candidate> generate_mutations(const mutation_run_config &cf
 	out_prepped_il = work_dir / "prepped.il";
 	fs::path mut_list_file = work_dir / "mutations.txt";
 	fs::path gen_script = work_dir / "gen_mutations.ys";
+	const auto inc_dirs = fpga_project_settings::collect_include_dirs(
+	    cfg.project_root, fpga_project_settings::detect_sv_path(cfg.project_root), cfg.rtl_files);
+	const std::string inc_flags = fpga_project_settings::format_yosys_include_flags(inc_dirs);
 
 	{
 		std::ofstream sf(gen_script, std::ios::binary | std::ios::trunc);
@@ -366,9 +369,9 @@ std::vector<mutation_candidate> generate_mutations(const mutation_run_config &cf
 				param_args += std::format(" -G {}={}", pk, pv);
 			}
 			sf << "plugin -i slang\n";
-			sf << std::format("read_slang --keep-hierarchy{} --top {} -DFORMAL{}\n", param_args, cfg.module_name, file_args);
+			sf << std::format("read_slang --single-unit --keep-hierarchy{}{} --top {} -DFORMAL{}\n", inc_flags, param_args, cfg.module_name, file_args);
 		} else {
-			sf << std::format("read_verilog -sv -formal{}\n", file_args);
+			sf << std::format("read_verilog -sv -formal{}{}\n", inc_flags, file_args);
 			for (const auto &[pk, pv] : cfg.parameters) {
 				sf << std::format("chparam -set {} {} {}\n", pk, pv, cfg.module_name);
 			}

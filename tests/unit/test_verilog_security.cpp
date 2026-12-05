@@ -839,6 +839,42 @@ void test_yosys_scc_parsing_and_attribution(const fs::path &tmp_dir)
 	fs::remove_all(scc_dir, ec);
 }
 
+void test_verilog_include_dirs_and_yosys_flags(const fs::path &tmp_dir)
+{
+	fs::path proj = tmp_dir / "inc_proj";
+	std::error_code ec;
+	fs::remove_all(proj, ec);
+	write_text_file(proj / "rtl" / "myriscv.vh", "`define CONFIG 1\n");
+	write_text_file(proj / "rtl" / "inc" / "defs.svh", "`define WIDTH 32\n");
+	write_text_file(proj / "rtl" / "rng.sv", "`include \"rtl/myriscv.vh\"\nmodule rng_zkr; endmodule\n");
+	write_text_file(proj / "formal" / "rng_zkr_props.sv", "module rng_zkr_props; endmodule\n");
+
+	std::vector<std::string> srcs = {
+	    (proj / "rtl" / "rng.sv").string(),
+	    (proj / "formal" / "rng_zkr_props.sv").string(),
+	};
+	auto dirs = verilog::fpga_project_settings::collect_include_dirs(proj.string(), "rtl", srcs);
+	const std::string canon_proj = fs::weakly_canonical(proj, ec).string();
+	const std::string canon_rtl = fs::weakly_canonical(proj / "rtl", ec).string();
+	const std::string canon_inc = fs::weakly_canonical(proj / "rtl" / "inc", ec).string();
+	const std::string canon_formal = fs::weakly_canonical(proj / "formal", ec).string();
+
+	assert(std::find(dirs.begin(), dirs.end(), canon_proj) != dirs.end());
+	assert(std::find(dirs.begin(), dirs.end(), canon_rtl) != dirs.end());
+	assert(std::find(dirs.begin(), dirs.end(), canon_inc) != dirs.end());
+	assert(std::find(dirs.begin(), dirs.end(), canon_formal) != dirs.end());
+
+	// Format for Yosys/SBY scripts: normal paths unquoted, spaced paths quoted, injection rejected.
+	std::vector<std::string> mixed = {canon_proj, canon_rtl, "/tmp/dir with space", "/tmp/evil; !id"};
+	std::string flags = verilog::fpga_project_settings::format_yosys_include_flags(mixed);
+	assert(flags.find(" -I" + canon_proj) != std::string::npos);
+	assert(flags.find(" -I" + canon_rtl) != std::string::npos);
+	assert(flags.find(" \"-I/tmp/dir with space\"") != std::string::npos);
+	assert(flags.find("evil") == std::string::npos);
+
+	fs::remove_all(proj, ec);
+}
+
 } // namespace
 
 int main()
@@ -863,6 +899,7 @@ int main()
 	test_formal_git_equiv_validation();
 	test_project_map_dag_no_exponential_blowup(tmp_dir);
 	test_yosys_scc_parsing_and_attribution(tmp_dir);
+	test_verilog_include_dirs_and_yosys_flags(tmp_dir);
 
 	fs::remove_all(tmp_dir, ec);
 	std::cout << "All test_verilog_security tests passed!\n";

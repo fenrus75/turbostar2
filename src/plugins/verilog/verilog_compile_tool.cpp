@@ -1086,6 +1086,13 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 	std::string combined_raw_log;
 	auto t_total_start = std::chrono::steady_clock::now();
 
+	const auto include_dirs = verilog::fpga_project_settings::collect_include_dirs(
+	    project_root, cfg.sv_path, active_sources);
+	std::string shell_inc_flags;
+	for (const auto &inc : include_dirs) {
+		shell_inc_flags += " -I" + fs_utils::escape_shell_arg(inc);
+	}
+
 	// =========================================================================
 	// Stage 1: Semantic / Syntax Lint (Verilator primary, iverilog fallback)
 	// =========================================================================
@@ -1094,8 +1101,9 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 	std::string lint_tool_name = "Verilator";
 	if (!verilator_bin.empty()) {
 		verilator_ran = true;
-		std::string v_cmd = std::format("{} --lint-only -Wall --Wno-fatal -Wno-DECLFILENAME -Wno-EOFNEWLINE --timing --top-module {}",
+		std::string v_cmd = std::format("{} --lint-only -Wall --Wno-fatal -Wno-DECLFILENAME -Wno-EOFNEWLINE --timing{} --top-module {}",
 		                                fs_utils::escape_shell_arg(verilator_bin),
+		                                shell_inc_flags,
 		                                fs_utils::escape_shell_arg(target_mod));
 		for (const auto &src : active_sources) {
 			v_cmd += " " + fs_utils::escape_shell_arg(src);
@@ -1111,8 +1119,9 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 	} else if (!iverilog_bin.empty()) {
 		verilator_ran = true;
 		lint_tool_name = "Icarus Verilog";
-		std::string iv_cmd = std::format("{} -g2012 -tnull -Wall -s {}",
+		std::string iv_cmd = std::format("{} -g2012 -tnull -Wall{} -s {}",
 		                                 fs_utils::escape_shell_arg(iverilog_bin),
+		                                 shell_inc_flags,
 		                                 fs_utils::escape_shell_arg(target_mod));
 		for (const auto &src : active_sources) {
 			iv_cmd += " " + fs_utils::escape_shell_arg(src);

@@ -118,6 +118,17 @@ public:
 	// rejecting paths containing quotes or control characters.
 	static bool quote_yosys_path(std::string_view path, std::string &out_quoted, std::string &out_error);
 
+	// Collect deduplicated canonical include search directories for Verilog/SystemVerilog frontends:
+	// project_root, sv_path, subdirectories under sv_path containing .vh/.svh headers, and unique
+	// parent directories of source_files.
+	static std::vector<std::string> collect_include_dirs(std::string_view project_root,
+	                                                     std::string_view sv_path,
+	                                                     std::span<const std::string> source_files = {});
+
+	// Format `-I<dir>` flags safe for Yosys/SBY scripts (`read_slang`, `read_verilog`, `read -sv`),
+	// skipping any path containing disallowed control or injection characters.
+	static std::string format_yosys_include_flags(std::span<const std::string> include_dirs);
+
 	// Detect EDA tool binaries installed on PATH (and optional configured sby_path).
 	// Set probe_versions=true to also query concise --version strings for core tools.
 	static fpga_system_tools detect_system_tools(std::string_view configured_sby_path = "", bool probe_versions = false);
