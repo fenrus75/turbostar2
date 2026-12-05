@@ -872,6 +872,16 @@ void test_verilog_include_dirs_and_yosys_flags(const fs::path &tmp_dir)
 	assert(flags.find(" \"-I/tmp/dir with space\"") != std::string::npos);
 	assert(flags.find("evil") == std::string::npos);
 
+	// ECP5 sequential/BRAM cell classification in netlist_graph_analyzer
+	assert(verilog::netlist_graph_analyzer::is_sequential_cell_type("TRELLIS_FF"));
+	assert(!verilog::netlist_graph_analyzer::is_ram_cell_type("TRELLIS_FF"));
+	assert(verilog::netlist_graph_analyzer::is_ram_cell_type("DP16KD"));
+	assert(verilog::netlist_graph_analyzer::is_ram_cell_type("PDPW16KD"));
+	assert(verilog::netlist_graph_analyzer::is_ram_cell_type("TRELLIS_DPR16X4"));
+	assert(verilog::netlist_graph_analyzer::is_sequential_cell_type("DP16KD"));
+	assert(verilog::netlist_graph_analyzer::is_clock_pin("DP16KD", "CLKA"));
+	assert(verilog::netlist_graph_analyzer::is_clock_pin("TRELLIS_DPR16X4", "WCK"));
+
 	fs::remove_all(proj, ec);
 }
 

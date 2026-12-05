@@ -62,7 +62,7 @@ bool netlist_graph_analyzer::is_sequential_cell_type(std::string_view type) noex
 	    type.starts_with("$sdffce") || type.starts_with("$ff")) {
 		return true;
 	}
-	if (type.starts_with("SB_DFF")) {
+	if (type.starts_with("SB_DFF") || type.starts_with("TRELLIS_FF")) {
 		return true;
 	}
 	if (type.starts_with("FDRE") || type.starts_with("FDSE") || type.starts_with("FDCE") ||
@@ -99,7 +99,9 @@ bool netlist_graph_analyzer::is_ram_cell_type(std::string_view type) noexcept
 		return false;
 	}
 	return type.starts_with("$mem") || type.find("RAM") != std::string_view::npos ||
-	       type.find("BRAM") != std::string_view::npos || type.find("FIFO") != std::string_view::npos;
+	       type.find("BRAM") != std::string_view::npos || type.find("FIFO") != std::string_view::npos ||
+	       type.starts_with("DP16KD") || type.starts_with("PDPW16KD") ||
+	       type.find("DPR16X4") != std::string_view::npos;
 }
 
 bool netlist_graph_analyzer::is_dsp_cell_type(std::string_view type) noexcept
@@ -114,6 +116,7 @@ bool netlist_graph_analyzer::is_dsp_cell_type(std::string_view type) noexcept
 bool netlist_graph_analyzer::is_clock_pin(std::string_view /* cell_type */, std::string_view port_name) noexcept
 {
 	return port_name == "C" || port_name == "c" || port_name == "CLK" || port_name == "clk" ||
+	       port_name == "CLKA" || port_name == "CLKB" || port_name == "WCK" ||
 	       port_name == "clock" || port_name == "Clock" || port_name.ends_with("CLK") ||
 	       port_name.ends_with("clk") || port_name.ends_with("_clock");
 }
