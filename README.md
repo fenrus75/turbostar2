@@ -46,8 +46,10 @@ Most EDA MCP servers are thin CLI wrappers that shell out to Verilator or Yosys 
 | **Timing Closure** | Target MHz vs. multi-seed median $F_{\max}$, setup slack, and max LUT depth | Pre-PnR LUT depth cones + port annotations, and post-route critical paths mapped to RTL | Negative slack or seed-median regression keeps the agent iterating until MET |
 | **Dynamic Power** | Post-synthesis `gate_toggles=true` weighted tog/cyc (Comb vs. FF) | RTL fanout-weighted culprit ranking (`Hot Bits`) + post-synth hot-line attribution | Comb-vs-FF breakdown catches fake "RTL wins" that actually increase gate switching |
 
-### Formal Mutation Coverage (`mode="mutate"` & `mode="gaps"`)
+### Formal Mutation Coverage (`mode="mutate"` & `mode="gaps"`) & Git Equivalence (`mode="git_equiv"`)
 Passing assertions don't guarantee your formal suite actually catches bugs. `verilog_formal` includes a **native Yosys mutation-testing engine** (zero `config.mcy` boilerplate, no external `mcy` dependency) that injects source-tagged faults, screens them in parallel against SymbiYosys (`sby`) and compile-once Verilator testbenches (`+MUTSEL=k`), and filters equivalent/dead mutants via a Stage-4 equivalence miter. `mode="mutate"` scores **Formal %** and **Combined %** coverage per module, while `mode="gaps"` early-stops on confirmed non-equivalent surviving mutants with inline `file.sv:line` RTL snippets.
+
+For timing, area, or power refactors that should preserve cycle-by-cycle behavior, `verilog_formal(module="<mod>", mode="git_equiv")` (optional `git_ref`, default `HEAD`) extracts the golden RTL directly from git and proves bit-exact sequential equivalence with zero `*_props.sv` required — flagging port mismatches up front and saving a counterexample VCD on any divergence.
 
 ### Dual-View Switching-Activity & Power Optimization (`coverage=true` & `gate_toggles=true`)
 Power optimization pairs **Action** with **Judgment**:
@@ -63,7 +65,7 @@ Power optimization pairs **Action** with **Judgment**:
 | **Config & Mapping** | `verilog_configure_testbench` | Scans and binds testbenches to RTL modules with test tiers (`quick`, `comprehensive`, `extreme`) and hierarchical defaults. |
 | **Lint & Synthesis** | `verilog_compile` | Hierarchy-scoped Verilator static lint (`lint_only=true`, ~0.13s) and Yosys synthesis + `nextpnr` check, separating correctness hazards from style notes. |
 | **Simulation & Power** | `verilog_simulate` | Parallel bottom-up Verilator regression with automatic `.previous.vcd` / `.lastpass.vcd` streaming diffing, RTL line/port/toggle coverage (`coverage=true`), and post-synthesis gate-level switching-activity power profiling (`gate_toggles=true`). |
-| **Formal & Mutation** | `verilog_formal` | Runs SymbiYosys (`prove`, `bmc`, `cover`) on `formal/*_props.sv` `bind` modules with vacuity/unchecked-output audits, counterexample VCDs, and native Yosys mutation testing (`mode="mutate"` / `mode="gaps"`). |
+| **Formal & Mutation** | `verilog_formal` | Runs SymbiYosys (`prove`, `bmc`, `cover`) on `formal/*_props.sv` `bind` modules with vacuity/unchecked-output audits, counterexample VCDs, git-backed equivalence checking (`mode="git_equiv"` vs. `HEAD` / `git_ref`), and native Yosys mutation testing (`mode="mutate"` / `mode="gaps"`). |
 | **Timing & PnR** | `verilog_logic_depth` | Pre-PnR combinational LUT depth cones (`Reg -> Reg`, `In -> Reg`, `Reg -> Out`), carry chains, and cell area attributed to exact `file.sv:line` RTL statements. |
 | **Timing & PnR** | `verilog_update_timing` | Writes aligned, in-place `// [timing: ...]` port delay annotations directly into `.sv` module headers. |
 | **Timing & PnR** | `verilog_pnr_timing` | Runs multi-seed `nextpnr` physical place-and-route (`ice40`, `ecp5`, `generic`), reports median $F_{\max}$ and slack, and correlates routed critical paths back to RTL source lines. |
