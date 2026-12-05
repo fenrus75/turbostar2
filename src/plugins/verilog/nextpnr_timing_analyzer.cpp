@@ -1034,7 +1034,9 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 		synth_pass = std::format("synth -top {}; write_json {}", top_mod, quoted_synth_json);
 	}
 
-	std::string yosys_cmd = "yosys -p " + fs_utils::escape_shell_arg(synth_pass);
+	const auto sys_tools = fpga_project_settings::detect_system_tools(cfg.sby_path, /*probe_versions=*/false);
+	std::string yosys_bin = !sys_tools.yosys_path.empty() ? sys_tools.yosys_path : "yosys";
+	std::string yosys_cmd = fs_utils::escape_shell_arg(yosys_bin) + " -p " + fs_utils::escape_shell_arg(synth_pass);
 	for (const auto &src : rtl_sources) {
 		yosys_cmd += " " + fs_utils::escape_shell_arg(src);
 	}
@@ -1052,8 +1054,15 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 	}
 
 	// 2. Run nextpnr (adaptive multi-seed execution when individual runs are fast)
-	std::string pnr_tool = (cfg.target == "ice40") ? "nextpnr-ice40" :
-	                       (cfg.target == "ecp5") ? "nextpnr-ecp5" : "nextpnr-generic";
+	std::string pnr_tool;
+	if (cfg.target == "ice40") {
+		pnr_tool = !sys_tools.nextpnr_ice40_path.empty() ? sys_tools.nextpnr_ice40_path : "nextpnr-ice40";
+	} else if (cfg.target == "ecp5") {
+		pnr_tool = !sys_tools.nextpnr_ecp5_path.empty() ? sys_tools.nextpnr_ecp5_path : "nextpnr-ecp5";
+	} else {
+		pnr_tool = !sys_tools.nextpnr_generic_path.empty() ? sys_tools.nextpnr_generic_path : "nextpnr-generic";
+	}
+	const std::string escaped_pnr_tool = fs_utils::escape_shell_arg(pnr_tool);
 
 	std::string pnr_args = "--json " + fs_utils::escape_shell_arg(synth_json.string()) +
 	                       " --detailed-timing-report";
@@ -1146,7 +1155,7 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 
 	auto t_start = std::chrono::steady_clock::now();
 	std::string full_pnr_cmd = std::format("{} {} --seed 1 --report {}",
-	                                       pnr_tool, pnr_args, fs_utils::escape_shell_arg(seed1_timing.string()));
+	                                       escaped_pnr_tool, pnr_args, fs_utils::escape_shell_arg(seed1_timing.string()));
 	std::string p_out;
 	{
 		verilog_sim_build_cache::scoped_eda_permit permit(verilog_sim_build_cache::get_instance());
@@ -1189,7 +1198,7 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 
 		auto s_start = std::chrono::steady_clock::now();
 		std::string seed_cmd = std::format("{} {} --seed {} --report {}",
-		                                   pnr_tool, pnr_args, seed, fs_utils::escape_shell_arg(seed_timing.string()));
+		                                   escaped_pnr_tool, pnr_args, seed, fs_utils::escape_shell_arg(seed_timing.string()));
 		{
 			verilog_sim_build_cache::scoped_eda_permit permit(verilog_sim_build_cache::get_instance());
 			fs_utils::execute_command_sync(seed_cmd, timeout_sec, is_cancelled);

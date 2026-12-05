@@ -910,7 +910,11 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 		} else {
 			std::string pnr_tool_name = (cfg.target == "ice40") ? "nextpnr-ice40" :
 			                            (cfg.target == "ecp5") ? "nextpnr-ecp5" : "nextpnr-generic";
-			std::string pnr_bin = fs_utils::find_executable(pnr_tool_name);
+			std::string pnr_bin = (cfg.target == "ice40") ? sys_tools.nextpnr_ice40_path :
+			                      (cfg.target == "ecp5") ? sys_tools.nextpnr_ecp5_path : sys_tools.nextpnr_generic_path;
+			if (pnr_bin.empty()) {
+				pnr_bin = fs_utils::find_executable(pnr_tool_name);
+			}
 			if (pnr_bin.empty()) {
 				pnr_skip_guidance = std::format("> **Note**: `{}` is not installed in PATH; skipped physical place-and-route.\n", pnr_tool_name);
 			} else {

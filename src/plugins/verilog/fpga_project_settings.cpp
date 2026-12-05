@@ -701,12 +701,25 @@ std::string fpga_project_settings::format_summary(const fpga_target_config &cfg,
 		md += std::format("- **Yosys**: {}\n", yosys_line);
 	}
 	if (!tools.available_targets.empty()) {
+		auto target_bin_path = [&](std::string_view tgt) -> std::string_view {
+			if (tgt == "ice40") return tools.nextpnr_ice40_path;
+			if (tgt == "ecp5") return tools.nextpnr_ecp5_path;
+			if (tgt == "generic") return tools.nextpnr_generic_path;
+			if (tgt == "himbaechel") return tools.nextpnr_himbaechel_path;
+			if (tgt == "xilinx") return tools.nextpnr_xilinx_path;
+			return "";
+		};
 		std::string targets_str;
 		for (size_t i = 0; i < tools.available_targets.size(); ++i) {
 			if (i > 0) targets_str += ", ";
-			targets_str += tools.available_targets[i];
+			std::string_view tpath = target_bin_path(tools.available_targets[i]);
+			if (!tpath.empty()) {
+				targets_str += std::format("`{}` (`{}`)", tools.available_targets[i], tpath);
+			} else {
+				targets_str += std::format("`{}`", tools.available_targets[i]);
+			}
 		}
-		md += std::format("- **Installed nextpnr Targets**: `{}`\n", targets_str);
+		md += std::format("- **Installed nextpnr Targets**: {}\n", targets_str);
 	} else {
 		md += "- **Installed nextpnr Targets**: *None found on PATH*\n";
 	}
