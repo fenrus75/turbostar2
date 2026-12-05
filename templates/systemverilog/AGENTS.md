@@ -175,6 +175,7 @@ bind fifo fifo_props #(.WIDTH(WIDTH), .DEPTH(DEPTH)) u_fifo_props (.*);
   - `verilog_pnr_timing`: post-route $F_{\max}$, logic vs. wire delay, and fanout.
 - When an RTL refactor shrinks LUT area without moving `verilog_pnr_timing` $F_{\max}$, check `In -> Reg` and `Reg -> Out` paths in `verilog_logic_depth` to see if a decode cone or module boundary took over.
 - Judge PnR changes by the **multi-seed median** $F_{\max}$ rather than single-seed luck.
+- **Verify cycle-preserving refactors before committing**: When restructuring RTL for timing, area, or power without changing port behavior (e.g., FIFO reordering, carry-chain sharing, LUT balancing), run `verilog_formal(module="<mod>", mode="git_equiv")` before `git_commit` to prove bit-exact equivalence against `HEAD` (no `*_props.sv` needed).
 - If an optimization fails, revert it and record the dead end in a git-tracked note so it is not repeated.
 
 
