@@ -673,7 +673,7 @@ int main(int argc, char **argv)
 	// Subcommand: formal (verilog_formal)
 	auto *sub_formal = app.add_subcommand("formal", "Run SymbiYosys (sby) formal verification or mutation coverage (mutate / gaps)");
 	sub_formal->fallthrough();
-	std::string frm_pos1, frm_module, frm_mode, frm_solver;
+	std::string frm_pos1, frm_module, frm_mode, frm_solver, frm_git_ref;
 	int frm_depth = 0;
 	int frm_timeout = 0;
 	int frm_mutations = 0;
@@ -684,9 +684,10 @@ int main(int argc, char **argv)
 	bool frm_include_submodules = false;
 	std::vector<std::string> frm_params;
 	bool frm_verbose = false;
-	sub_formal->add_option("target", frm_pos1, "Optional shorthand mode ('mutate' or 'gaps') or target RTL module name");
-	sub_formal->add_option("-m,--module", frm_module, "Target RTL module name (default: all modules with formal/*_props.sv bindings)");
-	sub_formal->add_option("--mode", frm_mode, "Formal mode: bmc, prove, cover, prove+cover, bmc+cover, all (default), mutate, or gaps");
+	sub_formal->add_option("target", frm_pos1, "Optional shorthand mode ('mutate', 'gaps', or 'git_equiv') or target RTL module name");
+	sub_formal->add_option("-m,--module", frm_module, "Target RTL module name (default: all modules with formal/*_props.sv bindings, or modified modules in git_equiv)");
+	sub_formal->add_option("--mode", frm_mode, "Formal mode: bmc, prove, cover, prove+cover, bmc+cover, all (default), mutate, gaps, or git_equiv");
+	sub_formal->add_option("--git-ref,--ref", frm_git_ref, "Git revision/ref to compare against in git_equiv mode (default: HEAD)");
 	sub_formal->add_option("--depth", frm_depth, "Maximum step depth for BMC, prove, and cover tasks (default: 20)");
 	sub_formal->add_option("--solver", frm_solver, "SMT solver: auto, bitwuzla, yices, or z3 (default: auto)");
 	sub_formal->add_option("--timeout", frm_timeout, "Timeout in seconds per module (default: 600)");
@@ -1212,7 +1213,9 @@ int main(int argc, char **argv)
 	if (*sub_formal) {
 		nlohmann::json j = nlohmann::json::object();
 		if (!frm_pos1.empty()) {
-			if (frm_mode.empty() && (frm_pos1 == "mutate" || frm_pos1 == "gaps")) {
+			if (frm_mode.empty() &&
+			    (frm_pos1 == "mutate" || frm_pos1 == "gaps" || frm_pos1 == "git_equiv" || frm_pos1 == "gitequiv" ||
+			     frm_pos1 == "equiv")) {
 				frm_mode = frm_pos1;
 			} else if (frm_module.empty()) {
 				frm_module = frm_pos1;
@@ -1220,6 +1223,7 @@ int main(int argc, char **argv)
 		}
 		if (!frm_module.empty()) j["module"] = frm_module;
 		if (!frm_mode.empty()) j["mode"] = frm_mode;
+		if (!frm_git_ref.empty()) j["git_ref"] = frm_git_ref;
 		if (frm_depth > 0) j["depth"] = frm_depth;
 		if (!frm_solver.empty()) j["solver"] = frm_solver;
 		if (frm_timeout > 0) j["timeout_sec"] = frm_timeout;

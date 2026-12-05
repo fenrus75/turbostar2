@@ -599,6 +599,32 @@ void test_compile_style_and_alt_linter_parsers()
 	assert(md.find("and 1 more style finding(s)") != std::string::npos);
 }
 
+void test_formal_git_equiv_validation()
+{
+	// 1. Safe git_ref allowlist blocks option injection, traversal, and shell metacharacters
+	assert(tools::verilog_formal_tool::is_valid_git_ref("HEAD"));
+	assert(tools::verilog_formal_tool::is_valid_git_ref("HEAD~1"));
+	assert(tools::verilog_formal_tool::is_valid_git_ref("main"));
+	assert(tools::verilog_formal_tool::is_valid_git_ref("origin/main"));
+	assert(tools::verilog_formal_tool::is_valid_git_ref("a1b2c3d4"));
+	assert(!tools::verilog_formal_tool::is_valid_git_ref(""));
+	assert(!tools::verilog_formal_tool::is_valid_git_ref("--upload-pack=id"));
+	assert(!tools::verilog_formal_tool::is_valid_git_ref("-n"));
+	assert(!tools::verilog_formal_tool::is_valid_git_ref("HEAD..main"));
+	assert(!tools::verilog_formal_tool::is_valid_git_ref("HEAD; id"));
+	assert(!tools::verilog_formal_tool::is_valid_git_ref("HEAD $(id)"));
+
+	// 2. Validator accepts git_equiv + aliases (gitequiv, equiv) and validates git_ref
+	tools::verilog_formal_validator fval;
+	agentlib::tool_context ctx;
+	std::string err;
+	assert(fval.validate_args(nlohmann::json{{"mode", "git_equiv"}, {"module", "alu_mod"}, {"git_ref", "HEAD~1"}}, ctx, err));
+	assert(fval.validate_args(nlohmann::json{{"mode", "gitequiv"}, {"module", "alu_mod"}}, ctx, err));
+	assert(fval.validate_args(nlohmann::json{{"mode", "equiv"}, {"module", "alu_mod"}, {"ref", "main"}}, ctx, err));
+	assert(!fval.validate_args(nlohmann::json{{"mode", "git_equiv"}, {"git_ref", "--evil"}}, ctx, err));
+	assert(!fval.validate_args(nlohmann::json{{"mode", "git_equiv"}, {"git_ref", "HEAD; id"}}, ctx, err));
+}
+
 } // namespace
 
 int main()
@@ -620,6 +646,7 @@ int main()
 	test_project_map_family_and_compile_settings_purity();
 	test_port_timing_change_tracking_and_ranking();
 	test_compile_style_and_alt_linter_parsers();
+	test_formal_git_equiv_validation();
 
 	fs::remove_all(tmp_dir, ec);
 	std::cout << "All test_verilog_security tests passed!\n";

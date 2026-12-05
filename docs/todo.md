@@ -21,10 +21,8 @@ remember to describe features in terms of the benefit to the user or the agent, 
 # short term fixes -- not in priority order, agents can add and remove items as they come up (do not delete this header line)
 
 - Verilog / FPGA MCP ideas:
-	- Formal equivalence checking (`verilog_formal` `mode="equiv"`): drive `eqy` (or Yosys sequential miter) to prove refactored RTL modules (e.g. timing/power optimizations) are bit-for-bit equivalent to a golden/previous version.
 	- Cocotb support: allow `verilog_simulate` to detect and run Python `cocotb` testbenches alongside SystemVerilog testbenches.
 	- Hardware-in-the-loop board bring-up & Xilinx support: bitstream assembly (`icepack`/`ecppack`/`fpga-as`), flashing via `openFPGALoader` (`program_device`), UART output capture (`capture_serial`), and optional `openXC7` (`nextpnr-xilinx`) target.
-	- Optional alternative simulator: Icarus Verilog (`iverilog`) simulation backend when present on `PATH` (lint support via `verible-verilog-lint`, `svlint`, and `iverilog -tnull` fallback is now implemented in `verilog_compile`).
 
 - openAI api calls -- set temperature?
 	- for coding, a temperature upto 0.2 is ok
@@ -270,6 +268,7 @@ remember to describe features in terms of the benefit to the user or the agent, 
 
 # Done
 ## 04-12-2026
+- Git-backed sequential equivalence checking (`verilog_formal` `mode="git_equiv"`, aliases `gitequiv`/`equiv`, optional `git_ref` defaulting to `HEAD`, CLI `turbostar-verilog formal git_equiv [--git-ref <ref>]`): extracts golden RTL from `<git_ref>` via `git archive` without touching the working tree, runs a pre-flight port-signature check, and proves cycle-for-cycle bit-exact equivalence via flattened Yosys miter + SymbiYosys `prove` (basecase + k-induction) with zero `*_props.sv` required, saving counterexample VCDs on divergence. (Completed)
 - Optional style & alternative linter support in `verilog_compile` (`style=true`, `verible-verilog-lint`, `svlint`, and `iverilog -tnull` fallback): added `style` boolean option to `verilog_compile` gated behind a clean Stage 1 syntax/semantic lint (`verilator --lint-only`, falling back to `iverilog -g2012 -tnull` if Verilator is absent) so syntax errors never trigger cascading style noise; honors `.rules.verible_lint` and `.svlint.toml` when present and caps inline findings with full logs persisted to `synthesis.log`. (Completed)
 ## 14-11-2026
 - Configurable `nextpnr_args` in `turbostar.json`, `verilog_project_settings`, and `turbostar-verilog config --nextpnr-args`: added `nextpnr_args` to `fpga_target_config` (`src/plugins/verilog/fpga_project_settings.{h,cpp}`), `verilog_project_settings_{tool,validator}`, `turbostar-verilog config`, `nextpnr_timing_analyzer`, and `verilog_compile_tool`, with token-level allowlist validation and `fs_utils::escape_shell_arg` escaping via `fpga_project_settings::format_safe_cli_args`. (Completed)

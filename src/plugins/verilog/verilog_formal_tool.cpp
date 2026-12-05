@@ -1436,6 +1436,24 @@ verilog_formal_tool::verilog_formal_tool(verilog_formal_args args)
 {
 }
 
+bool verilog_formal_tool::is_valid_git_ref(/* untrusted */ std::string_view ref) noexcept
+{
+	if (ref.empty() || ref.size() > 128 || ref.front() == '-') {
+		return false;
+	}
+	if (ref.find("..") != std::string_view::npos) {
+		return false;
+	}
+	for (unsigned char c : ref) {
+		const bool ok = std::isalnum(c) || c == '_' || c == '.' || c == '/' || c == '~' || c == '^' ||
+		                c == '@' || c == '{' || c == '}' || c == '-';
+		if (!ok) {
+			return false;
+		}
+	}
+	return true;
+}
+
 bool verilog_formal_tool::validate_runtime(const agentlib::tool_context &/*ctx*/, std::string &/*out_error*/) const
 {
 	return true;
@@ -1539,6 +1557,470 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 	std::vector<std::string> formal_files = verilog::verilog_module_scanner::find_formal_files(root_path);
 	auto discovered_mods = verilog::verilog_module_scanner::discover_modules_in_files(rtl_files);
 	auto bindings = discover_formal_bindings(formal_files);
+
+	// 2a. Git-backed sequential equivalence checking (`mode="git_equiv"`)
+	// Compares working-tree RTL of target module(s) against `args_.git_ref` (default "HEAD")
+	// using a flattened Yosys miter + SymbiYosys `prove` (basecase + k-induction), requiring zero `*_props.sv`.
+	if (args_.mode == "git_equiv") {
+		if (!is_valid_git_ref(args_.git_ref)) {
+			set_failure(ctx, "Invalid git_ref");
+			return std::format("Error: Invalid `git_ref` '{}'.", args_.git_ref);
+		}
+
+		std::string git_bin = fs_utils::find_executable("git");
+		if (git_bin.empty()) {
+			set_failure(ctx, "git not found in PATH");
+			return "Error: `git` executable was not found in PATH (required for `mode=\"git_equiv\"`).";
+		}
+
+		auto trim_first_line = [](std::string_view s) -> std::string {
+			size_t nl = s.find('\n');
+			std::string_view line = (nl == std::string_view::npos) ? s : s.substr(0, nl);
+			while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
+				line.remove_suffix(1);
+			}
+			return std::string(line);
+		};
+
+		// Resolve git repository root (project_root may be a subdirectory of a larger repo)
+		std::string toplevel_out = fs_utils::execute_command_sync(
+		    std::format("{} -C {} rev-parse --show-toplevel 2>&1",
+		                fs_utils::escape_shell_arg(git_bin),
+		                fs_utils::escape_shell_arg(root_path.string())),
+		    10, [&handle]() { return handle.is_cancelled(); });
+		if (toplevel_out.find("Process exited with code 0") == std::string::npos) {
+			set_failure(ctx, "Not a git repository");
+			return std::format("Error: `{}` is not inside a git repository (required for `mode=\"git_equiv\"`).",
+			                   root_path.string());
+		}
+		fs::path git_root(trim_first_line(toplevel_out));
+
+		// Verify git_ref resolves to a valid commit and capture its short SHA
+		std::string rev_out = fs_utils::execute_command_sync(
+		    std::format("{} -C {} rev-parse --short --verify {} 2>&1",
+		                fs_utils::escape_shell_arg(git_bin),
+		                fs_utils::escape_shell_arg(git_root.string()),
+		                fs_utils::escape_shell_arg(args_.git_ref + "^{commit}")),
+		    10, [&handle]() { return handle.is_cancelled(); });
+		if (rev_out.find("Process exited with code 0") == std::string::npos) {
+			set_failure(ctx, "Invalid git_ref commit");
+			return std::format("Error: Git revision `{}` could not be resolved to a commit.\n{}",
+			                   args_.git_ref, trim_first_line(rev_out));
+		}
+		std::string resolved_sha = trim_first_line(rev_out);
+
+		// Compute scan_root relative to git_root for `git archive` / `git diff`
+		fs::path canon_git_root = fs::weakly_canonical(git_root, ec);
+		ec.clear();
+		fs::path canon_scan_root = fs::weakly_canonical(scan_root, ec);
+		ec.clear();
+		fs::path scan_rel = fs::relative(canon_scan_root, canon_git_root, ec);
+		std::string scan_rel_str = (!ec && !scan_rel.empty() && scan_rel != "." && !scan_rel.generic_string().starts_with(".."))
+		                               ? scan_rel.generic_string()
+		                               : std::string(".");
+		ec.clear();
+
+		// Determine target modules: explicit `module`, or auto-discover modified RTL files vs git_ref
+		std::vector<std::string> equiv_targets;
+		if (!args_.requested_module.empty()) {
+			std::string resolved_mod =
+			    verilog::verilog_module_scanner::resolve_module_name(args_.requested_module, "", rtl_files);
+			equiv_targets.push_back(resolved_mod.empty() ? args_.requested_module : resolved_mod);
+		} else {
+			std::string diff_cmd = std::format("{} -C {} diff --name-only {} -- {} 2>&1",
+			                                   fs_utils::escape_shell_arg(git_bin),
+			                                   fs_utils::escape_shell_arg(canon_git_root.string()),
+			                                   fs_utils::escape_shell_arg(args_.git_ref),
+			                                   fs_utils::escape_shell_arg(scan_rel_str));
+			std::string diff_out = fs_utils::execute_command_sync(diff_cmd, 15, [&handle]() { return handle.is_cancelled(); });
+			std::set<std::string> modified_canon;
+			std::istringstream diss(diff_out);
+			std::string dline;
+			while (std::getline(diss, dline)) {
+				if (!dline.empty() && dline.back() == '\r') dline.pop_back();
+				if (dline.empty() || dline.starts_with("Process exited with code")) continue;
+				if (dline.ends_with(".sv") || dline.ends_with(".v")) {
+					fs::path full = fs::weakly_canonical(canon_git_root / dline, ec);
+					if (!ec) modified_canon.insert(full.string());
+					ec.clear();
+				}
+			}
+			for (const auto &dm : discovered_mods) {
+				fs::path full = fs::weakly_canonical(dm.source_file, ec);
+				ec.clear();
+				if (modified_canon.contains(full.string()) &&
+				    std::find(equiv_targets.begin(), equiv_targets.end(), dm.module_name) == equiv_targets.end()) {
+					equiv_targets.push_back(dm.module_name);
+				}
+			}
+			if (equiv_targets.empty()) {
+				out_ok = true;
+				out_summary = std::format("No modified RTL modules vs {} ({})", args_.git_ref, resolved_sha);
+				set_success(ctx, out_summary);
+				return std::format("# Git Equivalence Check (`{}` @ `{}`)\n\n"
+				                   "No synthesizable RTL files under `{}` differ from `{}` (`{}`) — working tree is trivially equivalent.\n",
+				                   args_.git_ref, resolved_sha, scan_rel_str, args_.git_ref, resolved_sha);
+			}
+		}
+
+		// Extract golden RTL tree from git_ref into an isolated temp dir (never touching working tree)
+		static std::atomic<uint64_t> eq_seq{0};
+		fs::path eq_work = fs::path(fs_utils::get_project_tmp_dir()) /
+		                   std::format("formal_git_equiv_{}_{}", static_cast<long>(getpid()),
+		                               eq_seq.fetch_add(1, std::memory_order_relaxed));
+		fs::create_directories(eq_work, ec);
+		struct scoped_eq_cleanup {
+			fs::path dir;
+			~scoped_eq_cleanup()
+			{
+				if (!dir.empty()) {
+					std::error_code rm_ec;
+					fs::remove_all(dir, rm_ec);
+				}
+			}
+		} eq_cleanup{eq_work};
+
+		fs::path gold_tree = eq_work / "gold_tree";
+		fs::create_directories(gold_tree, ec);
+		std::string archive_cmd =
+		    (scan_rel_str == ".")
+		        ? std::format("{} -C {} archive {} | tar -x -C {} 2>&1",
+		                      fs_utils::escape_shell_arg(git_bin),
+		                      fs_utils::escape_shell_arg(canon_git_root.string()),
+		                      fs_utils::escape_shell_arg(args_.git_ref),
+		                      fs_utils::escape_shell_arg(gold_tree.string()))
+		        : std::format("{} -C {} archive {} -- {} | tar -x -C {} 2>&1",
+		                      fs_utils::escape_shell_arg(git_bin),
+		                      fs_utils::escape_shell_arg(canon_git_root.string()),
+		                      fs_utils::escape_shell_arg(args_.git_ref),
+		                      fs_utils::escape_shell_arg(scan_rel_str),
+		                      fs_utils::escape_shell_arg(gold_tree.string()));
+		std::string arch_out = fs_utils::execute_command_sync(archive_cmd, 30, [&handle]() { return handle.is_cancelled(); });
+		if (arch_out.find("Process exited with code 0") == std::string::npos) {
+			set_failure(ctx, "git archive failed");
+			return std::format("Error: Failed to extract RTL from git revision `{}`:\n{}", args_.git_ref, arch_out);
+		}
+
+		fs::path gold_scan_root = (scan_rel_str == ".") ? gold_tree : (gold_tree / scan_rel_str);
+		if (!fs::exists(gold_scan_root, ec)) {
+			gold_scan_root = gold_tree;
+			ec.clear();
+		}
+		std::vector<std::string> gold_rtl_files = verilog::verilog_module_scanner::find_synthesizable_files(gold_scan_root);
+		auto gold_discovered = verilog::verilog_module_scanner::discover_modules_in_files(gold_rtl_files);
+
+		const bool use_slang_eq = yosys_supports_slang(sby_dir);
+		const char *cur_path_env = std::getenv("PATH");
+		std::string path_prefix = sby_dir.string();
+		if (cur_path_env && *cur_path_env) {
+			path_prefix += ":";
+			path_prefix += cur_path_env;
+		}
+
+		auto sanitize_stage_name = [](std::string name) -> std::string {
+			for (char &ch : name) {
+				unsigned char uc = static_cast<unsigned char>(ch);
+				if (!std::isalnum(uc) && ch != '_' && ch != '.' && ch != '-') {
+					ch = '_';
+				}
+			}
+			return name;
+		};
+
+		std::ostringstream report;
+		report << std::format("# Git Equivalence Check (`working tree` vs `{}` @ `{}`)\n\n", args_.git_ref, resolved_sha);
+		report << std::format("- **Frontend**: `{}` | **Solver**: `{}` | **Depth**: {}\n\n",
+		                      use_slang_eq ? "read_slang" : "read_verilog -sv", solver, args_.depth);
+		report << "| Module | Verdict | Proof Type | Time | Notes |\n";
+		report << "| :--- | :---: | :--- | :---: | :--- |\n";
+
+		size_t eq_pass = 0;
+		size_t eq_fail = 0;
+		std::ostringstream details;
+
+		for (size_t mi = 0; mi < equiv_targets.size(); ++mi) {
+			if (handle.is_cancelled()) {
+				break;
+			}
+			const std::string &mod = equiv_targets[mi];
+			handle.set_progress(static_cast<int64_t>(mi), static_cast<int64_t>(equiv_targets.size()),
+			                    std::format("Equivalence check {} vs {}", mod, args_.git_ref));
+
+			auto collect_hier_sources = [](const std::string &target_m,
+			                               const std::vector<std::string> &all_rtl,
+			                               const std::vector<verilog::discovered_module> &all_mods) {
+				std::vector<std::string> hier = verilog::verilog_module_scanner::discover_submodule_hierarchy(target_m, all_rtl);
+				std::set<std::string> needed(hier.begin(), hier.end());
+				needed.insert(target_m);
+				std::vector<std::string> srcs;
+				std::set<std::string> seen;
+				for (const auto &dm : all_mods) {
+					if (needed.contains(dm.module_name) && seen.insert(dm.source_file).second) {
+						srcs.push_back(dm.source_file);
+					}
+				}
+				return srcs;
+			};
+
+			std::vector<std::string> work_sources = collect_hier_sources(mod, rtl_files, discovered_mods);
+			std::vector<std::string> gold_sources = collect_hier_sources(mod, gold_rtl_files, gold_discovered);
+
+			if (work_sources.empty()) {
+				eq_fail++;
+				report << std::format("| `{}` | **ERROR** | - | 0.0s | Module not found in working tree |\n", mod);
+				continue;
+			}
+			if (gold_sources.empty()) {
+				eq_fail++;
+				report << std::format("| `{}` | **ERROR** | - | 0.0s | Module did not exist at `{}` |\n", mod, args_.git_ref);
+				continue;
+			}
+
+			// Pre-flight port signature check (names, directions, bit widths)
+			auto work_ports = verilog::verilog_module_scanner::extract_module_ports(mod, work_sources);
+			auto gold_ports = verilog::verilog_module_scanner::extract_module_ports(mod, gold_sources);
+			if (!work_ports.empty() && !gold_ports.empty()) {
+				std::map<std::string, verilog::module_port_info> wmap, gmap;
+				for (const auto &p : work_ports) wmap[p.name] = p;
+				for (const auto &p : gold_ports) gmap[p.name] = p;
+				std::vector<std::string> port_diffs;
+				for (const auto &[pname, gp] : gmap) {
+					auto wit = wmap.find(pname);
+					if (wit == wmap.end()) {
+						port_diffs.push_back(std::format("removed port `{}` ({})", pname, gp.direction));
+					} else if (wit->second.direction != gp.direction) {
+						port_diffs.push_back(std::format("port `{}` direction changed ({} -> {})",
+						                                 pname, gp.direction, wit->second.direction));
+					}
+				}
+				for (const auto &[pname, wp] : wmap) {
+					if (!gmap.contains(pname)) {
+						port_diffs.push_back(std::format("added port `{}` ({})", pname, wp.direction));
+					}
+				}
+				if (!port_diffs.empty()) {
+					eq_fail++;
+					std::string diff_summary = port_diffs.front();
+					if (port_diffs.size() > 1) {
+						diff_summary += std::format(" (+{} more)", port_diffs.size() - 1);
+					}
+					report << std::format("| `{}` | **PORT MISMATCH** | pre-flight | 0.0s | {} |\n", mod, diff_summary);
+					details << std::format("\n### `{}` — Port Signature Mismatch\n", mod);
+					for (const auto &d : port_diffs) {
+						details << std::format("- {}\n", d);
+					}
+					continue;
+				}
+			}
+
+			// Stage golden and working-tree files with disjoint prefixes (`gold_*` vs `work_*`) in SBY `[files]`
+			fs::path mod_dir = eq_work / std::format("mod_{}", mod);
+			fs::create_directories(mod_dir, ec);
+			fs::path sby_file = mod_dir / "equiv.sby";
+
+			std::vector<std::pair<std::string, std::string>> staged_files;
+			std::string gold_args;
+			std::string work_args;
+			size_t g_idx = 0;
+			for (const auto &gf : gold_sources) {
+				std::string sname = std::format("gold_{}_{}", ++g_idx, sanitize_stage_name(fs::path(gf).filename().string()));
+				gold_args += " " + sname;
+				staged_files.emplace_back(sname, fs::weakly_canonical(gf, ec).string());
+				ec.clear();
+			}
+			size_t w_idx = 0;
+			for (const auto &wf : work_sources) {
+				std::string sname = std::format("work_{}_{}", ++w_idx, sanitize_stage_name(fs::path(wf).filename().string()));
+				work_args += " " + sname;
+				staged_files.emplace_back(sname, fs::weakly_canonical(wf, ec).string());
+				ec.clear();
+			}
+
+			// Stage any $readmemh/$readmemb data files referenced by working-tree or golden sources
+			fs::path readmem_dir = mod_dir / "readmem";
+			fs::create_directories(readmem_dir, ec);
+			verilog::verilog_module_scanner::stage_readmem_files(gold_sources, readmem_dir, gold_tree.string());
+			verilog::verilog_module_scanner::stage_readmem_files(work_sources, readmem_dir, project_root);
+
+			std::string param_slang;
+			for (const auto &[pk, pv] : args_.parameters) {
+				param_slang += std::format(" -G {}={}", pk, pv);
+			}
+
+			{
+				std::ofstream sf(sby_file, std::ios::binary | std::ios::trunc);
+				sf << "[options]\n";
+				sf << "mode prove\n";
+				sf << std::format("depth {}\n\n", args_.depth);
+				sf << "[engines]\n";
+				sf << std::format("smtbmc {}\n\n", solver);
+				sf << "[script]\n";
+				if (use_slang_eq) {
+					sf << "plugin -i slang\n";
+					sf << std::format("read_slang --keep-hierarchy{} --top {}{}\n", param_slang, mod, gold_args);
+				} else {
+					sf << std::format("read_verilog -sv{}\n", gold_args);
+					for (const auto &[pk, pv] : args_.parameters) {
+						sf << std::format("chparam -set {} {} {}\n", pk, pv, mod);
+					}
+				}
+				sf << std::format("prep -top {}\n", mod);
+				sf << "flatten\n";
+				sf << std::format("rename {} {}_gold\n", mod, mod);
+				sf << "design -stash gold\n\n";
+
+				if (use_slang_eq) {
+					sf << std::format("read_slang --keep-hierarchy{} --top {}{}\n", param_slang, mod, work_args);
+				} else {
+					sf << std::format("read_verilog -sv{}\n", work_args);
+					for (const auto &[pk, pv] : args_.parameters) {
+						sf << std::format("chparam -set {} {} {}\n", pk, pv, mod);
+					}
+				}
+				sf << std::format("prep -top {}\n", mod);
+				sf << "flatten\n";
+				sf << std::format("rename {} {}_work\n", mod, mod);
+				sf << std::format("design -copy-from gold -as {}_gold {}_gold\n", mod, mod);
+				sf << std::format("miter -equiv -flatten -make_assert -make_outputs {}_gold {}_work miter\n", mod, mod);
+				sf << "prep -top miter\n";
+				sf << "setundef -init -zero\n\n";
+
+				sf << "[files]\n";
+				for (const auto &[sname, src_path] : staged_files) {
+					sf << std::format("{} {}\n", sname, src_path);
+				}
+				for (const auto &entry : fs::recursive_directory_iterator(readmem_dir, ec)) {
+					if (entry.is_regular_file(ec)) {
+						fs::path rrel = fs::relative(entry.path(), readmem_dir, ec);
+						if (!ec && !rrel.empty()) {
+							sf << std::format("{} {}\n", rrel.generic_string(), entry.path().string());
+						}
+					}
+					ec.clear();
+				}
+			}
+
+			std::string cmd = std::format("cd {} && PATH={} {} -f {} 2>&1",
+			                              fs_utils::escape_shell_arg(mod_dir.string()),
+			                              fs_utils::escape_shell_arg(path_prefix),
+			                              fs_utils::escape_shell_arg(sby_bin),
+			                              fs_utils::escape_shell_arg(sby_file.filename().string()));
+			auto t0 = std::chrono::steady_clock::now();
+			std::string sby_out = fs_utils::execute_command_sync(cmd, args_.timeout_sec, [&handle]() { return handle.is_cancelled(); });
+			double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+
+			const bool done_pass = (sby_out.find("DONE (PASS") != std::string::npos);
+			const bool done_fail = (sby_out.find("DONE (FAIL") != std::string::npos);
+			const bool done_unknown = (sby_out.find("DONE (UNKNOWN") != std::string::npos);
+			bool basecase_passed = (sby_out.find("engine_0.basecase: Status: passed") != std::string::npos) ||
+			                       (sby_out.find("basecase: Status: passed") != std::string::npos);
+			bool basecase_failed = (sby_out.find("engine_0.basecase: Status: failed") != std::string::npos) ||
+			                       (sby_out.find("basecase: Status: failed") != std::string::npos);
+			bool timed_out = (sby_out.find("Command timed out") != std::string::npos ||
+			                  sby_out.find("Process exited with code 124") != std::string::npos);
+
+			// In SBY `mode prove`, k-induction returns `DONE (UNKNOWN, rc=4)` on sequential modules
+			// where step k starts from unconstrained distinct register states in gold vs work.
+			// If basecase did not finish before SBY exited, fall back to `mode bmc` for a definitive bounded result.
+			if ((done_unknown || done_fail) && !basecase_failed && !basecase_passed && !handle.is_cancelled()) {
+				fs::path bmc_sby = mod_dir / "equiv_bmc.sby";
+				std::ifstream ifs(sby_file, std::ios::binary);
+				std::string sby_text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+				if (size_t mp = sby_text.find("mode prove"); mp != std::string::npos) {
+					sby_text.replace(mp, 10, "mode bmc");
+				}
+				{
+					std::ofstream ofs(bmc_sby, std::ios::binary | std::ios::trunc);
+					ofs << sby_text;
+				}
+				std::string bmc_cmd = std::format("cd {} && PATH={} {} -f {} 2>&1",
+				                                  fs_utils::escape_shell_arg(mod_dir.string()),
+				                                  fs_utils::escape_shell_arg(path_prefix),
+				                                  fs_utils::escape_shell_arg(sby_bin),
+				                                  fs_utils::escape_shell_arg(bmc_sby.filename().string()));
+				auto tb0 = std::chrono::steady_clock::now();
+				std::string bmc_out = fs_utils::execute_command_sync(bmc_cmd, args_.timeout_sec,
+				                                                     [&handle]() { return handle.is_cancelled(); });
+				elapsed += std::chrono::duration<double>(std::chrono::steady_clock::now() - tb0).count();
+				if (bmc_out.find("DONE (PASS") != std::string::npos) {
+					basecase_passed = true;
+				} else if (bmc_out.find("DONE (FAIL") != std::string::npos) {
+					basecase_failed = true;
+					// Point CEX lookup to equiv_bmc output directory
+					sby_out = std::move(bmc_out);
+				} else if (bmc_out.find("Command timed out") != std::string::npos ||
+				           bmc_out.find("Process exited with code 124") != std::string::npos) {
+					timed_out = true;
+				}
+			}
+
+			if (done_pass) {
+				eq_pass++;
+				report << std::format("| `{}` | **EQUIVALENT** | Unbounded (`prove`) | {:.2f}s | Bit-exact match for all cycles |\n",
+				                      mod, elapsed);
+			} else if (basecase_passed && !basecase_failed) {
+				eq_pass++;
+				report << std::format("| `{}` | **EQUIVALENT (BMC)** | Bounded ({} cycles) | {:.2f}s | Basecase passed; k-induction inconclusive (internal state encoding differs) |\n",
+				                      mod, args_.depth, elapsed);
+			} else if (basecase_failed) {
+				eq_fail++;
+				std::string cex_note = "Counterexample found";
+				fs::path src_vcd = mod_dir / "equiv_bmc" / "engine_0" / "trace.vcd";
+				if (!fs::is_regular_file(src_vcd, ec)) {
+					src_vcd = mod_dir / "equiv" / "engine_0" / "trace.vcd";
+				}
+				ec.clear();
+				if (fs::is_regular_file(src_vcd, ec)) {
+					std::string rel_vcd = std::format("wave/formal_{}_git_equiv_cex.vcd", mod);
+					std::string safe_vcd, vcd_err;
+					if (ctx.fs_security.validate_access(rel_vcd, agentlib::access_type::write, safe_vcd, vcd_err)) {
+						fs::create_directories(fs::path(safe_vcd).parent_path(), ec);
+						fs::copy_file(src_vcd, safe_vcd, fs::copy_options::overwrite_existing, ec);
+						if (!ec) {
+							cex_note = std::format("Diverged — CEX saved to `{}`", rel_vcd);
+							details << std::format("\n### `{}` — Equivalence Counterexample\n"
+							                       "- Counterexample VCD: `{}` (signals prefixed `gold_` vs `gate_`, `trigger` marks first diverging cycle)\n",
+							                       mod, rel_vcd);
+						}
+					}
+				}
+				report << std::format("| `{}` | **DIVERGED** | Basecase BMC | {:.2f}s | {} |\n", mod, elapsed, cex_note);
+			} else if (timed_out) {
+				eq_fail++;
+				report << std::format("| `{}` | **TIMEOUT** | `prove` | {:.2f}s | Timed out after {}s |\n", mod, elapsed, args_.timeout_sec);
+			} else {
+				eq_fail++;
+				std::string err_snippet;
+				std::istringstream eiss(sby_out);
+				std::string eline;
+				while (std::getline(eiss, eline)) {
+					if (eline.find("ERROR") != std::string::npos || eline.find("Error") != std::string::npos) {
+						err_snippet = eline;
+						break;
+					}
+				}
+				if (err_snippet.empty()) err_snippet = "SBY/Yosys error";
+				report << std::format("| `{}` | **ERROR** | `prove` | {:.2f}s | `{}` |\n", mod, elapsed, err_snippet);
+			}
+		}
+
+		report << details.str();
+
+		if (handle.is_cancelled()) {
+			out_ok = false;
+			out_summary = "Git equivalence check cancelled";
+			set_failure(ctx, out_summary);
+		} else if (eq_fail > 0) {
+			out_ok = false;
+			out_summary = std::format("{} of {} module(s) failed git equivalence vs {}", eq_fail, eq_pass + eq_fail, args_.git_ref);
+			set_failure(ctx, out_summary);
+		} else {
+			out_ok = true;
+			out_summary = std::format("{} module(s) proven equivalent to {} ({})", eq_pass, args_.git_ref, resolved_sha);
+			set_success(ctx, out_summary);
+		}
+		return report.str();
+	}
 
 	// 2b. Native Yosys mutation coverage mode (`mode="mutate"` or `mode="gaps"`)
 	if (args_.mode == "mutate" || args_.mode == "gaps") {

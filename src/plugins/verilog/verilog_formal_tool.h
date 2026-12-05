@@ -15,7 +15,8 @@ namespace tools
 
 struct verilog_formal_args {
 	std::string requested_module;               // Optional target RTL module; if empty, runs all modules with formal/*_props.sv
-	std::string mode{"all"};                    // "bmc", "prove", "cover", "prove+cover", "bmc+cover", "all", "mutate", or "gaps"
+	std::string mode{"all"};                    // "bmc", "prove", "cover", "prove+cover", "bmc+cover", "all", "mutate", "gaps", or "git_equiv"
+	std::string git_ref{"HEAD"};                // Git revision/ref for mode="git_equiv" (default: "HEAD")
 	int depth{20};                              // BMC / prove / cover depth in steps
 	std::string solver{"auto"};                 // "auto", "bitwuzla", "yices", or "z3"
 	int timeout_sec{600};                       // Per-module SBY timeout in seconds (1..3600)
@@ -61,6 +62,9 @@ class verilog_formal_tool : public agentlib::llm_tool_action
 
 	bool validate_runtime(const agentlib::tool_context &ctx, std::string &out_error) const override;
 	std::string execute(agentlib::tool_context &ctx) override;
+
+	// Validate a git ref/revision string for mode="git_equiv" (blocks option injection and shell metacharacters).
+	static bool is_valid_git_ref(/* untrusted */ std::string_view ref) noexcept;
 
 	// Parse `// formal: depth=N timeout=T solver=S mode=M` comment pragmas from bound formal property files.
 	static formal_pragma_config parse_formal_pragmas(std::span<const std::string> formal_files);

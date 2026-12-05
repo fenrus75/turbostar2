@@ -11,7 +11,9 @@ namespace tools
 
 std::string verilog_formal_validator::get_description() const
 {
-	return "Runs SymbiYosys (`sby`) formal verification (`bmc`, `prove`, `cover`, `prove+cover`, `bmc+cover`, `all`) "
+	return "Runs SymbiYosys (`sby`) formal verification (`bmc`, `prove`, `cover`, `prove+cover`, `bmc+cover`, `all`), "
+	       "git-backed sequential equivalence checking (`git_equiv`, proving working-tree RTL is bit-for-bit "
+	       "equivalent to `git_ref`, default `HEAD`, with zero `*_props.sv` required), "
 	       "and native Yosys mutation coverage (`mutate` for statistical Formal%/Combined% scores, `gaps` for "
 	       "early-stopping top-K actionable blind spots with RTL snippets) on SystemVerilog/Verilog modules using "
 	       "`bind`-based property files in `formal/*_props.sv`. Supports optional per-module "
@@ -34,8 +36,12 @@ nlohmann::json verilog_formal_validator::get_parameters_schema() const
 			}},
 			{"mode", {
 				{"type", "string"},
-				{"enum", {"bmc", "prove", "cover", "prove+cover", "bmc+cover", "all", "mutate", "gaps"}},
-				{"description", "Formal mode: 'bmc' (bounded model checking), 'prove' (k-induction unbounded proof + basecase), 'cover' (coverpoint reachability), 'prove+cover', 'bmc+cover', 'all' (prove + cover; default), 'mutate' (statistical Formal%/Combined% mutation coverage), or 'gaps' (early-stopping top-K actionable formal/testbench blind spots)."}
+				{"enum", {"bmc", "prove", "cover", "prove+cover", "bmc+cover", "all", "mutate", "gaps", "git_equiv"}},
+				{"description", "Formal mode: 'bmc' (bounded model checking), 'prove' (k-induction unbounded proof + basecase), 'cover' (coverpoint reachability), 'prove+cover', 'bmc+cover', 'all' (prove + cover; default), 'mutate' (statistical Formal%/Combined% mutation coverage), 'gaps' (early-stopping top-K actionable blind spots), or 'git_equiv' (prove working-tree RTL is cycle-for-cycle bit-exact equivalent to git_ref, default HEAD, with no *_props.sv needed)."}
+			}},
+			{"git_ref", {
+				{"type", "string"},
+				{"description", "Git revision/ref to compare against in mode='git_equiv' (default: 'HEAD', e.g. 'HEAD~1', 'main', or a commit SHA)."}
 			}},
 			{"depth", {
 				{"type", "integer"},
@@ -109,7 +115,11 @@ std::unordered_map<std::string, std::string> verilog_formal_validator::get_custo
 		{"Verbose", "verbose"},
 		{"mutation_count", "mutations"},
 		{"top_k", "max_findings"},
-		{"findings", "max_findings"}
+		{"findings", "max_findings"},
+		{"ref", "git_ref"},
+		{"rev", "git_ref"},
+		{"commit", "git_ref"},
+		{"base_ref", "git_ref"}
 	};
 }
 
@@ -132,15 +142,30 @@ bool verilog_formal_validator::validate_args_impl(const nlohmann::json &untruste
 
 	if (untrusted_args.contains("mode") && untrusted_args["mode"].is_string()) {
 		std::string untrusted_mode = untrusted_args["mode"].get<std::string>();
+		if (untrusted_mode == "gitequiv" || untrusted_mode == "equiv") {
+			untrusted_mode = "git_equiv";
+		}
 		if (untrusted_mode != "bmc" && untrusted_mode != "prove" &&
 		    untrusted_mode != "cover" && untrusted_mode != "prove+cover" &&
 		    untrusted_mode != "bmc+cover" && untrusted_mode != "all" &&
-		    untrusted_mode != "mutate" && untrusted_mode != "gaps") {
-			out_error = "Parameter 'mode' must be one of: 'bmc', 'prove', 'cover', 'prove+cover', 'bmc+cover', 'all', 'mutate', 'gaps'";
+		    untrusted_mode != "mutate" && untrusted_mode != "gaps" &&
+		    untrusted_mode != "git_equiv") {
+			out_error = "Parameter 'mode' must be one of: 'bmc', 'prove', 'cover', 'prove+cover', 'bmc+cover', 'all', 'mutate', 'gaps', 'git_equiv'";
 			return false;
 		}
 		args_.mode = untrusted_mode;
 		args_.mode_explicit = true;
+	}
+
+	if (untrusted_args.contains("git_ref") && untrusted_args["git_ref"].is_string()) {
+		std::string untrusted_ref = untrusted_args["git_ref"].get<std::string>();
+		if (!untrusted_ref.empty()) {
+			if (!verilog_formal_tool::is_valid_git_ref(untrusted_ref)) {
+				out_error = "Invalid 'git_ref' parameter: must be a safe git revision/ref name (e.g. 'HEAD', 'HEAD~1', 'main', or commit SHA)";
+				return false;
+			}
+			args_.git_ref = untrusted_ref;
+		}
 	}
 
 	if (untrusted_args.contains("depth") && untrusted_args["depth"].is_number_integer()) {
