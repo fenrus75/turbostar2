@@ -552,6 +552,17 @@ void test_compile_style_and_alt_linter_parsers()
 	tools::verilog_compile_validator val;
 	assert(val.is_pure(nlohmann::json{{"lint_only", true}, {"style", true}}));
 
+	// Regression test: quote_yosys_path must NOT wrap normal paths in literal double quotes
+	// because Yosys `read_slang` treats surrounding quotes as part of the filename.
+	std::string qpath;
+	std::string qerr;
+	assert(verilog::fpga_project_settings::quote_yosys_path("src/agi_mod.sv", qpath, qerr));
+	assert(qpath == "src/agi_mod.sv");
+	assert(verilog::fpga_project_settings::quote_yosys_path("dir with space/agi_mod.sv", qpath, qerr));
+	assert(qpath == "\"dir with space/agi_mod.sv\"");
+	assert(!verilog::fpga_project_settings::quote_yosys_path("src/agi.sv; !id", qpath, qerr));
+	assert(!verilog::fpga_project_settings::quote_yosys_path("src/\"agi\".sv", qpath, qerr));
+
 	// 2. iverilog parser separates errors from warnings and skips exit-code trailer
 	std::vector<std::string> iv_err;
 	std::vector<std::string> iv_warn;

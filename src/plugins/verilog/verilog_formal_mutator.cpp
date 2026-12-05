@@ -251,6 +251,14 @@ std::map<std::string, std::string> stage_files_by_basename(std::span<const std::
 			continue; // Skip duplicate identical source file
 		}
 		std::string base = canon.filename().string();
+		// Sanitize staged symlink filename so it never requires quoting in `read_slang` or `read_verilog`
+		// (read_slang treats literal surrounding double quotes as part of the filename).
+		for (char &ch : base) {
+			unsigned char uc = static_cast<unsigned char>(ch);
+			if (!std::isalnum(uc) && ch != '_' && ch != '.' && ch != '-') {
+				ch = '_';
+			}
+		}
 		// Disambiguate distinct files sharing a basename (e.g. rtl/a/defs.sv vs rtl/b/defs.sv)
 		if (base_to_rel.contains(base)) {
 			base = std::format("{}_{}", ++collision_idx, base);
@@ -264,7 +272,7 @@ std::map<std::string, std::string> stage_files_by_basename(std::span<const std::
 			}
 			ec.clear();
 		}
-		out_file_args += " \"" + base + "\"";
+		out_file_args += " " + base;
 
 		std::string rel_str = canon.string();
 		if (!project_root.empty()) {

@@ -254,13 +254,20 @@ bool fpga_project_settings::quote_yosys_path(std::string_view path, std::string 
 		out_error = "Empty path for Yosys script";
 		return false;
 	}
+	bool has_space = false;
 	for (unsigned char c : path) {
-		if (c == '"' || c == '\n' || c == '\r' || c == '\0' || c == ';' || c == '`') {
+		if (c == '"' || c == '\'' || c == '\n' || c == '\r' || c == '\0' || c == ';' || c == '`' || c == '$' ||
+		    c == '!') {
 			out_error = "Disallowed control or quote character in Yosys path";
 			return false;
 		}
+		if (c == ' ' || c == '\t') {
+			has_space = true;
+		}
 	}
-	out_quoted = std::format("\"{}\"", path);
+	// Only quote paths containing whitespace; Yosys plugins such as `read_slang`
+	// treat literal surrounding double quotes as part of the filename.
+	out_quoted = has_space ? std::format("\"{}\"", path) : std::string(path);
 	return true;
 }
 
