@@ -1,8 +1,11 @@
 #pragma once
 
+#include <nlohmann/json_fwd.hpp>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 #include "agentlib/background_task_manager.h"
 #include "agentlib/llm_tool_action.h"
@@ -27,6 +30,27 @@ struct parsed_style_diagnostics {
 	std::vector<std::string> findings;
 };
 
+struct yosys_scc_entry {
+	std::vector<std::string> cells; // Cell names from "Found an SCC: ..."
+	std::string raw_note;           // Fallback note when no cell list (e.g. "Found logic loop ...")
+	bool is_post_techmap{false};    // True if SCC appeared after simplemap/techmap/abc9
+};
+
+struct scc_location_hit {
+	std::string location; // Clean project-relative "file.sv:line" (or "file.sv:start-end")
+	std::string snippet;  // 1-line RTL source snippet when available
+	size_t cell_count{0};
+};
+
+struct scc_attribution {
+	bool is_post_techmap{false};
+	size_t total_cells{0};
+	size_t matched_cells{0};
+	std::vector<scc_location_hit> rtl_locations;
+	std::vector<std::string> rtl_signals;
+	std::vector<std::pair<std::string, size_t>> cell_types;
+};
+
 class verilog_compile_tool : public agentlib::llm_tool_action
 {
       public:
@@ -44,6 +68,18 @@ class verilog_compile_tool : public agentlib::llm_tool_action
 	static std::string format_style_diagnostics_markdown(const parsed_style_diagnostics &diag,
 	                                                     std::string_view log_uri,
 	                                                     size_t max_items = 15);
+
+	// Combinational loop (SCC) parser, JSON attribution, and markdown formatter (exposed for unit testing)
+	static std::vector<yosys_scc_entry> parse_yosys_scc_entries(/* untrusted */ std::string_view raw_output);
+	static scc_attribution attribute_scc_from_yosys_json(/* untrusted */ const nlohmann::json &top_module_json,
+	                                                     std::span<const std::string> scc_cells,
+	                                                     std::string_view working_dir,
+	                                                     bool is_post_techmap,
+	                                                     size_t max_locations = 8,
+	                                                     size_t max_signals = 10);
+	static std::string format_scc_diagnostics_markdown(std::span<const yosys_scc_entry> entries,
+	                                                   std::span<const scc_attribution> attributions,
+	                                                   std::string_view log_uri);
 
       private:
 	std::string execute_with_handle(agentlib::tool_context &ctx,

@@ -671,6 +671,120 @@ void test_project_map_dag_no_exponential_blowup(const fs::path &sandbox_base)
 	assert(out.find("m14") != std::string::npos);
 }
 
+void test_yosys_scc_parsing_and_attribution(const fs::path &tmp_dir)
+{
+	// 1. Single post-techmap/abc9 SCC with 3 Yosys log lines must be counted as 1 SCC (not 3).
+	const std::string yosys_abc9_log =
+	    "21.46. Executing ABC9 pass.\n"
+	    "21.46.8. Executing SCC pass (detecting logic loops).\n"
+	    "Found an SCC: $auto$simplemap.cc:298:simplemap_mux$10 $auto$ff.cc:567:convert_ce_over_srst$20\n"
+	    "Found 1 SCCs in module top.\n"
+	    "Found 1 SCCs.\n";
+	auto entries = tools::verilog_compile_tool::parse_yosys_scc_entries(yosys_abc9_log);
+	assert(entries.size() == 1);
+	assert(entries[0].is_post_techmap);
+	assert(entries[0].cells.size() == 2);
+	assert(entries[0].cells[0] == "$auto$simplemap.cc:298:simplemap_mux$10");
+	assert(entries[0].cells[1] == "$auto$ff.cc:567:convert_ce_over_srst$20");
+
+	// 2. Pure RTL SCC before techmap/abc9 has is_post_techmap == false.
+	const std::string yosys_rtl_log =
+	    "3. Executing SCC pass (detecting logic loops).\n"
+	    "Found an SCC: $add$rtl/alu.sv:42$1 $mux$rtl/alu.sv:45$2\n"
+	    "Found 1 SCCs in module alu.\n"
+	    "Found 1 SCCs.\n";
+	auto rtl_entries = tools::verilog_compile_tool::parse_yosys_scc_entries(yosys_rtl_log);
+	assert(rtl_entries.size() == 1);
+	assert(!rtl_entries[0].is_post_techmap);
+	assert(rtl_entries[0].cells.size() == 2);
+
+	// 3. Fallback summary-only log still reports 1 SCC instead of silently dropping it.
+	const std::string yosys_summary_only =
+	    "21.46.8. Executing SCC pass (detecting logic loops).\n"
+	    "Found 2 SCCs in module top.\n"
+	    "Found 2 SCCs.\n";
+	auto summary_entries = tools::verilog_compile_tool::parse_yosys_scc_entries(yosys_summary_only);
+	assert(summary_entries.size() == 1);
+	assert(summary_entries[0].cells.empty());
+	assert(summary_entries[0].raw_note.find("Found 2 SCCs") != std::string::npos);
+
+	// 4. Attribute SCC cells from Yosys JSON back to RTL file:line, snippet, and public signals.
+	fs::path scc_dir = tmp_dir / "scc_proj";
+	std::error_code ec;
+	fs::remove_all(scc_dir, ec);
+	write_text_file(scc_dir / "rtl" / "dcache.sv",
+	                "module dcache;\n"
+	                "  logic replay_lookup;\n"
+	                "  assign replay_lookup = stall_q & ~hit;\n"
+	                "endmodule\n");
+
+	nlohmann::json top_mod_json = {
+	    {"cells",
+	     {
+	         {"$auto$simplemap.cc:298:simplemap_mux$10",
+	          {{"type", "$_MUX_"},
+	           {"attributes",
+	            {{"src", (scc_dir / "rtl" / "dcache.sv").string() +
+	                         ":3.10-3.41|/home/arjan/external/oss-cad-suite/share/yosys/ecp5/arith_map_ccu2c.v:12.1-12.5"}}},
+	           {"connections", {{"A", {10}}, {"B", {11}}, {"S", {12}}, {"Y", {13}}}}}},
+	         {"$auto$ff.cc:567:convert_ce_over_srst$20",
+	          {{"type", "$_AND_"},
+	           {"attributes", {{"src", (scc_dir / "rtl" / "dcache.sv").string() + ":3.10-3.41"}}},
+	           {"connections", {{"A", {13}}, {"B", {10}}, {"Y", {14}}}}}},
+	         {"$unrelated_cell",
+	          {{"type", "$_NOT_"},
+	           {"attributes", {{"src", (scc_dir / "rtl" / "other.sv").string() + ":99.1-99.10"}}},
+	           {"connections", {{"A", {99}}, {"Y", {100}}}}}},
+	     }},
+	    {"netnames",
+	     {
+	         {"u_cpu.dcache.replay_lookup", {{"hide_name", 0}, {"bits", {10, 13}}}},
+	         {"$auto$internal$1", {{"hide_name", 1}, {"bits", {11, 12}}}},
+	         {"u_cpu.other_sig", {{"hide_name", 0}, {"bits", {99}}}},
+	     }},
+	};
+
+	auto attr = tools::verilog_compile_tool::attribute_scc_from_yosys_json(
+	    top_mod_json, entries[0].cells, scc_dir.string(), entries[0].is_post_techmap);
+	assert(attr.is_post_techmap);
+	assert(attr.total_cells == 2);
+	assert(attr.matched_cells == 2);
+	assert(attr.rtl_locations.size() == 1);
+	assert(attr.rtl_locations[0].location == "rtl/dcache.sv:3");
+	assert(attr.rtl_locations[0].cell_count == 2);
+	assert(attr.rtl_locations[0].snippet.find("replay_lookup") != std::string::npos);
+	assert(attr.rtl_signals.size() == 1);
+	assert(attr.rtl_signals[0] == "u_cpu.dcache.replay_lookup");
+	assert(!attr.cell_types.empty());
+
+	// 5. Markdown formatter renders actionable RTL attribution and never dumps raw massive cell lines.
+	std::vector<tools::scc_attribution> attrs = {attr};
+	std::string md = tools::verilog_compile_tool::format_scc_diagnostics_markdown(
+	    entries, attrs, "system://verilog/synthesis.log");
+	assert(md.find("Combinational Loop #1") != std::string::npos);
+	assert(md.find("post-techmap / abc9") != std::string::npos);
+	assert(md.find("rtl/dcache.sv:3") != std::string::npos);
+	assert(md.find("u_cpu.dcache.replay_lookup") != std::string::npos);
+	assert(md.find("$_MUX_") != std::string::npos);
+
+	// Fallback when attribution matched 0 cells must truncate cell preview cleanly.
+	tools::yosys_scc_entry big_entry;
+	big_entry.is_post_techmap = true;
+	big_entry.cells = {"c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8"};
+	tools::scc_attribution empty_attr;
+	empty_attr.is_post_techmap = true;
+	empty_attr.total_cells = 8;
+	empty_attr.matched_cells = 0;
+	std::vector<tools::yosys_scc_entry> big_entries = {big_entry};
+	std::vector<tools::scc_attribution> empty_attrs = {empty_attr};
+	std::string fb_md = tools::verilog_compile_tool::format_scc_diagnostics_markdown(
+	    big_entries, empty_attrs, "system://verilog/synthesis.log");
+	assert(fb_md.find("+3 more in `system://verilog/synthesis.log`") != std::string::npos);
+	assert(fb_md.find("`c8`") == std::string::npos);
+
+	fs::remove_all(scc_dir, ec);
+}
+
 } // namespace
 
 int main()
@@ -694,6 +808,7 @@ int main()
 	test_compile_style_and_alt_linter_parsers();
 	test_formal_git_equiv_validation();
 	test_project_map_dag_no_exponential_blowup(tmp_dir);
+	test_yosys_scc_parsing_and_attribution(tmp_dir);
 
 	fs::remove_all(tmp_dir, ec);
 	std::cout << "All test_verilog_security tests passed!\n";
