@@ -18,6 +18,7 @@ if [[ ! -x "${BIN}" ]]; then
 	echo "Build it first with: ninja -C build turbostar-verilog" >&2
 	exit 1
 fi
+BIN="$(realpath "${BIN}")"
 
 if [[ ! -d "${EXAMPLE_DIR}" ]]; then
 	echo "ERROR: Example directory not found: ${EXAMPLE_DIR}" >&2
