@@ -82,8 +82,12 @@ std::string verilog_update_timing_tool::execute_with_handle(agentlib::tool_conte
 	}
 
 	std::string target_mode = args_.target_mode;
-	if (target_mode == "Generic LUT4" && cfg.target == "ice40") {
-		target_mode = "iCE40";
+	if (target_mode == "Generic LUT4") {
+		if (cfg.target == "ice40") {
+			target_mode = "iCE40";
+		} else if (cfg.target == "ecp5") {
+			target_mode = "ECP5";
+		}
 	}
 
 	std::vector<std::string> sv_files;

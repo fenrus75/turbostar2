@@ -171,6 +171,18 @@ class verilog_formal_mutator
 	                                                                 std::string_view ctrl_name = "mutsel",
 	                                                                 int ctrl_width = 16);
 
+	// Extract declared `parameter` names (excluding `localparam`) from a module's `#(...)` header
+	// in RTL source text so they can be re-declared as stubs on the Yosys-elaborated mutant netlist.
+	[[nodiscard]] static std::vector<std::string> extract_module_parameter_names(std::string_view rtl_src,
+	                                                                             std::string_view module_name);
+
+	// Inject `#(parameter P1 = 0, ...)` stubs into an elaborated Verilog module header (which Yosys
+	// `write_verilog` emits without parameters) so parameterized testbench instantiations such as
+	// `cpu_decode #(.RESET_MODE_32(1'b0)) dut (...)` compile cleanly without `PINNOTFOUND`.
+	[[nodiscard]] static std::string inject_module_parameters(std::string_view verilog_src,
+	                                                          std::string_view module_name,
+	                                                          std::span<const std::string> param_names);
+
 	// Normalize simulation stdout for golden-vs-mutant comparison (strips volatile VCD/timing lines).
 	[[nodiscard]] static std::string normalize_sim_stdout(std::string_view raw_stdout);
 

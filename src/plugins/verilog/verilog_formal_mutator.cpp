@@ -761,6 +761,39 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 	}
 	patched_v = verilog_formal_mutator::rewrite_mutsel_port_to_plusargs(patched_v, cfg.module_name, "mutsel", 16);
 
+	// 2b. Re-inject declared `parameter` names as untyped stubs on the elaborated mutant module header
+	//     so parameterized testbench instantiations (e.g. `cpu_decode #(.RESET_MODE_32(1'b0)) dut`)
+	//     compile cleanly against `mut.v` without Verilator `PINNOTFOUND` errors.
+	{
+		std::vector<std::string> dut_params;
+		std::set<std::string> seen_params;
+		auto add_param = [&](const std::string &p) {
+			if (!p.empty() && fpga_project_settings::is_valid_verilog_identifier(p) && seen_params.insert(p).second) {
+				dut_params.push_back(p);
+			}
+		};
+		for (const auto &rtl_path : cfg.rtl_files) {
+			std::ifstream rfs(rtl_path, std::ios::binary);
+			if (!rfs) {
+				continue;
+			}
+			std::string rsrc((std::istreambuf_iterator<char>(rfs)), std::istreambuf_iterator<char>());
+			for (const auto &p : verilog_formal_mutator::extract_module_parameter_names(rsrc, cfg.module_name)) {
+				add_param(p);
+			}
+			if (!dut_params.empty()) {
+				break;
+			}
+		}
+		for (const auto &[pk, pv] : cfg.parameters) {
+			(void)pv;
+			add_param(pk);
+		}
+		if (!dut_params.empty()) {
+			patched_v = verilog_formal_mutator::inject_module_parameters(patched_v, cfg.module_name, dut_params);
+		}
+	}
+
 	// Discover every module actually emitted into `mut_v` (including escaped `read_slang --keep-hierarchy`
 	// names like `\div_mod$cpu.u_div`), and rewrite references to UNMUTATED escaped submodule types
 	// (`\regfile_mod$cpu.u_regfile ` -> `regfile_mod `) back to their original RTL module names so
@@ -1645,6 +1678,254 @@ std::string verilog_formal_mutator::rewrite_mutsel_port_to_plusargs(std::string_
 		return out;
 	}
 	return std::format("/* verilator tracing_off */\n{}\n/* verilator tracing_on */\n", out);
+}
+
+std::vector<std::string> verilog_formal_mutator::extract_module_parameter_names(std::string_view rtl_src,
+                                                                                std::string_view module_name)
+{
+	std::vector<std::string> params;
+	if (rtl_src.empty() || module_name.empty()) {
+		return params;
+	}
+
+	// 1. Strip // and /* */ comments into spaces so comment tokens never confuse parsing.
+	std::string clean;
+	clean.reserve(rtl_src.size());
+	for (size_t i = 0; i < rtl_src.size(); ++i) {
+		if (i + 1 < rtl_src.size() && rtl_src[i] == '/' && rtl_src[i + 1] == '/') {
+			while (i < rtl_src.size() && rtl_src[i] != '\n') {
+				++i;
+			}
+			if (i < rtl_src.size()) {
+				clean.push_back('\n');
+			}
+		} else if (i + 1 < rtl_src.size() && rtl_src[i] == '/' && rtl_src[i + 1] == '*') {
+			i += 2;
+			while (i + 1 < rtl_src.size() && !(rtl_src[i] == '*' && rtl_src[i + 1] == '/')) {
+				if (rtl_src[i] == '\n') {
+					clean.push_back('\n');
+				}
+				++i;
+			}
+			++i;
+			clean.push_back(' ');
+		} else {
+			clean.push_back(rtl_src[i]);
+		}
+	}
+
+	auto is_ident_char = [](char c) noexcept -> bool {
+		return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+	};
+
+	// 2. Locate `module <module_name> #(`
+	size_t open_paren = std::string::npos;
+	size_t scan = 0;
+	while (scan < clean.size()) {
+		size_t mpos = clean.find("module", scan);
+		if (mpos == std::string::npos) {
+			break;
+		}
+		bool word_start = (mpos == 0 || !is_ident_char(clean[mpos - 1]));
+		size_t p = mpos + 6;
+		if (!word_start || p >= clean.size() || !std::isspace(static_cast<unsigned char>(clean[p]))) {
+			scan = mpos + 6;
+			continue;
+		}
+		while (p < clean.size() && std::isspace(static_cast<unsigned char>(clean[p]))) {
+			++p;
+		}
+		if (clean.compare(p, module_name.size(), module_name) == 0 &&
+		    (p + module_name.size() >= clean.size() || !is_ident_char(clean[p + module_name.size()]))) {
+			size_t q = p + module_name.size();
+			while (q < clean.size() && std::isspace(static_cast<unsigned char>(clean[q]))) {
+				++q;
+			}
+			if (q < clean.size() && clean[q] == '#') {
+				++q;
+				while (q < clean.size() && std::isspace(static_cast<unsigned char>(clean[q]))) {
+					++q;
+				}
+				if (q < clean.size() && clean[q] == '(') {
+					open_paren = q;
+					break;
+				}
+			}
+		}
+		scan = mpos + 6;
+	}
+	if (open_paren == std::string::npos) {
+		return params;
+	}
+
+	// 3. Find matching ')' for the parameter list.
+	int depth = 0;
+	size_t close_paren = std::string::npos;
+	for (size_t i = open_paren; i < clean.size(); ++i) {
+		if (clean[i] == '(') {
+			++depth;
+		} else if (clean[i] == ')') {
+			--depth;
+			if (depth == 0) {
+				close_paren = i;
+				break;
+			}
+		}
+	}
+	if (close_paren == std::string::npos || close_paren <= open_paren + 1) {
+		return params;
+	}
+
+	// 4. Split `#(...)` body on top-level commas and extract `parameter` names (skipping `localparam`).
+	std::string_view body(clean.data() + open_paren + 1, close_paren - (open_paren + 1));
+	std::set<std::string> seen;
+	bool is_localparam = false;
+	size_t item_start = 0;
+	int p_depth = 0;
+	int b_depth = 0;
+	int c_depth = 0;
+
+	auto process_item = [&](std::string_view raw_item) {
+		std::string item = trim_sv_str(raw_item);
+		if (item.empty()) {
+			return;
+		}
+		auto starts_with_kw = [&](std::string_view kw) -> bool {
+			return item.starts_with(kw) &&
+			       (item.size() == kw.size() || !is_ident_char(item[kw.size()]));
+		};
+		if (starts_with_kw("localparam")) {
+			is_localparam = true;
+			return;
+		}
+		if (starts_with_kw("parameter")) {
+			is_localparam = false;
+		}
+		if (is_localparam) {
+			return;
+		}
+
+		// Take LHS before top-level '=' (if present)
+		size_t eq_pos = std::string::npos;
+		int ld = 0;
+		for (size_t k = 0; k < item.size(); ++k) {
+			if (item[k] == '(' || item[k] == '[' || item[k] == '{') {
+				++ld;
+			} else if (item[k] == ')' || item[k] == ']' || item[k] == '}') {
+				--ld;
+			} else if (item[k] == '=' && ld == 0) {
+				eq_pos = k;
+				break;
+			}
+		}
+		std::string lhs = trim_sv_str((eq_pos == std::string::npos) ? std::string_view(item) : std::string_view(item).substr(0, eq_pos));
+		// Strip trailing unpacked array dimensions like `FOO [0:3]`
+		while (!lhs.empty() && lhs.back() == ']') {
+			size_t lb = lhs.rfind('[');
+			if (lb == std::string::npos) {
+				break;
+			}
+			lhs = trim_sv_str(std::string_view(lhs).substr(0, lb));
+		}
+		// Extract trailing identifier
+		size_t end_id = lhs.size();
+		size_t start_id = end_id;
+		while (start_id > 0 && is_ident_char(lhs[start_id - 1])) {
+			--start_id;
+		}
+		if (end_id > start_id) {
+			std::string pname = lhs.substr(start_id, end_id - start_id);
+			if (pname != "parameter" && pname != "type" &&
+			    fpga_project_settings::is_valid_verilog_identifier(pname) &&
+			    seen.insert(pname).second) {
+				params.push_back(std::move(pname));
+			}
+		}
+	};
+
+	for (size_t i = 0; i <= body.size(); ++i) {
+		if (i < body.size()) {
+			char ch = body[i];
+			if (ch == '(') ++p_depth;
+			else if (ch == ')') --p_depth;
+			else if (ch == '[') ++b_depth;
+			else if (ch == ']') --b_depth;
+			else if (ch == '{') ++c_depth;
+			else if (ch == '}') --c_depth;
+		}
+		if (i == body.size() || (body[i] == ',' && p_depth == 0 && b_depth == 0 && c_depth == 0)) {
+			process_item(body.substr(item_start, i - item_start));
+			item_start = i + 1;
+		}
+	}
+	return params;
+}
+
+std::string verilog_formal_mutator::inject_module_parameters(std::string_view verilog_src,
+                                                             std::string_view module_name,
+                                                             std::span<const std::string> param_names)
+{
+	std::string out(verilog_src);
+	if (module_name.empty() || param_names.empty()) {
+		return out;
+	}
+
+	auto is_ident_char = [](char c) noexcept -> bool {
+		return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+	};
+
+	size_t scan = 0;
+	while (scan < out.size()) {
+		size_t mpos = out.find("module", scan);
+		if (mpos == std::string::npos) {
+			break;
+		}
+		bool word_start = (mpos == 0 || !is_ident_char(out[mpos - 1]));
+		size_t p = mpos + 6;
+		if (!word_start || p >= out.size() || !std::isspace(static_cast<unsigned char>(out[p]))) {
+			scan = mpos + 6;
+			continue;
+		}
+		while (p < out.size() && std::isspace(static_cast<unsigned char>(out[p]))) {
+			++p;
+		}
+		if (p < out.size() && out[p] == '\\') {
+			++p;
+		}
+		if (out.compare(p, module_name.size(), module_name) == 0) {
+			size_t after_name = p + module_name.size();
+			if (after_name < out.size() && is_ident_char(out[after_name])) {
+				scan = mpos + 6;
+				continue;
+			}
+			size_t q = after_name;
+			while (q < out.size() && std::isspace(static_cast<unsigned char>(out[q]))) {
+				++q;
+			}
+			// Only inject if the module header goes directly to '(' (not already '#(').
+			if (q < out.size() && out[q] == '(') {
+				std::string param_block = " #(";
+				bool first = true;
+				for (const auto &pn : param_names) {
+					if (!fpga_project_settings::is_valid_verilog_identifier(pn)) {
+						continue;
+					}
+					if (!first) {
+						param_block += ", ";
+					}
+					first = false;
+					param_block += std::format("parameter {} = 0", pn);
+				}
+				param_block += ") ";
+				if (!first) {
+					out.replace(after_name, q - after_name, param_block);
+				}
+				return out;
+			}
+		}
+		scan = mpos + 6;
+	}
+	return out;
 }
 
 std::string verilog_formal_mutator::normalize_sim_stdout(std::string_view raw_stdout)

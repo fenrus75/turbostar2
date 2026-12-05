@@ -30,7 +30,7 @@ nlohmann::json verilog_logic_depth_validator::get_parameters_schema() const
 			}},
 			{"target", {
 				{"type", "string"},
-				{"enum", {"Generic LUT4", "Generic LUT6", "Generic Gates", "iCE40"}},
+				{"enum", {"Generic LUT4", "Generic LUT6", "Generic Gates", "iCE40", "ECP5"}},
 				{"description", "Optional. Synthesis/timing target mode. Defaults to 'Generic LUT4' (standard 4-LUT FPGA)."}
 			}},
 			{"top_k", {

@@ -91,6 +91,42 @@ static void test_rewrite_mutsel_port_to_plusargs()
 	assert(untouched.find("input [15:0] mutsel;") != std::string::npos);
 }
 
+static void test_parameter_extraction_and_injection()
+{
+	const std::string rtl_src =
+	    "module cpu_decode #(\n"
+	    "  parameter bit RESET_MODE_32 = 1'b0, // comment with = sign\n"
+	    "  parameter logic [7:0] DATA_W = 8'd32,\n"
+	    "  parameter int DEPTH = (1 << 4),\n"
+	    "  localparam int IGNORED_LP = 99\n"
+	    ") (\n"
+	    "  input logic clk\n"
+	    ");\n"
+	    "endmodule\n";
+
+	auto params = verilog::verilog_formal_mutator::extract_module_parameter_names(rtl_src, "cpu_decode");
+	assert(params.size() == 3);
+	assert(params[0] == "RESET_MODE_32");
+	assert(params[1] == "DATA_W");
+	assert(params[2] == "DEPTH");
+
+	const std::string mut_v =
+	    "module helper(a, b);\n"
+	    "endmodule\n"
+	    "module cpu_decode(clk, rst);\n"
+	    "  input clk;\n"
+	    "  input rst;\n"
+	    "endmodule\n";
+
+	std::string injected = verilog::verilog_formal_mutator::inject_module_parameters(mut_v, "cpu_decode", params);
+	assert(injected.find("module helper(a, b);") != std::string::npos);
+	assert(injected.find("module cpu_decode #(parameter RESET_MODE_32 = 0, parameter DATA_W = 0, parameter DEPTH = 0) (clk, rst);") != std::string::npos);
+
+	// Already parameterized module must not be double-injected
+	std::string second = verilog::verilog_formal_mutator::inject_module_parameters(injected, "cpu_decode", params);
+	assert(second == injected);
+}
+
 static void test_normalize_sim_stdout()
 {
 	const std::string raw =
@@ -303,6 +339,7 @@ int main()
 
 	test_parse_mutation_line();
 	test_rewrite_mutsel_port_to_plusargs();
+	test_parameter_extraction_and_injection();
 	test_normalize_sim_stdout();
 	test_coverage_metrics_and_dedup_ranking();
 	test_no_formal_props_run_module();

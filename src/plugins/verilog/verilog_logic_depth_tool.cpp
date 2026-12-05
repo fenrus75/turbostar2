@@ -49,8 +49,12 @@ std::string verilog_logic_depth_tool::execute(agentlib::tool_context &ctx)
 		std::string load_err;
 		verilog::fpga_project_settings::load_from_project(project_root, cfg, load_err);
 
-		if (target_mode == "Generic LUT4" && cfg.target == "ice40") {
-			target_mode = "iCE40";
+		if (target_mode == "Generic LUT4") {
+			if (cfg.target == "ice40") {
+				target_mode = "iCE40";
+			} else if (cfg.target == "ecp5") {
+				target_mode = "ECP5";
+			}
 		}
 
 		std::vector<std::string> sources;

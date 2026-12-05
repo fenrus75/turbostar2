@@ -1533,7 +1533,7 @@ std::string netlist_graph_analyzer::format_area_markdown(std::string_view target
 		md += std::format("- **LUTs**: {} | **Flip-Flops**: {}",
 		                  area_summary_.lut_count,
 		                  area_summary_.ff_count);
-		if (area_summary_.carry_count > 0 || target_mode == "iCE40") {
+		if (area_summary_.carry_count > 0 || target_mode == "iCE40" || target_mode == "ECP5") {
 			md += std::format(" | **Carry**: {}", area_summary_.carry_count);
 		}
 		if (area_summary_.other_comb_count > 0) {
