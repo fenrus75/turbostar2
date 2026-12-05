@@ -232,6 +232,11 @@ std::string verilog_project_map_tool::execute(agentlib::tool_context &ctx)
 			return std::format("{} : {} ({}) [{}]", inst_str, mod_name, loc_str, meta_str);
 		};
 
+		constexpr size_t kMaxTreeLines = 500;
+		size_t emitted_lines = 0;
+		bool tree_truncated = false;
+		std::set<std::string> expanded_modules;
+
 		auto print_tree = [&](auto &self,
 				      const std::string &mod_name,
 				      std::span<const std::string> inst_names,
@@ -240,59 +245,77 @@ std::string verilog_project_map_tool::execute(agentlib::tool_context &ctx)
 				      bool is_root,
 				      int depth,
 				      std::set<std::string> &path_stack) -> void {
+			if (emitted_lines >= kMaxTreeLines) {
+				tree_truncated = true;
+				return;
+			}
+			auto cit = mod_children.find(mod_name);
+			const bool has_children = (cit != mod_children.end() && !cit->second.empty());
+			const bool already_expanded = has_children && !is_root && expanded_modules.contains(mod_name);
+			const bool is_cycle = path_stack.contains(mod_name);
+
 			std::string label = format_node_label(mod_name, inst_names);
+			if (is_cycle) {
+				label += " [cycle]";
+			} else if (already_expanded) {
+				label += " [expanded above]";
+			}
+
 			if (is_root) {
 				ss << label << "\n";
 			} else {
 				ss << prefix << (is_last ? "└── " : "├── ") << label << "\n";
 			}
+			++emitted_lines;
 
-			if (path_stack.contains(mod_name)) {
-				return;
-			}
-			auto cit = mod_children.find(mod_name);
-			if (cit == mod_children.end() || cit->second.empty()) {
+			if (is_cycle || already_expanded || !has_children) {
 				return;
 			}
 
-			// Collapse multiple instantiations of the same leaf module into one line with all instance names;
-			// expand non-leaf modules per instance so each subtree stays clear.
+			// Collapse multiple instantiations of the same child module (both leaf and non-leaf)
+			// into a single grouped entry with all instance names so DAG hierarchies stay O(V + E).
 			struct child_group {
 				std::string mod_name;
 				std::vector<std::string> inst_names;
 			};
 			std::vector<child_group> grouped;
-			std::map<std::string, size_t> leaf_pos_map;
+			std::map<std::string, size_t> child_pos_map;
 			for (const auto &ch : cit->second) {
 				if (ch.module_name == mod_name || !mod_to_rel_file.contains(ch.module_name)) {
 					continue;
 				}
-				auto ch_cit = mod_children.find(ch.module_name);
-				bool is_leaf = (ch_cit == mod_children.end() || ch_cit->second.empty());
-				if (is_leaf) {
-					auto pit = leaf_pos_map.find(ch.module_name);
-					if (pit == leaf_pos_map.end()) {
-						leaf_pos_map[ch.module_name] = grouped.size();
-						grouped.push_back({ch.module_name, {ch.instance_name}});
-					} else {
-						grouped[pit->second].inst_names.push_back(ch.instance_name);
-					}
-				} else {
+				auto pit = child_pos_map.find(ch.module_name);
+				if (pit == child_pos_map.end()) {
+					child_pos_map[ch.module_name] = grouped.size();
 					grouped.push_back({ch.module_name, {ch.instance_name}});
+				} else {
+					grouped[pit->second].inst_names.push_back(ch.instance_name);
 				}
+			}
+
+			if (grouped.empty()) {
+				return;
 			}
 
 			std::string child_prefix = is_root ? "" : (prefix + (is_last ? "    " : "│   "));
 			if (depth >= args_.max_depth) {
-				if (!grouped.empty()) {
+				if (emitted_lines < kMaxTreeLines) {
 					ss << child_prefix << std::format("└── ... ({} child group(s) hidden by max_depth={})\n",
 									    grouped.size(), args_.max_depth);
+					++emitted_lines;
+				} else {
+					tree_truncated = true;
 				}
 				return;
 			}
 
+			expanded_modules.insert(mod_name);
 			path_stack.insert(mod_name);
 			for (size_t i = 0; i < grouped.size(); ++i) {
+				if (emitted_lines >= kMaxTreeLines) {
+					tree_truncated = true;
+					break;
+				}
 				bool last_child = (i + 1 == grouped.size());
 				self(self, grouped[i].mod_name, grouped[i].inst_names, child_prefix, last_child, false,
 				     depth + 1, path_stack);
@@ -301,8 +324,16 @@ std::string verilog_project_map_tool::execute(agentlib::tool_context &ctx)
 		};
 
 		for (const auto &r : roots) {
+			if (emitted_lines >= kMaxTreeLines) {
+				tree_truncated = true;
+				break;
+			}
 			std::set<std::string> path_stack;
 			print_tree(print_tree, r, {}, "", true, true, 0, path_stack);
+		}
+		if (tree_truncated) {
+			ss << std::format("... (hierarchy truncated at {} lines; pass module=\"<name>\" or smaller max_depth to focus)\n",
+			                  kMaxTreeLines);
 		}
 		ss << "```\n\n";
 	}

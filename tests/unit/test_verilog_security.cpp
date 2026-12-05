@@ -15,6 +15,7 @@
 #include "plugins/verilog/verilog_logic_depth_validator.h"
 #include "plugins/verilog/verilog_module_scanner.h"
 #include "plugins/verilog/verilog_pnr_timing_validator.h"
+#include "plugins/verilog/verilog_project_map_tool.h"
 #include "plugins/verilog/verilog_project_map_validator.h"
 #include "plugins/verilog/verilog_project_settings_validator.h"
 #include "plugins/verilog/verilog_update_timing_validator.h"
@@ -625,6 +626,51 @@ void test_formal_git_equiv_validation()
 	assert(!fval.validate_args(nlohmann::json{{"mode", "git_equiv"}, {"git_ref", "HEAD; id"}}, ctx, err));
 }
 
+void test_project_map_dag_no_exponential_blowup(const fs::path &sandbox_base)
+{
+	// Build a 14-level binary DAG: m0 -> 2x m1 -> 2x m2 -> ... -> 2x m14 (2^14 = 16,384 paths).
+	// Without non-leaf sibling grouping & DAG deduplication, print_tree expands 16k+ lines.
+	const fs::path dag_dir = sandbox_base / "dag_map_proj";
+	std::error_code ec;
+	fs::remove_all(dag_dir, ec);
+	fs::create_directories(dag_dir / "src", ec);
+
+	for (int i = 0; i < 14; ++i) {
+		std::string code = std::format(
+		    "module m{}(input logic a, output logic y);\n"
+		    "  logic t0, t1;\n"
+		    "  m{} u0 (.a(a), .y(t0));\n"
+		    "  m{} u1 (.a(a), .y(t1));\n"
+		    "  assign y = t0 ^ t1;\n"
+		    "endmodule\n",
+		    i, i + 1, i + 1);
+		write_text_file(dag_dir / "src" / std::format("m{}.sv", i), code);
+	}
+	write_text_file(dag_dir / "src" / "m14.sv",
+	                "module m14(input logic a, output logic y); assign y = ~a; endmodule\n");
+
+	std::string prev_proj = fs_utils::get_project_dir();
+	fs_utils::set_override_project_dir(dag_dir.string());
+
+	agentlib::tool_context ctx;
+	ctx.fs_security.set_working_directory(dag_dir.string());
+	ctx.fs_security.add_allowed_root(dag_dir, agentlib::access_type::read);
+
+	tools::verilog_project_map_args map_args;
+	map_args.max_depth = 20;
+	tools::verilog_project_map_tool map_tool(map_args);
+	std::string out = map_tool.execute(ctx);
+
+	fs_utils::set_override_project_dir(prev_proj);
+	fs::remove_all(dag_dir, ec);
+
+	size_t line_count = static_cast<size_t>(std::count(out.begin(), out.end(), '\n'));
+	// With O(V+E) grouping & deduplication, a 15-module DAG must render well under 200 lines.
+	assert(line_count < 200);
+	assert(out.find("m0") != std::string::npos);
+	assert(out.find("m14") != std::string::npos);
+}
+
 } // namespace
 
 int main()
@@ -647,6 +693,7 @@ int main()
 	test_port_timing_change_tracking_and_ranking();
 	test_compile_style_and_alt_linter_parsers();
 	test_formal_git_equiv_validation();
+	test_project_map_dag_no_exponential_blowup(tmp_dir);
 
 	fs::remove_all(tmp_dir, ec);
 	std::cout << "All test_verilog_security tests passed!\n";
