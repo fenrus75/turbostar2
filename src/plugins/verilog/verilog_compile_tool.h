@@ -34,6 +34,7 @@ struct yosys_scc_entry {
 	std::vector<std::string> cells; // Cell names from "Found an SCC: ..."
 	std::string raw_note;           // Fallback note when no cell list (e.g. "Found logic loop ...")
 	bool is_post_techmap{false};    // True if SCC appeared after simplemap/techmap/abc9
+	bool from_abc9_internal{false}; // True if SCC was emitted inside Yosys's internal ABC9 pass
 };
 
 struct scc_location_hit {
@@ -46,6 +47,7 @@ struct scc_attribution {
 	bool is_post_techmap{false};
 	size_t total_cells{0};
 	size_t matched_cells{0};
+	size_t ff_cell_count{0}; // Count of legalized FF/register cells inside the SCC
 	std::vector<scc_location_hit> rtl_locations;
 	std::vector<std::string> rtl_signals;
 	std::vector<std::pair<std::string, size_t>> cell_types;
@@ -79,7 +81,8 @@ class verilog_compile_tool : public agentlib::llm_tool_action
 	                                                     size_t max_signals = 10);
 	static std::string format_scc_diagnostics_markdown(std::span<const yosys_scc_entry> entries,
 	                                                   std::span<const scc_attribution> attributions,
-	                                                   std::string_view log_uri);
+	                                                   std::string_view log_uri,
+	                                                   bool check_pass_clean = false);
 
       private:
 	std::string execute_with_handle(agentlib::tool_context &ctx,

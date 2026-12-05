@@ -210,6 +210,7 @@ struct parsed_yosys_diagnostics {
 	std::vector<std::string> warnings;
 	std::vector<std::string> latch_notes;
 	std::vector<yosys_scc_entry> scc_entries;
+	bool check_pass_clean{false};
 	std::string stat_block;
 };
 
@@ -223,12 +224,22 @@ parsed_yosys_diagnostics parse_yosys_output(std::string_view raw_out, std::strin
 	std::istringstream iss{std::string(raw_out)};
 	std::string line;
 	bool in_stat_block = false;
+	bool in_check_pass = false;
 	std::string target_header = std::format("=== {} ===", target_mod);
 	std::vector<std::string> stat_lines;
 
 	while (std::getline(iss, line)) {
 		if (!line.empty() && line.back() == '\r') {
 			line.pop_back();
+		}
+
+		if (line.find("Executing CHECK pass") != std::string::npos) {
+			in_check_pass = true;
+		} else if (in_check_pass && line.find("Found and reported 0 problems.") != std::string::npos) {
+			res.check_pass_clean = true;
+			in_check_pass = false;
+		} else if (in_check_pass && line.find("Executing ") != std::string::npos) {
+			in_check_pass = false;
 		}
 
 		if (line.starts_with("ERROR:")) {
@@ -444,7 +455,10 @@ std::vector<yosys_scc_entry> verilog_compile_tool::parse_yosys_scc_entries(/* un
 	std::set<std::string> seen_lines;
 	std::string fallback_summary;
 	bool fallback_post_techmap = false;
+	bool fallback_abc9_internal = false;
 	bool saw_post_techmap_stage = false;
+	bool in_abc9_pass = false;
+	std::string abc9_pass_prefix;
 
 	std::istringstream iss{std::string(raw_output)};
 	std::string line;
@@ -453,14 +467,46 @@ std::vector<yosys_scc_entry> verilog_compile_tool::parse_yosys_scc_entries(/* un
 			line.pop_back();
 		}
 
-		// Track whether synthesis has entered techmap/simplemap/abc9 so we know whether an SCC
-		// originated at RTL level or during post-techmap cell/FF legalization.
-		if (line.find("Executing ABC9") != std::string::npos ||
-		    line.find("Executing ABC ") != std::string::npos ||
-		    line.find("Executing SIMPLEMAP") != std::string::npos ||
-		    line.find("Executing TECHMAP") != std::string::npos ||
-		    line.find("Executing DFFLEGALIZE") != std::string::npos ||
-		    line.find("map_luts") != std::string::npos) {
+		// Track whether synthesis has entered techmap/simplemap/abc9 and whether we are
+		// currently inside Yosys's internal ABC9 sub-passes (e.g. "21.46.8. Executing SCC pass").
+		const size_t exec_pos = line.find("Executing ");
+		if (exec_pos != std::string::npos) {
+			if (line.find("Executing ABC9 pass") != std::string::npos ||
+			    line.find("Executing ABC9.") != std::string::npos) {
+				saw_post_techmap_stage = true;
+				in_abc9_pass = true;
+				abc9_pass_prefix.clear();
+				// Extract hierarchical pass prefix (e.g. "21.46.") so sub-passes stay inside ABC9.
+				size_t p = 0;
+				while (p < exec_pos && (line[p] == ' ' || line[p] == '\t')) {
+					++p;
+				}
+				size_t end_p = p;
+				while (end_p < exec_pos && (std::isdigit(static_cast<unsigned char>(line[end_p])) || line[end_p] == '.')) {
+					++end_p;
+				}
+				if (end_p > p) {
+					abc9_pass_prefix = line.substr(p, end_p - p);
+				}
+			} else {
+				if (line.find("Executing ABC ") != std::string::npos ||
+				    line.find("Executing SIMPLEMAP") != std::string::npos ||
+				    line.find("Executing TECHMAP") != std::string::npos ||
+				    line.find("Executing DFFLEGALIZE") != std::string::npos) {
+					saw_post_techmap_stage = true;
+				}
+				if (in_abc9_pass) {
+					const bool is_subpass = !abc9_pass_prefix.empty() && line.find(abc9_pass_prefix) != std::string::npos;
+					if (!is_subpass ||
+					    line.find("Executing CHECK") != std::string::npos ||
+					    line.find("Executing STAT") != std::string::npos ||
+					    line.find("Executing WRITE_JSON") != std::string::npos) {
+						in_abc9_pass = false;
+						abc9_pass_prefix.clear();
+					}
+				}
+			}
+		} else if (line.find("map_luts") != std::string::npos) {
 			saw_post_techmap_stage = true;
 		}
 
@@ -488,6 +534,7 @@ std::vector<yosys_scc_entry> verilog_compile_tool::parse_yosys_scc_entries(/* un
 			}
 			yosys_scc_entry entry;
 			entry.is_post_techmap = saw_post_techmap_stage;
+			entry.from_abc9_internal = in_abc9_pass;
 			std::istringstream cell_ss(trimmed.substr(scc_pos + std::string_view("Found an SCC:").size()));
 			std::string cname;
 			while (cell_ss >> cname) {
@@ -506,6 +553,7 @@ std::vector<yosys_scc_entry> verilog_compile_tool::parse_yosys_scc_entries(/* un
 			}
 			yosys_scc_entry entry;
 			entry.is_post_techmap = saw_post_techmap_stage;
+			entry.from_abc9_internal = in_abc9_pass;
 			entry.raw_note = trimmed;
 			entries.push_back(std::move(entry));
 			continue;
@@ -521,6 +569,7 @@ std::vector<yosys_scc_entry> verilog_compile_tool::parse_yosys_scc_entries(/* un
 			if (num_pos < trimmed.size() && trimmed[num_pos] >= '1' && trimmed[num_pos] <= '9') {
 				fallback_summary = trimmed;
 				fallback_post_techmap = saw_post_techmap_stage;
+				fallback_abc9_internal = in_abc9_pass;
 			}
 		}
 	}
@@ -528,6 +577,7 @@ std::vector<yosys_scc_entry> verilog_compile_tool::parse_yosys_scc_entries(/* un
 	if (entries.empty() && !fallback_summary.empty()) {
 		yosys_scc_entry fallback;
 		fallback.is_post_techmap = fallback_post_techmap;
+		fallback.from_abc9_internal = fallback_abc9_internal;
 		fallback.raw_note = std::move(fallback_summary);
 		entries.push_back(std::move(fallback));
 	}
@@ -714,14 +764,50 @@ scc_attribution verilog_compile_tool::attribute_scc_from_yosys_json(/* untrusted
 		res.rtl_locations.push_back(std::move(hit));
 	}
 
-	// Rank cell types (top 6).
+	// Rank cell types (top 6 by count, PLUS always include any sequential/blackbox cell types
+	// such as TRELLIS_FF, SB_DFF*, $dff*, DP16KD, MULT18X18* even if they fall below the top 6).
+	auto is_ff_cell_type = [](std::string_view t) noexcept -> bool {
+		return t.find("TRELLIS_FF") != std::string_view::npos ||
+		       t.find("SB_DFF") != std::string_view::npos ||
+		       t.find("_DFF") != std::string_view::npos ||
+		       t.find("_SDFF") != std::string_view::npos ||
+		       t.find("_ADFF") != std::string_view::npos ||
+		       t.find("$dff") != std::string_view::npos ||
+		       t.find("$adff") != std::string_view::npos ||
+		       t.find("$sdff") != std::string_view::npos ||
+		       t.find("$aldff") != std::string_view::npos ||
+		       t.starts_with("DFF");
+	};
+	auto is_sequential_or_box_cell_type = [&](std::string_view t) noexcept -> bool {
+		if (is_ff_cell_type(t)) {
+			return true;
+		}
+		return t.find("DP16KD") != std::string_view::npos ||
+		       t.find("DPR16X4") != std::string_view::npos ||
+		       t.find("SB_RAM") != std::string_view::npos ||
+		       t.find("MULT18X18") != std::string_view::npos ||
+		       t.find("SB_MAC") != std::string_view::npos ||
+		       t.find("RAM") != std::string_view::npos ||
+		       t.find("DSP") != std::string_view::npos;
+	};
+
 	std::vector<std::pair<std::string, size_t>> ranked_types(type_counts.begin(), type_counts.end());
 	std::sort(ranked_types.begin(), ranked_types.end(), [](const auto &a, const auto &b) {
 		return (a.second != b.second) ? (a.second > b.second) : (a.first < b.first);
 	});
+	for (const auto &[ctype, cnt] : ranked_types) {
+		if (is_ff_cell_type(ctype)) {
+			res.ff_cell_count += cnt;
+		}
+	}
 	const size_t n_types = std::min<size_t>(ranked_types.size(), 6);
 	for (size_t i = 0; i < n_types; ++i) {
 		res.cell_types.push_back(ranked_types[i]);
+	}
+	for (size_t i = n_types; i < ranked_types.size(); ++i) {
+		if (is_sequential_or_box_cell_type(ranked_types[i].first)) {
+			res.cell_types.push_back(ranked_types[i]);
+		}
 	}
 
 	return res;
@@ -729,7 +815,8 @@ scc_attribution verilog_compile_tool::attribute_scc_from_yosys_json(/* untrusted
 
 std::string verilog_compile_tool::format_scc_diagnostics_markdown(std::span<const yosys_scc_entry> entries,
                                                                   std::span<const scc_attribution> attributions,
-                                                                  std::string_view log_uri)
+                                                                  std::string_view log_uri,
+                                                                  bool check_pass_clean)
 {
 	std::string out;
 	for (size_t i = 0; i < entries.size(); ++i) {
@@ -737,19 +824,26 @@ std::string verilog_compile_tool::format_scc_diagnostics_markdown(std::span<cons
 		const scc_attribution *attr = (i < attributions.size()) ? &attributions[i] : nullptr;
 		const bool is_post_techmap = (attr != nullptr && attr->matched_cells > 0) ? attr->is_post_techmap : entry.is_post_techmap;
 		const size_t total_cells = (attr != nullptr && attr->total_cells > 0) ? attr->total_cells : entry.cells.size();
+		const bool is_downgraded_abc9 = entry.from_abc9_internal && check_pass_clean;
+
+		const std::string stage_label = is_downgraded_abc9
+		                                    ? "post-techmap / abc9 internal — final `check` pass reported 0 problems"
+		                                    : (is_post_techmap ? "post-techmap / abc9" : "RTL combinational cycle");
+		const std::string heading = is_downgraded_abc9 ? "ABC9-Internal SCC Note" : "Combinational Loop";
 
 		if (total_cells > 0) {
-			out += std::format("- **Combinational Loop #{}** ({} cell(s), **{}**):\n",
-			                   i + 1, total_cells,
-			                   is_post_techmap ? "post-techmap / abc9" : "RTL combinational cycle");
+			out += std::format("- **{} #{}** ({} cell(s), **{}**):\n",
+			                   heading, i + 1, total_cells, stage_label);
 		} else {
-			out += std::format("- **Combinational Loop #{}** (**{}**): `{}`\n",
-			                   i + 1,
-			                   is_post_techmap ? "post-techmap / abc9" : "RTL combinational cycle",
-			                   entry.raw_note);
+			out += std::format("- **{} #{}** (**{}**): `{}`\n",
+			                   heading, i + 1, stage_label, entry.raw_note);
 		}
 
-		if (is_post_techmap) {
+		if (attr != nullptr && attr->ff_cell_count > 0) {
+			out += std::format("  - *False-loop hint*: SCC passes through {} legalized FF cell(s) — "
+			                   "likely a false `abc9` box-level loop rather than a real RTL combinational loop.\n",
+			                   attr->ff_cell_count);
+		} else if (is_post_techmap) {
 			out += "  - *Stage note*: Detected after cell/FF legalization (pre-`abc9` / `map_luts`); "
 			       "check synchronous-reset/clock-enable mux feedback, carry-chain boxes, or false combinational paths through legalized registers.\n";
 		}
@@ -1412,6 +1506,43 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 					if (cfg.freq_mhz > 0.0) {
 						pnr_args += std::format(" --freq {:.1f}", cfg.freq_mhz);
 					}
+				} else if (cfg.target == "ecp5") {
+					fs::path cfg_file = fs::path(tmp_dir) / std::format("compile_{}_out.config", target_mod);
+					pnr_args += " --textcfg " + fs_utils::escape_shell_arg(cfg_file.string());
+					if (!cfg.device.empty()) {
+						std::string safe_dev;
+						std::string dev_err;
+						if (!verilog::fpga_project_settings::format_safe_device_flag(cfg.device, safe_dev, dev_err)) {
+							set_failure(ctx, std::format("Invalid device: {}", dev_err));
+							return std::format("Error: Invalid `device` in project configuration: {}", dev_err);
+						}
+						pnr_args += " " + safe_dev;
+					} else {
+						pnr_args += " --25k";
+					}
+					if (!cfg.package.empty()) {
+						std::string safe_pkg;
+						std::string pkg_err;
+						if (!verilog::fpga_project_settings::format_safe_package_flag(cfg.package, safe_pkg, pkg_err)) {
+							set_failure(ctx, std::format("Invalid package: {}", pkg_err));
+							return std::format("Error: Invalid `package` in project configuration: {}", pkg_err);
+						}
+						pnr_args += " " + safe_pkg;
+					}
+					if (!cfg.pcf_file.empty()) {
+						std::string safe_pcf;
+						std::string pcf_err;
+						if (!ctx.fs_security.validate_access(cfg.pcf_file, agentlib::access_type::read, safe_pcf, pcf_err) ||
+						    !fs_utils::is_regular_file(safe_pcf)) {
+							set_failure(ctx, std::format("Invalid pcf_file: {}", pcf_err.empty() ? "not a regular file" : pcf_err));
+							return std::format("Error: Invalid `pcf_file` in project configuration: {}",
+							                   pcf_err.empty() ? cfg.pcf_file : pcf_err);
+						}
+						pnr_args += " --lpf " + fs_utils::escape_shell_arg(safe_pcf);
+					}
+					if (cfg.freq_mhz > 0.0) {
+						pnr_args += std::format(" --freq {:.1f}", cfg.freq_mhz);
+					}
 				} else if (cfg.target == "generic") {
 					pnr_args += " --uarch example";
 					if (cfg.freq_mhz > 0.0) {
@@ -1505,9 +1636,31 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 	                   sidecar_uri, total_lines, combined_raw_log.size(), display_log_uri);
 
 	// Design Health & Diagnostics
+	// Separate confirmed combinational loops from abc9-internal SCC notes when Yosys's final
+	// `check` pass reported 0 problems (avoiding false-alarming on healthy RTL).
+	std::vector<yosys_scc_entry> critical_scc_entries;
+	std::vector<scc_attribution> critical_scc_attrs;
+	std::vector<yosys_scc_entry> abc9_note_entries;
+	std::vector<scc_attribution> abc9_note_attrs;
+	for (size_t i = 0; i < y_diag.scc_entries.size(); ++i) {
+		const auto &entry = y_diag.scc_entries[i];
+		const scc_attribution attr = (i < scc_attributions.size()) ? scc_attributions[i] : scc_attribution{};
+		if (entry.from_abc9_internal && y_diag.check_pass_clean) {
+			abc9_note_entries.push_back(entry);
+			abc9_note_attrs.push_back(attr);
+		} else {
+			critical_scc_entries.push_back(entry);
+			critical_scc_attrs.push_back(attr);
+		}
+	}
+
 	size_t corr_warnings = v_diag.correctness_warnings.size() + y_diag.warnings.size() + p_diag.warnings.size();
-	out += std::format("- **Diagnostics Summary**: {} error(s), {} correctness/synthesis warning(s), {} style/unused note(s), {} inferred latch note(s), {} combinational loop(s)\n",
-	                   p_diag.errors.size(), corr_warnings, v_diag.style_warnings.size(), y_diag.latch_notes.size(), y_diag.scc_entries.size());
+	std::string loop_summary = std::format("{} combinational loop(s)", critical_scc_entries.size());
+	if (!abc9_note_entries.empty()) {
+		loop_summary += std::format(" ({} abc9-internal SCC note; final check: 0 problems)", abc9_note_entries.size());
+	}
+	out += std::format("- **Diagnostics Summary**: {} error(s), {} correctness/synthesis warning(s), {} style/unused note(s), {} inferred latch note(s), {}\n",
+	                   p_diag.errors.size(), corr_warnings, v_diag.style_warnings.size(), y_diag.latch_notes.size(), loop_summary);
 
 	if (!p_diag.errors.empty()) {
 		out += "\n## Place-and-Route Errors\n\n";
@@ -1516,14 +1669,19 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 		}
 	}
 
-	if (!y_diag.scc_entries.empty() || !y_diag.latch_notes.empty()) {
+	if (!critical_scc_entries.empty() || !y_diag.latch_notes.empty()) {
 		out += "\n## Critical Synthesis Hazards\n\n";
-		if (!y_diag.scc_entries.empty()) {
-			out += format_scc_diagnostics_markdown(y_diag.scc_entries, scc_attributions, sidecar_uri);
+		if (!critical_scc_entries.empty()) {
+			out += format_scc_diagnostics_markdown(critical_scc_entries, critical_scc_attrs, sidecar_uri, y_diag.check_pass_clean);
 		}
 		for (const auto &latch : y_diag.latch_notes) {
 			out += std::format("- **Inferred Latch**: `{}`\n", latch);
 		}
+	}
+
+	if (!abc9_note_entries.empty()) {
+		out += "\n## Synthesis Notes (abc9-internal SCC; final check: 0 problems)\n\n";
+		out += format_scc_diagnostics_markdown(abc9_note_entries, abc9_note_attrs, sidecar_uri, /*check_pass_clean=*/true);
 	}
 
 	out += format_categorized_warnings(v_diag, y_diag.warnings, p_diag.warnings, args_.requested_output_file);

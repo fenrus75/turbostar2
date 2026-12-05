@@ -674,20 +674,35 @@ void test_project_map_dag_no_exponential_blowup(const fs::path &sandbox_base)
 void test_yosys_scc_parsing_and_attribution(const fs::path &tmp_dir)
 {
 	// 1. Single post-techmap/abc9 SCC with 3 Yosys log lines must be counted as 1 SCC (not 3).
+	// Include ABC9_OPS sub-passes to verify they do not overwrite the parent ABC9 pass prefix.
 	const std::string yosys_abc9_log =
-	    "21.46. Executing ABC9 pass.\n"
-	    "21.46.8. Executing SCC pass (detecting logic loops).\n"
+	    "21.47. Executing ABC9 pass.\n"
+	    "21.47.1. Executing ABC9_OPS pass (helper functions for ABC9).\n"
+	    "21.47.2. Executing ABC9_OPS pass (helper functions for ABC9).\n"
+	    "21.47.8. Executing SCC pass (detecting logic loops).\n"
 	    "Found an SCC: $auto$simplemap.cc:298:simplemap_mux$10 $auto$ff.cc:567:convert_ce_over_srst$20\n"
 	    "Found 1 SCCs in module top.\n"
 	    "Found 1 SCCs.\n";
 	auto entries = tools::verilog_compile_tool::parse_yosys_scc_entries(yosys_abc9_log);
 	assert(entries.size() == 1);
 	assert(entries[0].is_post_techmap);
+	assert(entries[0].from_abc9_internal);
 	assert(entries[0].cells.size() == 2);
 	assert(entries[0].cells[0] == "$auto$simplemap.cc:298:simplemap_mux$10");
 	assert(entries[0].cells[1] == "$auto$ff.cc:567:convert_ce_over_srst$20");
 
-	// 2. Pure RTL SCC before techmap/abc9 has is_post_techmap == false.
+	// 1b. SCC emitted during final CHECK pass after ABC9 must NOT be marked from_abc9_internal.
+	const std::string yosys_check_scc_log =
+	    "21.46. Executing ABC9 pass.\n"
+	    "22. Executing CHECK pass (checking for obvious problems).\n"
+	    "Found an SCC: $lut_a $lut_b\n"
+	    "Found 1 SCCs in module top.\n";
+	auto check_entries = tools::verilog_compile_tool::parse_yosys_scc_entries(yosys_check_scc_log);
+	assert(check_entries.size() == 1);
+	assert(check_entries[0].is_post_techmap);
+	assert(!check_entries[0].from_abc9_internal);
+
+	// 2. Pure RTL SCC before techmap/abc9 has is_post_techmap == false and from_abc9_internal == false.
 	const std::string yosys_rtl_log =
 	    "3. Executing SCC pass (detecting logic loops).\n"
 	    "Found an SCC: $add$rtl/alu.sv:42$1 $mux$rtl/alu.sv:45$2\n"
@@ -696,6 +711,7 @@ void test_yosys_scc_parsing_and_attribution(const fs::path &tmp_dir)
 	auto rtl_entries = tools::verilog_compile_tool::parse_yosys_scc_entries(yosys_rtl_log);
 	assert(rtl_entries.size() == 1);
 	assert(!rtl_entries[0].is_post_techmap);
+	assert(!rtl_entries[0].from_abc9_internal);
 	assert(rtl_entries[0].cells.size() == 2);
 
 	// 3. Fallback summary-only log still reports 1 SCC instead of silently dropping it.
@@ -781,6 +797,44 @@ void test_yosys_scc_parsing_and_attribution(const fs::path &tmp_dir)
 	    big_entries, empty_attrs, "system://verilog/synthesis.log");
 	assert(fb_md.find("+3 more in `system://verilog/synthesis.log`") != std::string::npos);
 	assert(fb_md.find("`c8`") == std::string::npos);
+
+	// 6. Sequential/box cells (e.g. TRELLIS_FF) must NEVER be dropped by the top-6 cell-type cap,
+	// and passing through FF cells must emit the false-abc9-loop diagnostic hint.
+	nlohmann::json ff_mod_json = {{"cells", nlohmann::json::object()}, {"netnames", nlohmann::json::object()}};
+	std::vector<std::string> ff_scc_cells;
+	const std::vector<std::string> comb_types = {"$_MUX_", "$_AND_", "$_NOT_", "$_OR_", "CCU2C", "$_XOR_", "$_NAND_"};
+	for (size_t t = 0; t < comb_types.size(); ++t) {
+		for (size_t k = 0; k < 3; ++k) {
+			std::string cname = std::format("$comb_{}_{}", t, k);
+			ff_scc_cells.push_back(cname);
+			ff_mod_json["cells"][cname] = {{"type", comb_types[t]}, {"attributes", {}}, {"connections", {}}};
+		}
+	}
+	ff_scc_cells.push_back("$auto$ff.cc:337:slice$1");
+	ff_mod_json["cells"]["$auto$ff.cc:337:slice$1"] = {{"type", "TRELLIS_FF"}, {"attributes", {}}, {"connections", {}}};
+
+	auto ff_attr = tools::verilog_compile_tool::attribute_scc_from_yosys_json(
+	    ff_mod_json, ff_scc_cells, scc_dir.string(), /*is_post_techmap=*/true);
+	assert(ff_attr.ff_cell_count == 1);
+	bool found_trellis_ff = false;
+	for (const auto &[ctype, cnt] : ff_attr.cell_types) {
+		if (ctype == "TRELLIS_FF" && cnt == 1) {
+			found_trellis_ff = true;
+		}
+	}
+	assert(found_trellis_ff);
+
+	tools::yosys_scc_entry ff_entry;
+	ff_entry.is_post_techmap = true;
+	ff_entry.from_abc9_internal = true;
+	ff_entry.cells = ff_scc_cells;
+	std::vector<tools::yosys_scc_entry> ff_entries = {ff_entry};
+	std::vector<tools::scc_attribution> ff_attrs = {ff_attr};
+	std::string ff_md = tools::verilog_compile_tool::format_scc_diagnostics_markdown(
+	    ff_entries, ff_attrs, "system://verilog/synthesis.log", /*check_pass_clean=*/true);
+	assert(ff_md.find("TRELLIS_FF") != std::string::npos);
+	assert(ff_md.find("passes through 1 legalized FF cell(s)") != std::string::npos);
+	assert(ff_md.find("final `check` pass reported 0 problems") != std::string::npos);
 
 	fs::remove_all(scc_dir, ec);
 }
