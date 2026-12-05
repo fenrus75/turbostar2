@@ -11,10 +11,120 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <set>
+#include <unordered_map>
 
 namespace verilog
 {
+
+namespace
+{
+
+struct cached_sv_file {
+	dev_t dev{0};
+	ino_t ino{0};
+	size_t size{0};
+	time_t mtime_sec{0};
+	long mtime_nsec{0};
+	std::shared_ptr<const std::string> stripped;
+	std::shared_ptr<const std::vector<std::string>> module_names;
+};
+
+constexpr size_t kMaxScannerCacheEntries = 512;
+
+// Protects g_sv_scanner_cache across concurrent Verilog tool workers.
+// Leaf mutex: never acquire other mutexes or run external I/O while holding this lock.
+std::mutex g_sv_scanner_cache_mutex;
+std::unordered_map<std::string, cached_sv_file> g_sv_scanner_cache;
+
+bool stamp_matches(const cached_sv_file &entry, const mapped_file &mf) noexcept
+{
+	return entry.dev == mf.st_dev() && entry.ino == mf.st_ino() && entry.size == mf.size() &&
+	       entry.mtime_sec == mf.mtime_sec() && entry.mtime_nsec == mf.mtime_nsec();
+}
+
+std::shared_ptr<const std::string> get_cached_stripped(std::string_view path, const mapped_file &mf)
+{
+	std::string key(path);
+	{
+		std::lock_guard<std::mutex> lock(g_sv_scanner_cache_mutex);
+		auto it = g_sv_scanner_cache.find(key);
+		if (it != g_sv_scanner_cache.end() && stamp_matches(it->second, mf) && it->second.stripped) {
+			return it->second.stripped;
+		}
+	}
+
+	auto stripped = std::make_shared<std::string>(verilog_module_scanner::strip_comments(mf.string_view()));
+
+	{
+		std::lock_guard<std::mutex> lock(g_sv_scanner_cache_mutex);
+		if (g_sv_scanner_cache.size() >= kMaxScannerCacheEntries && !g_sv_scanner_cache.contains(key)) {
+			g_sv_scanner_cache.clear();
+		}
+		auto &entry = g_sv_scanner_cache[key];
+		if (!stamp_matches(entry, mf)) {
+			entry.dev = mf.st_dev();
+			entry.ino = mf.st_ino();
+			entry.size = mf.size();
+			entry.mtime_sec = mf.mtime_sec();
+			entry.mtime_nsec = mf.mtime_nsec();
+			entry.module_names.reset();
+		}
+		entry.stripped = stripped;
+	}
+	return stripped;
+}
+
+std::shared_ptr<const std::vector<std::string>> get_cached_module_names(std::string_view path, const mapped_file &mf)
+{
+	std::string key(path);
+	{
+		std::lock_guard<std::mutex> lock(g_sv_scanner_cache_mutex);
+		auto it = g_sv_scanner_cache.find(key);
+		if (it != g_sv_scanner_cache.end() && stamp_matches(it->second, mf) && it->second.module_names) {
+			return it->second.module_names;
+		}
+	}
+
+	auto clean = get_cached_stripped(path, mf);
+	auto names = std::make_shared<std::vector<std::string>>();
+	const char *start = clean->data();
+	const char *end = clean->data() + clean->size();
+	while (start < end) {
+		auto match = ctre::search<R"(\bmodule\s+([a-zA-Z_][a-zA-Z_0-9]*)\b)">(start, end);
+		if (!match) {
+			break;
+		}
+		std::string mod_name = match.get<1>().to_string();
+		if (mod_name != "endmodule" && mod_name != "begin" && mod_name != "task" && mod_name != "function") {
+			names->push_back(std::move(mod_name));
+		}
+		start = match.data() + match.size();
+	}
+
+	{
+		std::lock_guard<std::mutex> lock(g_sv_scanner_cache_mutex);
+		if (g_sv_scanner_cache.size() >= kMaxScannerCacheEntries && !g_sv_scanner_cache.contains(key)) {
+			g_sv_scanner_cache.clear();
+		}
+		auto &entry = g_sv_scanner_cache[key];
+		if (!stamp_matches(entry, mf)) {
+			entry.dev = mf.st_dev();
+			entry.ino = mf.st_ino();
+			entry.size = mf.size();
+			entry.mtime_sec = mf.mtime_sec();
+			entry.mtime_nsec = mf.mtime_nsec();
+			entry.stripped = clean;
+		}
+		entry.module_names = names;
+	}
+	return names;
+}
+
+} // namespace
 
 bool verilog_module_scanner::is_ignored_file(const std::filesystem::path &p)
 {
@@ -182,21 +292,9 @@ std::vector<discovered_module> verilog_module_scanner::discover_modules_in_files
 			continue;
 		}
 
-		std::string clean_content = strip_comments(mf->string_view());
-
-		const char *start = clean_content.data();
-		const char *end = clean_content.data() + clean_content.size();
-
-		while (start < end) {
-			auto match = ctre::search<R"(\bmodule\s+([a-zA-Z_][a-zA-Z_0-9]*)\b)">(start, end);
-			if (!match) {
-				break;
-			}
-			std::string mod_name = match.get<1>().to_string();
-			if (mod_name != "endmodule" && mod_name != "begin" && mod_name != "task" && mod_name != "function") {
-				results.push_back({std::move(mod_name), fpath});
-			}
-			start = match.data() + match.size();
+		auto mod_names = get_cached_module_names(fpath, *mf);
+		for (const auto &mod_name : *mod_names) {
+			results.push_back({mod_name, fpath});
 		}
 	}
 	return results;
@@ -318,7 +416,8 @@ std::vector<std::string> verilog_module_scanner::stage_readmem_files(std::span<c
 		if (!mf) {
 			continue;
 		}
-		std::string clean_content = strip_comments(mf->string_view());
+		auto clean_ptr = get_cached_stripped(fpath, *mf);
+		const std::string &clean_content = *clean_ptr;
 
 		const char *start = clean_content.data();
 		const char *end = clean_content.data() + clean_content.size();
@@ -424,7 +523,8 @@ std::string verilog_module_scanner::extract_dumpfile_path(const std::filesystem:
 	if (!mf) {
 		return "";
 	}
-	std::string clean_content = strip_comments(mf->string_view());
+	auto clean_ptr = get_cached_stripped(testbench_file.string(), *mf);
+	const std::string &clean_content = *clean_ptr;
 
 	auto match = ctre::search<R"re(\$dumpfile\s*\(\s*"([^"]+)"\s*\))re">(clean_content);
 	if (match) {
@@ -617,7 +717,8 @@ std::string verilog_module_scanner::resolve_module_name(std::string_view request
 		if (!mf) {
 			continue;
 		}
-		std::string clean_content = strip_comments(mf->string_view());
+		auto clean_ptr = get_cached_stripped(fpath, *mf);
+		const std::string &clean_content = *clean_ptr;
 
 		const char *start = clean_content.data();
 		const char *end = clean_content.data() + clean_content.size();
@@ -935,14 +1036,14 @@ std::map<std::string, std::map<std::string, std::string>> verilog_module_scanner
 		return {};
 	}
 
-	std::map<std::string, std::string> cleaned_cache;
-	auto get_clean = [&](const std::string &fpath, std::string_view raw_sv) -> std::string_view {
+	std::map<std::string, std::shared_ptr<const std::string>> cleaned_cache;
+	auto get_clean = [&](const std::string &fpath, const mapped_file &mf) -> std::string_view {
 		auto it = cleaned_cache.find(fpath);
 		if (it != cleaned_cache.end()) {
-			return it->second;
+			return *it->second;
 		}
-		auto [ins_it, _] = cleaned_cache.emplace(fpath, strip_comments(raw_sv));
-		return ins_it->second;
+		auto [ins_it, _] = cleaned_cache.emplace(fpath, get_cached_stripped(fpath, mf));
+		return *ins_it->second;
 	};
 
 	struct enum_signal_binding {
@@ -967,7 +1068,7 @@ std::map<std::string, std::map<std::string, std::string>> verilog_module_scanner
 			continue;
 		}
 
-		std::string_view clean = get_clean(fpath, raw_sv);
+		std::string_view clean = get_clean(fpath, *mf);
 		auto mod_spans = find_module_spans(clean);
 		auto enclosing_mod = [&](size_t pos) -> std::string {
 			for (const auto &ms : mod_spans) {
@@ -1061,7 +1162,7 @@ std::map<std::string, std::map<std::string, std::string>> verilog_module_scanner
 				continue;
 			}
 
-			std::string_view clean = get_clean(fpath, raw_sv);
+			std::string_view clean = get_clean(fpath, *mf);
 			auto mod_spans = find_module_spans(clean);
 
 			for (const auto &[tname, val_map] : enum_types) {
@@ -1163,7 +1264,7 @@ std::map<std::string, std::map<std::string, std::string>> verilog_module_scanner
 				continue;
 			}
 
-			std::string_view clean = get_clean(fpath, raw_sv);
+			std::string_view clean = get_clean(fpath, *mf);
 			const char *start = clean.data();
 			const char *end = clean.data() + clean.size();
 
@@ -1362,7 +1463,8 @@ std::vector<discovered_instantiation> verilog_module_scanner::discover_instantia
 	}
 
 	const bool prefer_dut = !include_all_instantiations && is_testbench_file(source_file);
-	std::string clean = strip_comments(raw_sv);
+	auto clean_ptr = get_cached_stripped(source_file.string(), *mf);
+	const std::string &clean = *clean_ptr;
 	auto spans = find_module_spans(clean);
 	if (spans.empty()) {
 		auto hits = extract_instantiated_mods_from_text(clean, known_mods, "", prefer_dut);
@@ -1418,8 +1520,8 @@ std::vector<std::string> verilog_module_scanner::discover_submodule_hierarchy(st
 		if (!mf || !mf->is_open()) {
 			continue;
 		}
-		std::string_view raw_sv = mf->string_view();
-		std::string clean = strip_comments(raw_sv);
+		auto clean_ptr = get_cached_stripped(fpath, *mf);
+		const std::string &clean = *clean_ptr;
 		auto spans = find_module_spans(clean);
 		for (const auto &ms : spans) {
 			std::string_view body = std::string_view(clean).substr(ms.header_end_pos, ms.end_pos - ms.header_end_pos);
@@ -1514,7 +1616,8 @@ std::vector<module_port_info> verilog_module_scanner::extract_module_ports(std::
 			continue;
 		}
 
-		std::string clean = strip_comments(raw_sv);
+		auto clean_ptr = get_cached_stripped(fpath, *mf);
+		const std::string &clean = *clean_ptr;
 		auto toks = tokenize_sv(clean);
 		for (size_t i = 0; i + 1 < toks.size(); ++i) {
 			if (toks[i] != "module") {
@@ -1735,7 +1838,8 @@ std::optional<resolved_vcd_instance> verilog_module_scanner::resolve_vcd_instanc
 		if (!mf || !mf->is_open()) {
 			continue;
 		}
-		std::string clean = strip_comments(mf->string_view());
+		auto clean_ptr = get_cached_stripped(fpath, *mf);
+		const std::string &clean = *clean_ptr;
 		auto spans = find_module_spans(clean);
 		for (const auto &ms : spans) {
 			std::string_view body = std::string_view(clean).substr(ms.header_end_pos, ms.end_pos - ms.header_end_pos);

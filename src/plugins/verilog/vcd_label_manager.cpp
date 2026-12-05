@@ -508,14 +508,22 @@ void vcd_label_manager::reconcile_enum_labels_locked(std::string_view global_key
 	}
 }
 
-void vcd_label_manager::load_sidecar_locked(std::string_view safe_path)
+void vcd_label_manager::load_sidecar_locked(std::string_view safe_path, bool need_enum_labels)
 {
 	// Fast path inside high-frequency read loops (vcd_wave, vcd_search, vcd_compare, sample_wave):
 	// skip repeated canonicalization and whole-repo stat() walks when already preloaded.
-	if (batch_depth_ > 0) {
+	if (batch_depth_ > 0 && !need_enum_labels) {
 		std::string fast_key(safe_path);
 		if (file_loaded_.contains(fast_key)) {
 			return;
+		}
+	} else if (batch_depth_ > 0) {
+		std::string fast_key(safe_path);
+		if (file_loaded_.contains(fast_key)) {
+			std::string gkey = get_global_sidecar_path(fast_key);
+			if (auto_enum_loaded_.contains(gkey)) {
+				return;
+			}
 		}
 	}
 
@@ -616,7 +624,8 @@ void vcd_label_manager::load_sidecar_locked(std::string_view safe_path)
 		return stamps;
 	};
 
-	if (!auto_enum_loaded_[global_key] || !are_rtl_stamps_valid(auto_enum_stamps_[global_key])) {
+	if (need_enum_labels &&
+	    (!auto_enum_loaded_[global_key] || !are_rtl_stamps_valid(auto_enum_stamps_[global_key]))) {
 		auto_enum_loaded_[global_key] = true;
 		std::filesystem::path project_dir = std::filesystem::path(global_key).parent_path();
 		if (project_dir.empty()) {
@@ -714,7 +723,7 @@ bool vcd_label_manager::save_sidecar_locked(std::string_view target_key, std::st
 std::map<std::string, std::map<std::string, std::string>> vcd_label_manager::merged_labels_locked(std::string_view safe_path)
 {
 	std::string p = canonicalize_path_key(safe_path);
-	load_sidecar_locked(p);
+	load_sidecar_locked(p, /*need_enum_labels=*/true);
 	std::string global_key = get_global_sidecar_path(p);
 
 	auto merged = auto_enum_labels_[global_key];
@@ -736,7 +745,7 @@ std::map<std::string, std::map<std::string, std::string>> vcd_label_manager::mer
 std::map<std::string, std::string> vcd_label_manager::merged_qualifiers_locked(std::string_view safe_path)
 {
 	std::string p = canonicalize_path_key(safe_path);
-	load_sidecar_locked(p);
+	load_sidecar_locked(p, /*need_enum_labels=*/false);
 	std::string global_key = get_global_sidecar_path(p);
 
 	auto merged = path_qualifiers_[global_key];
@@ -763,7 +772,7 @@ std::string vcd_label_manager::find_label(
 {
 	std::lock_guard<std::mutex> lock(mutex_);
 	std::string p = canonicalize_path_key(safe_path);
-	load_sidecar_locked(p);
+	load_sidecar_locked(p, /*need_enum_labels=*/true);
 	std::string global_key = get_global_sidecar_path(p);
 	std::string norm_hex = normalize_hex_key(hex_val);
 
@@ -1008,7 +1017,7 @@ std::pair<std::string, bool> vcd_label_manager::find_qualifier(std::string_view 
 		return {"", false};
 	}
 	std::string p = canonicalize_path_key(safe_path);
-	load_sidecar_locked(p);
+	load_sidecar_locked(p, /*need_enum_labels=*/false);
 	std::string global_key = get_global_sidecar_path(p);
 
 	auto parse_expr = [](std::string_view expr) -> std::pair<std::string, bool> {

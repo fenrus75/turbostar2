@@ -1086,11 +1086,15 @@ bool gridcad_scene_exporter::export_module_to_file(const fs::path &project_root,
 		return false;
 	}
 
-	// Build shared label_tables from vcd_labels.json (virtual enums, highest priority)
-	// and auto-discovered SystemVerilog enums.
+	// Build shared label_tables from vcd_labels.json (which already merges auto-discovered
+	// SystemVerilog enums under root_path). Only re-scan enums when scan_root differs from root_path.
 	const std::string vcd_labels_path = (root_path / "vcd_labels.json").string();
 	auto vcd_labels = vcd_label_manager::get_instance().get_labels_for_file(vcd_labels_path);
-	auto enum_labels = verilog_module_scanner::discover_enum_signal_labels(scan_root);
+	std::map<std::string, std::map<std::string, std::string>> enum_labels;
+	std::error_code eq_ec;
+	if (!fs::equivalent(scan_root, root_path, eq_ec) || eq_ec) {
+		enum_labels = verilog_module_scanner::discover_enum_signal_labels(scan_root);
+	}
 	nlohmann::json label_tables = nlohmann::json::object();
 	std::vector<std::pair<std::string, std::string>> ordered_pattern_to_table;
 	std::map<std::string, std::string> map_hash_to_table_id;

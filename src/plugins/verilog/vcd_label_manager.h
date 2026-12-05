@@ -158,7 +158,7 @@ class vcd_label_manager
 	bool label_hint_shown_ = false;
 
 	void load_json_file_locked(std::string_view json_path, std::string_view map_key);
-	void load_sidecar_locked(std::string_view safe_path);
+	void load_sidecar_locked(std::string_view safe_path, bool need_enum_labels = true);
 	static thread_local int batch_depth_;
 	void reconcile_enum_labels_locked(std::string_view global_key, std::string_view target_key);
 	bool save_sidecar_locked(std::string_view target_key, std::string &out_error);
