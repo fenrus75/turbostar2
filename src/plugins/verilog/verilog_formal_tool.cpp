@@ -1527,7 +1527,9 @@ std::string verilog_formal_tool::execute(agentlib::tool_context &ctx)
 	const bool is_cli = ctx.is_cli_mode;
 
 	const bool wants_parallel =
-	    (args_.mode == "mutate" || args_.mode == "gaps" || args_.requested_module.empty());
+	    (args_.mode == "mutate" || args_.mode == "gaps" || args_.mode == "git_equiv" ||
+	     args_.requested_module.empty() || args_.mode == "all" ||
+	     args_.mode == "prove+cover" || args_.mode == "bmc+cover");
 	const auto concurrency_hint = wants_parallel
 	                                  ? agentlib::task_concurrency_hint::dynamic()
 	                                  : agentlib::task_concurrency_hint::sequential();
@@ -1795,13 +1797,16 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 		size_t eq_fail = 0;
 		std::ostringstream details;
 
-		for (size_t mi = 0; mi < equiv_targets.size(); ++mi) {
-			if (handle.is_cancelled()) {
-				break;
-			}
+		struct equiv_mod_outcome {
+			bool passed{false};
+			std::string row_md;
+			std::string detail_md;
+		};
+
+		auto check_one_equiv = [&](size_t mi) -> equiv_mod_outcome {
+			equiv_mod_outcome res;
+			std::error_code lec;
 			const std::string &mod = equiv_targets[mi];
-			handle.set_progress(static_cast<int64_t>(mi), static_cast<int64_t>(equiv_targets.size()),
-			                    std::format("Equivalence check {} vs {}", mod, args_.git_ref));
 
 			auto collect_hier_sources = [](const std::string &target_m,
 			                               const std::vector<std::string> &all_rtl,
@@ -1823,14 +1828,12 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 			std::vector<std::string> gold_sources = collect_hier_sources(mod, gold_rtl_files, gold_discovered);
 
 			if (work_sources.empty()) {
-				eq_fail++;
-				report << std::format("| `{}` | **ERROR** | - | 0.0s | Module not found in working tree |\n", mod);
-				continue;
+				res.row_md = std::format("| `{}` | **ERROR** | - | 0.0s | Module not found in working tree |\n", mod);
+				return res;
 			}
 			if (gold_sources.empty()) {
-				eq_fail++;
-				report << std::format("| `{}` | **ERROR** | - | 0.0s | Module did not exist at `{}` |\n", mod, args_.git_ref);
-				continue;
+				res.row_md = std::format("| `{}` | **ERROR** | - | 0.0s | Module did not exist at `{}` |\n", mod, args_.git_ref);
+				return res;
 			}
 
 			// Pre-flight port signature check (names, directions, bit widths)
@@ -1856,23 +1859,22 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 					}
 				}
 				if (!port_diffs.empty()) {
-					eq_fail++;
 					std::string diff_summary = port_diffs.front();
 					if (port_diffs.size() > 1) {
 						diff_summary += std::format(" (+{} more)", port_diffs.size() - 1);
 					}
-					report << std::format("| `{}` | **PORT MISMATCH** | pre-flight | 0.0s | {} |\n", mod, diff_summary);
-					details << std::format("\n### `{}` — Port Signature Mismatch\n", mod);
+					res.row_md = std::format("| `{}` | **PORT MISMATCH** | pre-flight | 0.0s | {} |\n", mod, diff_summary);
+					res.detail_md += std::format("\n### `{}` — Port Signature Mismatch\n", mod);
 					for (const auto &d : port_diffs) {
-						details << std::format("- {}\n", d);
+						res.detail_md += std::format("- {}\n", d);
 					}
-					continue;
+					return res;
 				}
 			}
 
 			// Stage golden and working-tree files with disjoint prefixes (`gold_*` vs `work_*`) in SBY `[files]`
 			fs::path mod_dir = eq_work / std::format("mod_{}", mod);
-			fs::create_directories(mod_dir, ec);
+			fs::create_directories(mod_dir, lec);
 			fs::path sby_file = mod_dir / "equiv.sby";
 
 			std::vector<std::pair<std::string, std::string>> staged_files;
@@ -1882,20 +1884,20 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 			for (const auto &gf : gold_sources) {
 				std::string sname = std::format("gold_{}_{}", ++g_idx, sanitize_stage_name(fs::path(gf).filename().string()));
 				gold_args += " " + sname;
-				staged_files.emplace_back(sname, fs::weakly_canonical(gf, ec).string());
-				ec.clear();
+				staged_files.emplace_back(sname, fs::weakly_canonical(gf, lec).string());
+				lec.clear();
 			}
 			size_t w_idx = 0;
 			for (const auto &wf : work_sources) {
 				std::string sname = std::format("work_{}_{}", ++w_idx, sanitize_stage_name(fs::path(wf).filename().string()));
 				work_args += " " + sname;
-				staged_files.emplace_back(sname, fs::weakly_canonical(wf, ec).string());
-				ec.clear();
+				staged_files.emplace_back(sname, fs::weakly_canonical(wf, lec).string());
+				lec.clear();
 			}
 
 			// Stage any $readmemh/$readmemb data files referenced by working-tree or golden sources
 			fs::path readmem_dir = mod_dir / "readmem";
-			fs::create_directories(readmem_dir, ec);
+			fs::create_directories(readmem_dir, lec);
 			verilog::verilog_module_scanner::stage_readmem_files(gold_sources, readmem_dir, gold_tree.string());
 			verilog::verilog_module_scanner::stage_readmem_files(work_sources, readmem_dir, project_root);
 
@@ -1952,14 +1954,14 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 				for (const auto &[sname, src_path] : staged_files) {
 					sf << std::format("{} {}\n", sname, src_path);
 				}
-				for (const auto &entry : fs::recursive_directory_iterator(readmem_dir, ec)) {
-					if (entry.is_regular_file(ec)) {
-						fs::path rrel = fs::relative(entry.path(), readmem_dir, ec);
-						if (!ec && !rrel.empty()) {
+				for (const auto &entry : fs::recursive_directory_iterator(readmem_dir, lec)) {
+					if (entry.is_regular_file(lec)) {
+						fs::path rrel = fs::relative(entry.path(), readmem_dir, lec);
+						if (!lec && !rrel.empty()) {
 							sf << std::format("{} {}\n", rrel.generic_string(), entry.path().string());
 						}
 					}
-					ec.clear();
+					lec.clear();
 				}
 			}
 
@@ -2018,41 +2020,38 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 			}
 
 			if (done_pass) {
-				eq_pass++;
-				report << std::format("| `{}` | **EQUIVALENT** | Unbounded (`prove`) | {:.2f}s | Bit-exact match for all cycles |\n",
-				                      mod, elapsed);
+				res.passed = true;
+				res.row_md = std::format("| `{}` | **EQUIVALENT** | Unbounded (`prove`) | {:.2f}s | Bit-exact match for all cycles |\n",
+				                         mod, elapsed);
 			} else if (basecase_passed && !basecase_failed) {
-				eq_pass++;
-				report << std::format("| `{}` | **EQUIVALENT (BMC)** | Bounded ({} cycles) | {:.2f}s | Basecase passed; k-induction inconclusive (internal state encoding differs) |\n",
-				                      mod, args_.depth, elapsed);
+				res.passed = true;
+				res.row_md = std::format("| `{}` | **EQUIVALENT (BMC)** | Bounded ({} cycles) | {:.2f}s | Basecase passed; k-induction inconclusive (internal state encoding differs) |\n",
+				                         mod, args_.depth, elapsed);
 			} else if (basecase_failed) {
-				eq_fail++;
 				std::string cex_note = "Counterexample found";
 				fs::path src_vcd = mod_dir / "equiv_bmc" / "engine_0" / "trace.vcd";
-				if (!fs::is_regular_file(src_vcd, ec)) {
+				if (!fs::is_regular_file(src_vcd, lec)) {
 					src_vcd = mod_dir / "equiv" / "engine_0" / "trace.vcd";
 				}
-				ec.clear();
-				if (fs::is_regular_file(src_vcd, ec)) {
+				lec.clear();
+				if (fs::is_regular_file(src_vcd, lec)) {
 					std::string rel_vcd = std::format("wave/formal_{}_git_equiv_cex.vcd", mod);
 					std::string safe_vcd, vcd_err;
 					if (ctx.fs_security.validate_access(rel_vcd, agentlib::access_type::write, safe_vcd, vcd_err)) {
-						fs::create_directories(fs::path(safe_vcd).parent_path(), ec);
-						fs::copy_file(src_vcd, safe_vcd, fs::copy_options::overwrite_existing, ec);
-						if (!ec) {
+						fs::create_directories(fs::path(safe_vcd).parent_path(), lec);
+						fs::copy_file(src_vcd, safe_vcd, fs::copy_options::overwrite_existing, lec);
+						if (!lec) {
 							cex_note = std::format("Diverged — CEX saved to `{}`", rel_vcd);
-							details << std::format("\n### `{}` — Equivalence Counterexample\n"
-							                       "- Counterexample VCD: `{}` (signals prefixed `gold_` vs `gate_`, `trigger` marks first diverging cycle)\n",
-							                       mod, rel_vcd);
+							res.detail_md += std::format("\n### `{}` — Equivalence Counterexample\n"
+							                             "- Counterexample VCD: `{}` (signals prefixed `gold_` vs `gate_`, `trigger` marks first diverging cycle)\n",
+							                             mod, rel_vcd);
 						}
 					}
 				}
-				report << std::format("| `{}` | **DIVERGED** | Basecase BMC | {:.2f}s | {} |\n", mod, elapsed, cex_note);
+				res.row_md = std::format("| `{}` | **DIVERGED** | Basecase BMC | {:.2f}s | {} |\n", mod, elapsed, cex_note);
 			} else if (timed_out) {
-				eq_fail++;
-				report << std::format("| `{}` | **TIMEOUT** | `prove` | {:.2f}s | Timed out after {}s |\n", mod, elapsed, args_.timeout_sec);
+				res.row_md = std::format("| `{}` | **TIMEOUT** | `prove` | {:.2f}s | Timed out after {}s |\n", mod, elapsed, args_.timeout_sec);
 			} else {
-				eq_fail++;
 				std::string err_snippet;
 				std::istringstream eiss(sby_out);
 				std::string eline;
@@ -2063,8 +2062,73 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 					}
 				}
 				if (err_snippet.empty()) err_snippet = "SBY/Yosys error";
-				report << std::format("| `{}` | **ERROR** | `prove` | {:.2f}s | `{}` |\n", mod, elapsed, err_snippet);
+				res.row_md = std::format("| `{}` | **ERROR** | `prove` | {:.2f}s | `{}` |\n", mod, elapsed, err_snippet);
 			}
+			return res;
+		};
+
+		std::vector<std::optional<equiv_mod_outcome>> eq_results(equiv_targets.size());
+		const size_t eq_workers = std::min(
+		    equiv_targets.size(),
+		    std::max<size_t>(1, agentlib::background_task_manager::get_instance().worker_slot_budget()));
+
+		if (eq_workers <= 1) {
+			for (size_t mi = 0; mi < equiv_targets.size() && !handle.is_cancelled(); ++mi) {
+				handle.set_progress(static_cast<int64_t>(mi), static_cast<int64_t>(equiv_targets.size()),
+				                    std::format("Equivalence check {} vs {}", equiv_targets[mi], args_.git_ref));
+				auto slot = agentlib::background_task_manager::get_instance().acquire_worker_slot(handle);
+				if (!slot.acquired()) {
+					break;
+				}
+				eq_results[mi] = check_one_equiv(mi);
+				handle.set_progress(static_cast<int64_t>(mi + 1), static_cast<int64_t>(equiv_targets.size()),
+				                    std::format("Completed {} vs {}", equiv_targets[mi], args_.git_ref));
+			}
+		} else {
+			std::atomic<size_t> next_eq{0};
+			std::atomic<size_t> done_eq{0};
+			handle.set_progress(0, static_cast<int64_t>(equiv_targets.size()),
+			                    std::format("Equivalence checking {} modules ({} workers)", equiv_targets.size(), eq_workers));
+			std::vector<std::thread> pool;
+			pool.reserve(eq_workers);
+			for (size_t w = 0; w < eq_workers; ++w) {
+				pool.emplace_back([&]() {
+					while (!handle.is_cancelled()) {
+						size_t mi = next_eq.fetch_add(1);
+						if (mi >= equiv_targets.size()) {
+							break;
+						}
+						{
+							auto slot = agentlib::background_task_manager::get_instance().acquire_worker_slot(handle);
+							if (!slot.acquired()) {
+								break;
+							}
+							eq_results[mi] = check_one_equiv(mi);
+						}
+						size_t done = done_eq.fetch_add(1) + 1;
+						handle.set_progress(static_cast<int64_t>(done), static_cast<int64_t>(equiv_targets.size()),
+						                    std::format("Completed {} ({}/{})", equiv_targets[mi], done, equiv_targets.size()));
+					}
+				});
+			}
+			for (auto &th : pool) {
+				if (th.joinable()) {
+					th.join();
+				}
+			}
+		}
+
+		for (const auto &opt_res : eq_results) {
+			if (!opt_res.has_value()) {
+				continue;
+			}
+			if (opt_res->passed) {
+				eq_pass++;
+			} else {
+				eq_fail++;
+			}
+			report << opt_res->row_md;
+			details << opt_res->detail_md;
 		}
 
 		report << details.str();
@@ -2569,16 +2633,57 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 			}
 		}
 
-		// 5. Execute sby
-		std::string cmd = std::format(
-			"cd {} && PATH={} {} -f {} 2>&1",
-			fs_utils::escape_shell_arg(mod_work.string()),
-			fs_utils::escape_shell_arg(path_prefix),
-			fs_utils::escape_shell_arg(sby_bin),
-			fs_utils::escape_shell_arg(sby_file.filename().string())
-		);
+		// 5. Execute sby (run multiple tasks such as bmc/prove + cover concurrently since each
+		//    named task writes into its own disjoint <mod>_<task>/ directory inside mod_work)
 		auto t_start = std::chrono::steady_clock::now();
-		std::string sby_out = fs_utils::execute_command_sync(cmd, mod_timeout, [&handle]() { return handle.is_cancelled(); });
+		std::string sby_out;
+		if (task_list.size() <= 1) {
+			std::string cmd = std::format(
+				"cd {} && PATH={} {} -f {} 2>&1",
+				fs_utils::escape_shell_arg(mod_work.string()),
+				fs_utils::escape_shell_arg(path_prefix),
+				fs_utils::escape_shell_arg(sby_bin),
+				fs_utils::escape_shell_arg(sby_file.filename().string())
+			);
+			sby_out = fs_utils::execute_command_sync(cmd, mod_timeout, [&handle]() { return handle.is_cancelled(); });
+		} else {
+			std::vector<std::string> task_outs(task_list.size());
+			auto run_one_task = [&](size_t ti) {
+				std::string cmd = std::format(
+					"cd {} && PATH={} {} -f {} {} 2>&1",
+					fs_utils::escape_shell_arg(mod_work.string()),
+					fs_utils::escape_shell_arg(path_prefix),
+					fs_utils::escape_shell_arg(sby_bin),
+					fs_utils::escape_shell_arg(sby_file.filename().string()),
+					fs_utils::escape_shell_arg(task_list[ti])
+				);
+				task_outs[ti] = fs_utils::execute_command_sync(cmd, mod_timeout, [&handle]() { return handle.is_cancelled(); });
+			};
+			std::vector<std::thread> task_threads;
+			task_threads.reserve(task_list.size() - 1);
+			for (size_t ti = 1; ti < task_list.size(); ++ti) {
+				task_threads.emplace_back([&, ti]() {
+					auto extra_slot = agentlib::background_task_manager::get_instance().acquire_worker_slot(handle);
+					if (!extra_slot.acquired()) {
+						return;
+					}
+					run_one_task(ti);
+				});
+			}
+			// Reuse caller's existing worker slot for task 0
+			run_one_task(0);
+			for (auto &th : task_threads) {
+				if (th.joinable()) {
+					th.join();
+				}
+			}
+			for (const auto &tout : task_outs) {
+				sby_out += tout;
+				if (!tout.empty() && tout.back() != '\n') {
+					sby_out += '\n';
+				}
+			}
+		}
 		auto t_end = std::chrono::steady_clock::now();
 		mout.elapsed_sec = std::chrono::duration<double>(t_end - t_start).count();
 		mout.timed_out = (sby_out.find("Command timed out") != std::string::npos) ||
