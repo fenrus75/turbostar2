@@ -163,8 +163,10 @@ class background_task_manager
 	bool task_exists(std::string_view task_id) const;
 
 	// Markdown formatters for manage_task and system://tasks/index.md
-	std::string format_tasks_table(bool include_completed = true) const;
-	std::string format_index_markdown() const;
+	// When include_completed is true and max_completed > 0, caps completed history rows to the
+	// most recent `max_completed` tasks (always keeping all active tasks) to avoid token bloat.
+	std::string format_tasks_table(bool include_completed = true, size_t max_completed = 10) const;
+	std::string format_index_markdown(size_t max_completed = 10) const;
 
 	// Cleanly cancel and join all active worker threads (called on process shutdown).
 	void shutdown();

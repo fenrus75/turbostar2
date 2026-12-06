@@ -34,6 +34,7 @@ struct background_task_entry {
 	size_t allocated_workers{1};
 	bool early_start{false};
 	bool was_backgrounded{false};
+	bool result_delivered{false};
 	std::atomic<bool> cancel_requested{false};
 	/*
 	 * entry_mutex protects progress fields and cancel_cb when updated from worker threads
@@ -461,6 +462,7 @@ task_run_result background_task_manager::run_with_wait(std::string_view prefix,
 
 	if (entry->status != background_task_status::queued &&
 	    entry->status != background_task_status::running) {
+		entry->result_delivered = true;
 		res.completed = true;
 		res.succeeded = (entry->status == background_task_status::completed);
 		res.output = entry->result_output;
@@ -511,6 +513,10 @@ std::optional<background_task_info> background_task_manager::wait_for_task(std::
 		});
 	}
 	auto info = snapshot_locked(*entry, std::chrono::steady_clock::now());
+	if (entry->status != background_task_status::queued &&
+	    entry->status != background_task_status::running) {
+		entry->result_delivered = true;
+	}
 	if (out_result &&
 	    (entry->status == background_task_status::completed || entry->status == background_task_status::failed)) {
 		*out_result = entry->result_output;
@@ -522,6 +528,27 @@ std::optional<background_task_info> background_task_manager::wait_for_any_task(i
                                                                                std::string *out_result)
 {
 	std::unique_lock<std::mutex> ul(mutex_);
+
+	// 1. Drain any backgrounded task that already finished before wait_any was called
+	//    so fast siblings (1-4s) return immediately instead of blocking on a 90s sibling.
+	for (const auto &tid : task_order_) {
+		auto it = tasks_.find(tid);
+		if (it != tasks_.end() && it->second &&
+		    it->second->was_backgrounded && !it->second->result_delivered &&
+		    it->second->status != background_task_status::queued &&
+		    it->second->status != background_task_status::running) {
+			auto finished = it->second;
+			finished->result_delivered = true;
+			auto info = snapshot_locked(*finished, std::chrono::steady_clock::now());
+			if (out_result &&
+			    (finished->status == background_task_status::completed ||
+			     finished->status == background_task_status::failed)) {
+				*out_result = finished->result_output;
+			}
+			return info;
+		}
+	}
+
 	std::vector<std::shared_ptr<background_task_entry>> active_entries;
 	for (const auto &tid : task_order_) {
 		auto it = tasks_.find(tid);
@@ -556,6 +583,7 @@ std::optional<background_task_info> background_task_manager::wait_for_any_task(i
 	if (!finished) {
 		return std::nullopt;
 	}
+	finished->result_delivered = true;
 	auto info = snapshot_locked(*finished, std::chrono::steady_clock::now());
 	if (out_result &&
 	    (finished->status == background_task_status::completed || finished->status == background_task_status::failed)) {
@@ -745,23 +773,34 @@ std::string background_task_manager::read_task_output(std::string_view task_id) 
 	return std::format("(Task `{}` completed with no output.)\n", task_id);
 }
 
-std::string background_task_manager::format_tasks_table(bool include_completed) const
+std::string background_task_manager::format_tasks_table(bool include_completed, size_t max_completed) const
 {
 	auto items = list_tasks();
-	std::vector<background_task_info> filtered;
+	std::vector<background_task_info> active_items;
+	std::vector<background_task_info> completed_items;
 	for (const auto &it : items) {
 		bool is_active = (it.status == background_task_status::queued || it.status == background_task_status::running);
-		if (include_completed || is_active) {
-			filtered.push_back(it);
+		if (is_active) {
+			active_items.push_back(it);
+		} else if (include_completed) {
+			completed_items.push_back(it);
 		}
 	}
-	if (filtered.empty()) {
+
+	size_t omitted_completed = 0;
+	if (include_completed && max_completed > 0 && completed_items.size() > max_completed) {
+		omitted_completed = completed_items.size() - max_completed;
+		completed_items.erase(completed_items.begin(),
+		                      completed_items.begin() + static_cast<std::ptrdiff_t>(omitted_completed));
+	}
+
+	if (active_items.empty() && completed_items.empty()) {
 		return "";
 	}
 	std::ostringstream ss;
 	ss << "| Task ID | Tool | Target | Status | Progress | Elapsed | Output URI |\n";
 	ss << "|---------|------|--------|--------|----------|---------|------------|\n";
-	for (const auto &it : filtered) {
+	auto emit_row = [&](const background_task_info &it) {
 		std::string prog = format_progress(it.progress_current, it.progress_total, it.progress_label);
 		if (it.status == background_task_status::queued && prog == "-") {
 			prog = std::format("queued (delay {}s)", it.start_delay_sec);
@@ -774,13 +813,23 @@ std::string background_task_manager::format_tasks_table(bool include_completed) 
 		                  prog,
 		                  it.elapsed_sec,
 		                  it.result_vfs_uri);
+	};
+	for (const auto &it : active_items) {
+		emit_row(it);
+	}
+	for (const auto &it : completed_items) {
+		emit_row(it);
+	}
+	if (omitted_completed > 0) {
+		ss << std::format("\n*... and {} earlier completed task(s) omitted (read individual outputs via their `system://tasks/<id>.md` URIs).*\n",
+		                  omitted_completed);
 	}
 	return ss.str();
 }
 
-std::string background_task_manager::format_index_markdown() const
+std::string background_task_manager::format_index_markdown(size_t max_completed) const
 {
-	std::string tbl = format_tasks_table(/*include_completed=*/true);
+	std::string tbl = format_tasks_table(/*include_completed=*/true, max_completed);
 	if (tbl.empty()) {
 		return "# Background Tasks\n\n*No background tasks recorded in this session.*\n";
 	}

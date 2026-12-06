@@ -364,6 +364,79 @@ static void test_wait_any_via_manage_task()
 	mgr.clear_for_test();
 }
 
+static void test_wait_any_drains_already_completed_and_caps_table()
+{
+	auto &mgr = agentlib::background_task_manager::get_instance();
+	mgr.clear_for_test();
+	mgr.set_soft_concurrency_limit_for_test(4);
+
+	agentlib::tool_context ctx;
+	std::atomic<bool> slow_release{false};
+	std::atomic<bool> fast_done_flag{false};
+
+	auto slow = mgr.run_with_wait(
+	    "pnr", "verilog_pnr_timing", "slow_pnr", 0, false, ctx,
+	    [&](agentlib::background_task_handle &h, std::string &out, std::string &sum) {
+		    while (!slow_release.load(std::memory_order_acquire) && !h.is_cancelled()) {
+			    std::this_thread::sleep_for(10ms);
+		    }
+		    out = "pnr_done";
+		    sum = "ok";
+		    return true;
+	    });
+	auto fast = mgr.run_with_wait(
+	    "vlint", "verilog_compile", "fast_done_before_wait", 0, false, ctx,
+	    [&](agentlib::background_task_handle &, std::string &out, std::string &sum) {
+		    out = "fast_already_finished";
+		    sum = "ok";
+		    fast_done_flag.store(true, std::memory_order_release);
+		    return true;
+	    });
+
+	// Wait until fast is guaranteed completed BEFORE calling wait_any
+	for (int i = 0; i < 200 && !fast_done_flag.load(std::memory_order_acquire); ++i) {
+		std::this_thread::sleep_for(5ms);
+	}
+	std::this_thread::sleep_for(20ms);
+
+	// wait_any must immediately drain the already-completed fast task instead of blocking on slow
+	std::string res_out;
+	auto t0 = std::chrono::steady_clock::now();
+	auto got = mgr.wait_for_any_task(5, &res_out);
+	auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+	                      std::chrono::steady_clock::now() - t0)
+	                      .count();
+	assert(got.has_value());
+	assert(got->task_id == fast.task_id);
+	assert(res_out == "fast_already_finished");
+	assert(elapsed_ms < 1000);
+
+	// Second wait_any with wait_sec=0 must NOT re-deliver the already-drained fast task
+	auto got2 = mgr.wait_for_any_task(0, &res_out);
+	assert(!got2.has_value());
+
+	slow_release.store(true, std::memory_order_release);
+	assert(mgr.wait_for_task(slow.task_id, 5).has_value());
+
+	// Launch 15 fast completed tasks and verify default table caps completed history at 10
+	for (int i = 0; i < 15; ++i) {
+		auto r = mgr.run_with_wait(
+		    "sim", "verilog_simulate", std::format("tb_{}", i), 5, false, ctx,
+		    [](agentlib::background_task_handle &, std::string &out, std::string &sum) {
+			    out = "ok";
+			    sum = "ok";
+			    return true;
+		    });
+		assert(r.completed);
+	}
+	std::string idx = mgr.format_index_markdown();
+	assert(idx.find("earlier completed task(s) omitted") != std::string::npos);
+	assert(idx.find("tb_14") != std::string::npos);
+	assert(idx.find("tb_0") == std::string::npos);
+
+	mgr.clear_for_test();
+}
+
 int main()
 {
 	test_watchdog::setup_watchdog(30);
@@ -376,6 +449,7 @@ int main()
 	test_cli_inline_progress_callback();
 	test_weighted_parallel_slot_budget();
 	test_wait_any_via_manage_task();
+	test_wait_any_drains_already_completed_and_caps_table();
 
 	std::cout << "PASS: test_background_task_manager\n";
 	return 0;
