@@ -72,6 +72,7 @@ struct sby_module_outcome {
 };
 
 std::atomic<bool> g_depth_pragma_hint_shown{false};
+std::atomic<bool> g_timeout_pragma_hint_shown{false};
 
 std::string trim_line_snippet(std::string_view sv)
 {
@@ -1425,9 +1426,23 @@ std::string verilog_formal_tool::maybe_format_depth_pragma_hint(int explicit_dep
 	                   explicit_depth, formal_file_rel);
 }
 
+std::string verilog_formal_tool::maybe_format_timeout_pragma_hint(int current_timeout_sec, std::string_view formal_file_rel)
+{
+	if (formal_file_rel.empty() || current_timeout_sec >= 3600) {
+		return "";
+	}
+	if (g_timeout_pragma_hint_shown.exchange(true, std::memory_order_acq_rel)) {
+		return "";
+	}
+	const int suggested = std::min(3600, std::max(current_timeout_sec * 2, 1200));
+	return std::format("\n> [!TIP] Put `// formal: timeout={}` (up to `3600`s) at the top of `{}` to extend the per-module timeout persistently across `verilog_formal` runs.\n",
+	                   suggested, formal_file_rel);
+}
+
 void verilog_formal_tool::reset_session_hints_for_test() noexcept
 {
 	g_depth_pragma_hint_shown.store(false, std::memory_order_release);
+	g_timeout_pragma_hint_shown.store(false, std::memory_order_release);
 }
 
 verilog_formal_tool::verilog_formal_tool(verilog_formal_args args)
@@ -3156,6 +3171,23 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 				}
 				break;
 			}
+		}
+	}
+
+	for (const auto &mo : outcomes) {
+		bool had_timeout = mo.timed_out;
+		for (const auto &t : mo.tasks) {
+			if (t.status == "TIMEOUT") {
+				had_timeout = true;
+				break;
+			}
+		}
+		if (had_timeout && !mo.formal_files_rel.empty()) {
+			std::string thint = maybe_format_timeout_pragma_hint(args_.timeout_sec, mo.formal_files_rel.front());
+			if (!thint.empty()) {
+				report << thint;
+			}
+			break;
 		}
 	}
 

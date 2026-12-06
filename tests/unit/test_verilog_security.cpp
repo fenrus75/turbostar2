@@ -956,6 +956,15 @@ void test_formal_parallel_workdir_and_task_locks(const fs::path &tmp_dir)
 		t_overlap.join();
 	}
 	assert(second_entered.load());
+
+	// 4. One-shot timeout pragma hint fires once per session and suppresses repeats.
+	tools::verilog_formal_tool::reset_session_hints_for_test();
+	std::string h1 = tools::verilog_formal_tool::maybe_format_timeout_pragma_hint(600, "formal/cpu_mmu_props.sv");
+	assert(h1.find("// formal: timeout=1200") != std::string::npos);
+	assert(h1.find("formal/cpu_mmu_props.sv") != std::string::npos);
+	std::string h2 = tools::verilog_formal_tool::maybe_format_timeout_pragma_hint(600, "formal/cpu_mmu_props.sv");
+	assert(h2.empty());
+	tools::verilog_formal_tool::reset_session_hints_for_test();
 }
 
 } // namespace

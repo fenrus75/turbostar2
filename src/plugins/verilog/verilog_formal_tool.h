@@ -83,6 +83,8 @@ class verilog_formal_tool : public agentlib::llm_tool_action
 
 	// One-shot per-session hint suggesting `// formal: depth=N` when the caller explicitly passes a non-default depth.
 	static std::string maybe_format_depth_pragma_hint(int explicit_depth, std::string_view formal_file_rel);
+	// One-shot per-session hint suggesting `// formal: timeout=N` when a formal task times out.
+	static std::string maybe_format_timeout_pragma_hint(int current_timeout_sec, std::string_view formal_file_rel);
 	static void reset_session_hints_for_test() noexcept;
 
 	// Static audit: returns declared output/inout ports of module_name that are not referenced
