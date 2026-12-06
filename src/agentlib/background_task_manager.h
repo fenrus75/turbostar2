@@ -59,7 +59,8 @@ struct background_task_entry;
 // for synchronous CLI/test invocations.
 enum class task_parallelism {
 	sequential, // Uses 1 worker slot
-	parallel    // Elastic: claims available slots up to max_needed (0 = unbounded)
+	parallel,   // Elastic static reservation: claims available slots up to max_needed (0 = unbounded)
+	dynamic     // Dynamic pool: reserves 1 task slot and borrows/returns CPU slots via acquire_worker_slot()
 };
 
 struct task_concurrency_hint {
@@ -73,6 +74,10 @@ struct task_concurrency_hint {
 	static constexpr task_concurrency_hint parallel(size_t max_needed = 0) noexcept
 	{
 		return {task_parallelism::parallel, max_needed};
+	}
+	static constexpr task_concurrency_hint dynamic() noexcept
+	{
+		return {task_parallelism::dynamic, 1};
 	}
 };
 
@@ -115,6 +120,34 @@ class background_task_manager
 
 	static std::string_view status_to_string(background_task_status st) noexcept;
 	static std::string format_progress(int64_t current, int64_t total, std::string_view label);
+
+	// RAII guard representing one dynamically borrowed CPU worker slot from the global pool.
+	// Released automatically on destruction so concurrent parallel tasks dynamically share
+	// all host cores and expand immediately when a sibling task finishes.
+	class scoped_worker_slot
+	{
+	      public:
+		scoped_worker_slot() = default;
+		scoped_worker_slot(background_task_manager &mgr, const background_task_handle &handle);
+		~scoped_worker_slot();
+
+		scoped_worker_slot(const scoped_worker_slot &) = delete;
+		scoped_worker_slot &operator=(const scoped_worker_slot &) = delete;
+		scoped_worker_slot(scoped_worker_slot &&other) noexcept;
+		scoped_worker_slot &operator=(scoped_worker_slot &&other) noexcept;
+
+		[[nodiscard]] bool acquired() const noexcept { return acquired_; }
+
+	      private:
+		background_task_manager *mgr_{nullptr};
+		bool acquired_{false};
+	};
+
+	// Current dynamic worker-slot budget (test override when set, else detect_soft_concurrency_limit()).
+	size_t worker_slot_budget() const;
+
+	// Acquire one dynamic worker slot from the process-wide pool (wakes promptly on cancellation/shutdown).
+	[[nodiscard]] scoped_worker_slot acquire_worker_slot(const background_task_handle &handle);
 
 	// Execute work with a bounded synchronous wait.
 	// - wait_sec < 0: run inline synchronously (CLI mode, zero thread overhead).
@@ -208,6 +241,18 @@ class background_task_manager
 	bool shutdown_requested_{false};
 	size_t test_soft_limit_{0};
 	int pacing_step_ms_{2000};
+
+	/*
+	 * worker_slots_mutex_ protects active_worker_slots_ and is paired with worker_slots_cv_
+	 * for the process-wide dynamic CPU worker-slot pool (scoped_worker_slot).
+	 * Locking Rules:
+	 * - Independent of mutex_ (never held while acquiring mutex_).
+	 * - Released before running any user/subprocess work; held only to increment/decrement
+	 *   active_worker_slots_ and wait on worker_slots_cv_.
+	 */
+	mutable std::mutex worker_slots_mutex_;
+	std::condition_variable worker_slots_cv_;
+	size_t active_worker_slots_{0};
 };
 
 } // namespace agentlib

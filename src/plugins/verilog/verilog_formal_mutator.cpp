@@ -40,23 +40,27 @@ struct scoped_temp_dir {
 	}
 };
 
-// RAII guard for a shared worker-slot semaphore across concurrent run_module() calls.
-// Polls try_acquire_for() so cooperative cancellation wakes promptly without ever blocking forever.
+// RAII guard for a worker slot — uses the per-call semaphore if provided, otherwise borrows
+// dynamically from background_task_manager's process-wide worker-slot pool so concurrent
+// background tasks share all host cores and expand immediately when a sibling finishes.
 struct scoped_worker_slot {
 	std::counting_semaphore<> *sem{nullptr};
+	agentlib::background_task_manager::scoped_worker_slot global_slot;
 	bool acquired{false};
 
 	scoped_worker_slot(std::counting_semaphore<> *s, agentlib::background_task_handle &handle) : sem(s)
 	{
-		if (!sem) {
+		if (sem) {
+			while (!handle.is_cancelled()) {
+				if (sem->try_acquire_for(std::chrono::milliseconds(50))) {
+					acquired = true;
+					return;
+				}
+			}
 			return;
 		}
-		while (!handle.is_cancelled()) {
-			if (sem->try_acquire_for(std::chrono::milliseconds(50))) {
-				acquired = true;
-				return;
-			}
-		}
+		global_slot = agentlib::background_task_manager::get_instance().acquire_worker_slot(handle);
+		acquired = global_slot.acquired();
 	}
 
 	~scoped_worker_slot()
@@ -877,7 +881,8 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 	const size_t sim_budget = std::max<size_t>(
 	    1, (cfg.max_inner_workers > 0)
 	           ? static_cast<size_t>(cfg.max_inner_workers)
-	           : static_cast<size_t>(handle.allocated_workers()));
+	           : std::max<size_t>(static_cast<size_t>(handle.allocated_workers()),
+	                              agentlib::background_task_manager::get_instance().worker_slot_budget()));
 
 	std::mutex outcome_mu;
 	std::map<std::string, int> run_tb_catches;
@@ -2118,9 +2123,12 @@ module_mutation_report verilog_formal_mutator::run_module(const mutation_run_con
 	fs::create_directories(work_guard.path, ec);
 
 	std::string path_prefix = build_path_prefix(cfg);
+	const size_t dynamic_budget = std::max<size_t>(
+	    1, std::max<size_t>(static_cast<size_t>(handle.allocated_workers()),
+	                        agentlib::background_task_manager::get_instance().worker_slot_budget()));
 	const size_t workers = (cfg.max_inner_workers > 0)
 	                           ? static_cast<size_t>(cfg.max_inner_workers)
-	                           : std::max<size_t>(1, static_cast<size_t>(handle.allocated_workers()));
+	                           : dynamic_budget;
 
 	// Resolve adaptive mutation budget from cached per-module timing (or cold-start pilot batch)
 	mutation_run_config effective_cfg = cfg;
@@ -2362,7 +2370,9 @@ std::vector<module_mutation_report> verilog_formal_mutator::run_modules(
 		return reports;
 	}
 
-	const size_t total_workers = std::max<size_t>(1, static_cast<size_t>(handle.allocated_workers()));
+	const size_t total_workers = std::max<size_t>(
+	    1, std::max<size_t>(static_cast<size_t>(handle.allocated_workers()),
+	                        agentlib::background_task_manager::get_instance().worker_slot_budget()));
 	if (total_workers <= 1) {
 		reports.reserve(configs.size());
 		for (size_t i = 0; i < configs.size() && !handle.is_cancelled(); ++i) {
@@ -2374,11 +2384,9 @@ std::vector<module_mutation_report> verilog_formal_mutator::run_modules(
 		return reports;
 	}
 
-	// Run multiple module pipelines concurrently while capping total active heavy subprocesses
-	// (`yosys`, `sby`, `verilator`, sim runs) to `total_workers` via a shared counting_semaphore.
-	// This avoids nested oversubscription while letting other modules immediately use cores left
-	// idle during serial elaboration, Verilator compilation, or tail stragglers.
-	std::counting_semaphore<> shared_slots(static_cast<std::ptrdiff_t>(total_workers));
+	// Run multiple module pipelines concurrently; all workers dynamically share
+	// background_task_manager's process-wide worker-slot pool (capped at `total_workers`)
+	// so concurrent tasks never oversubscribe and immediately expand into freed cores.
 	const size_t n_mod_threads = std::min(configs.size(), total_workers);
 	const size_t inner_cap = std::min<size_t>(
 	    total_workers,
@@ -2401,7 +2409,7 @@ std::vector<module_mutation_report> verilog_formal_mutator::run_modules(
 					break;
 				}
 				mutation_run_config mcfg = configs[mi];
-				mcfg.shared_worker_slots = &shared_slots;
+				mcfg.shared_worker_slots = nullptr; // Use process-wide dynamic worker-slot pool
 				mcfg.max_inner_workers = static_cast<int>(inner_cap);
 				mcfg.quiet_progress = true;
 				slot_reports[mi] = run_module(mcfg, handle);

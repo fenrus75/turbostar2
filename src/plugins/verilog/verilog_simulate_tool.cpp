@@ -1128,7 +1128,9 @@ std::string verilog_simulate_tool::execute(agentlib::tool_context &ctx)
 			out_result = worker_tool.execute_with_handle(worker_ctx, handle, ok, out_summary);
 			return ok;
 		},
-		agentlib::task_concurrency_hint::parallel(args_.requested_testbench.empty() ? 0 : 1));
+		args_.requested_testbench.empty()
+		    ? agentlib::task_concurrency_hint::dynamic()
+		    : agentlib::task_concurrency_hint::sequential());
 
 	if (!run_res.completed) {
 		set_success(ctx, std::format("Background task {}", run_res.task_id));
@@ -1575,10 +1577,10 @@ std::string verilog_simulate_tool::execute_with_handle(agentlib::tool_context &c
 		effective_formal_files.clear(); // Formal bind files probe internal RTL signals
 	}
 
-	// Phase 1: Compile all planned testbenches in parallel within our allocated worker budget
-	size_t total_cores = handle.allocated_workers();
+	// Phase 1: Compile all planned testbenches in parallel sharing the global dynamic worker-slot pool
+	size_t total_cores = std::max<size_t>(1, agentlib::background_task_manager::get_instance().worker_slot_budget());
 	size_t num_workers = std::min(plans.size(), total_cores);
-	size_t build_jobs = std::max<size_t>(1, total_cores / std::max<size_t>(1, num_workers));
+	size_t build_jobs = std::clamp<size_t>(total_cores / std::max<size_t>(1, num_workers), 1, 4);
 
 	std::vector<tb_compile_result> compiled_plans(plans.size());
 	const std::string single_override_top = (plans.size() == 1) ? override_top_mod : std::string{};
@@ -1590,6 +1592,8 @@ std::string verilog_simulate_tool::execute_with_handle(agentlib::tool_context &c
 			if (handle.is_cancelled()) break;
 			handle.set_progress(static_cast<int64_t>(i), static_cast<int64_t>(plans.size()),
 			                    std::format("Compiling {}", plans[i].display_tb));
+			auto slot = agentlib::background_task_manager::get_instance().acquire_worker_slot(handle);
+			if (!slot.acquired()) break;
 			compiled_plans[i] = compile_single_testbench(
 				root_path, project_root, effective_rtl_files, effective_formal_files, plans[i], single_override_top, i, build_jobs, instrument_verilator, gate_art.always_include_files,
 				[&handle]() { return handle.is_cancelled(); });
@@ -1607,9 +1611,15 @@ std::string verilog_simulate_tool::execute_with_handle(agentlib::tool_context &c
 					if (idx >= plans.size()) {
 						break;
 					}
-					compiled_plans[idx] = compile_single_testbench(
-						root_path, project_root, effective_rtl_files, effective_formal_files, plans[idx], single_override_top, idx, build_jobs, instrument_verilator, gate_art.always_include_files,
-						[&handle]() { return handle.is_cancelled(); });
+					{
+						auto slot = agentlib::background_task_manager::get_instance().acquire_worker_slot(handle);
+						if (!slot.acquired()) {
+							break;
+						}
+						compiled_plans[idx] = compile_single_testbench(
+							root_path, project_root, effective_rtl_files, effective_formal_files, plans[idx], single_override_top, idx, build_jobs, instrument_verilator, gate_art.always_include_files,
+							[&handle]() { return handle.is_cancelled(); });
+					}
 					size_t done = compiled_done.fetch_add(1, std::memory_order_relaxed) + 1;
 					handle.set_progress(static_cast<int64_t>(done), static_cast<int64_t>(plans.size()),
 					                    std::format("Compiled {}", plans[idx].display_tb));

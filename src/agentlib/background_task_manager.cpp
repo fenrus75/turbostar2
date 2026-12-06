@@ -141,9 +141,86 @@ size_t background_task_manager::detect_soft_concurrency_limit()
 	return fs_utils::get_max_parallel_jobs(2, 4);
 }
 
+size_t background_task_manager::worker_slot_budget() const
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	return (test_soft_limit_ > 0) ? test_soft_limit_ : detect_soft_concurrency_limit();
+}
+
+background_task_manager::scoped_worker_slot::scoped_worker_slot(background_task_manager &mgr,
+                                                                const background_task_handle &handle)
+	: mgr_(&mgr)
+{
+	const size_t budget = std::max<size_t>(1, mgr.worker_slot_budget());
+	std::unique_lock<std::mutex> ul(mgr.worker_slots_mutex_);
+	while (!handle.is_cancelled()) {
+		bool shutting_down = false;
+		{
+			std::lock_guard<std::mutex> mlock(mgr.mutex_);
+			shutting_down = mgr.shutdown_requested_;
+		}
+		if (shutting_down) {
+			return;
+		}
+		if (mgr.active_worker_slots_ < budget) {
+			++mgr.active_worker_slots_;
+			acquired_ = true;
+			return;
+		}
+		mgr.worker_slots_cv_.wait_for(ul, std::chrono::milliseconds(50));
+	}
+}
+
+background_task_manager::scoped_worker_slot::~scoped_worker_slot()
+{
+	if (mgr_ && acquired_) {
+		{
+			std::lock_guard<std::mutex> lock(mgr_->worker_slots_mutex_);
+			if (mgr_->active_worker_slots_ > 0) {
+				--mgr_->active_worker_slots_;
+			}
+		}
+		mgr_->worker_slots_cv_.notify_one();
+	}
+}
+
+background_task_manager::scoped_worker_slot::scoped_worker_slot(scoped_worker_slot &&other) noexcept
+	: mgr_(other.mgr_), acquired_(other.acquired_)
+{
+	other.mgr_ = nullptr;
+	other.acquired_ = false;
+}
+
+background_task_manager::scoped_worker_slot &
+background_task_manager::scoped_worker_slot::operator=(scoped_worker_slot &&other) noexcept
+{
+	if (this != &other) {
+		if (mgr_ && acquired_) {
+			{
+				std::lock_guard<std::mutex> lock(mgr_->worker_slots_mutex_);
+				if (mgr_->active_worker_slots_ > 0) {
+					--mgr_->active_worker_slots_;
+				}
+			}
+			mgr_->worker_slots_cv_.notify_one();
+		}
+		mgr_ = other.mgr_;
+		acquired_ = other.acquired_;
+		other.mgr_ = nullptr;
+		other.acquired_ = false;
+	}
+	return *this;
+}
+
+background_task_manager::scoped_worker_slot
+background_task_manager::acquire_worker_slot(const background_task_handle &handle)
+{
+	return scoped_worker_slot(*this, handle);
+}
+
 size_t background_task_manager::compute_allocated_slots_locked(task_concurrency_hint hint, size_t total_budget) const noexcept
 {
-	if (hint.mode == task_parallelism::sequential) {
+	if (hint.mode == task_parallelism::sequential || hint.mode == task_parallelism::dynamic) {
 		return 1;
 	}
 	const size_t free_slots = (running_count_ < total_budget) ? (total_budget - running_count_) : 1;
@@ -431,8 +508,12 @@ task_run_result background_task_manager::run_with_wait(std::string_view prefix,
 						);
 					}
 				}
-				// Wake ONLY the single earliest-queued task (no thundering herd)
-				wake_earliest_queued_locked();
+				// Wake up to `freed_slots` queued tasks so freeing a multi-slot task immediately
+				// ramps up waiting siblings (a 1-slot task still wakes exactly 1 queued task).
+				const size_t wake_count = std::max<size_t>(1, entry->allocated_workers);
+				for (size_t wk = 0; wk < wake_count; ++wk) {
+					wake_earliest_queued_locked();
+				}
 				cv_.notify_all();
 			}
 
@@ -855,6 +936,7 @@ void background_task_manager::shutdown()
 		}
 		to_join.swap(worker_threads_);
 		cv_.notify_all();
+		worker_slots_cv_.notify_all();
 	}
 	for (auto &cb : cbs) {
 		cb();
@@ -870,6 +952,7 @@ void background_task_manager::set_soft_concurrency_limit_for_test(size_t limit)
 {
 	std::lock_guard<std::mutex> lock(mutex_);
 	test_soft_limit_ = limit;
+	worker_slots_cv_.notify_all();
 }
 
 void background_task_manager::set_pacing_step_ms_for_test(int step_ms)
@@ -881,6 +964,10 @@ void background_task_manager::set_pacing_step_ms_for_test(int step_ms)
 void background_task_manager::clear_for_test()
 {
 	shutdown();
+	{
+		std::lock_guard<std::mutex> wlock(worker_slots_mutex_);
+		active_worker_slots_ = 0;
+	}
 	std::lock_guard<std::mutex> lock(mutex_);
 	tasks_.clear();
 	task_order_.clear();

@@ -1529,7 +1529,7 @@ std::string verilog_formal_tool::execute(agentlib::tool_context &ctx)
 	const bool wants_parallel =
 	    (args_.mode == "mutate" || args_.mode == "gaps" || args_.requested_module.empty());
 	const auto concurrency_hint = wants_parallel
-	                                  ? agentlib::task_concurrency_hint::parallel()
+	                                  ? agentlib::task_concurrency_hint::dynamic()
 	                                  : agentlib::task_concurrency_hint::sequential();
 
 	auto run_res = agentlib::background_task_manager::get_instance().run_with_wait(
@@ -2707,7 +2707,7 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 
 	const size_t formal_workers = std::min(
 	    target_modules.size(),
-	    std::max<size_t>(1, static_cast<size_t>(handle.allocated_workers())));
+	    std::max<size_t>(1, agentlib::background_task_manager::get_instance().worker_slot_budget()));
 
 	if (formal_workers <= 1) {
 		for (size_t mi = 0; mi < target_modules.size(); ++mi) {
@@ -2716,6 +2716,10 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 			}
 			handle.set_progress(static_cast<int64_t>(mi), static_cast<int64_t>(target_modules.size()),
 			                    std::format("Verifying {}", target_modules[mi]));
+			auto slot = agentlib::background_task_manager::get_instance().acquire_worker_slot(handle);
+			if (!slot.acquired()) {
+				break;
+			}
 			outcomes.push_back(verify_one_module(mi));
 			handle.set_progress(static_cast<int64_t>(mi + 1), static_cast<int64_t>(target_modules.size()),
 			                    std::format("Completed {}", target_modules[mi]));
@@ -2737,7 +2741,13 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 					if (mi >= target_modules.size()) {
 						break;
 					}
-					slot_outcomes[mi] = verify_one_module(mi);
+					{
+						auto slot = agentlib::background_task_manager::get_instance().acquire_worker_slot(handle);
+						if (!slot.acquired()) {
+							break;
+						}
+						slot_outcomes[mi] = verify_one_module(mi);
+					}
 					size_t done = done_mi.fetch_add(1) + 1;
 					handle.set_progress(static_cast<int64_t>(done), static_cast<int64_t>(target_modules.size()),
 					                    std::format("Completed {} ({}/{})",

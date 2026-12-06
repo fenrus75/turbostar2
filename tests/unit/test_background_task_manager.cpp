@@ -437,6 +437,100 @@ static void test_wait_any_drains_already_completed_and_caps_table()
 	mgr.clear_for_test();
 }
 
+static void test_dynamic_worker_slot_pool_sharing_and_expansion()
+{
+	auto &mgr = agentlib::background_task_manager::get_instance();
+	mgr.clear_for_test();
+	mgr.set_soft_concurrency_limit_for_test(4);
+
+	agentlib::tool_context ctx;
+	std::atomic<size_t> active_slots{0};
+	std::atomic<size_t> peak_active_slots{0};
+	std::atomic<size_t> t2_peak_slots{0};
+	std::atomic<size_t> t2_active_slots{0};
+	std::atomic<bool> t1_release{false};
+	std::atomic<bool> t1_started{false};
+
+	auto update_peak = [](std::atomic<size_t> &peak, size_t v) {
+		size_t cur = peak.load(std::memory_order_relaxed);
+		while (v > cur && !peak.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {
+		}
+	};
+
+	// Launch dynamic task 1 holding 3 worker slots initially
+	auto r1 = mgr.run_with_wait(
+	    "formal", "verilog_formal", "mod_a", 0, false, ctx,
+	    [&](agentlib::background_task_handle &h, std::string &out, std::string &sum) {
+		    std::vector<std::thread> pool;
+		    for (int i = 0; i < 3; ++i) {
+			    pool.emplace_back([&]() {
+				    auto slot = mgr.acquire_worker_slot(h);
+				    assert(slot.acquired());
+				    size_t now = active_slots.fetch_add(1, std::memory_order_acq_rel) + 1;
+				    update_peak(peak_active_slots, now);
+				    t1_started.store(true, std::memory_order_release);
+				    while (!t1_release.load(std::memory_order_acquire) && !h.is_cancelled()) {
+					    std::this_thread::sleep_for(5ms);
+				    }
+				    active_slots.fetch_sub(1, std::memory_order_acq_rel);
+			    });
+		    }
+		    for (auto &th : pool) {
+			    th.join();
+		    }
+		    out = "r1_done";
+		    sum = "ok";
+		    return true;
+	    },
+	    agentlib::task_concurrency_hint::dynamic());
+
+	for (int i = 0; i < 100 && !t1_started.load(std::memory_order_acquire); ++i) {
+		std::this_thread::sleep_for(5ms);
+	}
+
+	// Launch dynamic task 2 while task 1 is running: task 2 must start immediately (not queued)
+	// and expand to use all 4 slots once task 1 finishes.
+	auto r2 = mgr.run_with_wait(
+	    "formal", "verilog_formal", "mod_b", 0, false, ctx,
+	    [&](agentlib::background_task_handle &h, std::string &out, std::string &sum) {
+		    std::vector<std::thread> pool;
+		    for (int i = 0; i < 4; ++i) {
+			    pool.emplace_back([&]() {
+				    auto slot = mgr.acquire_worker_slot(h);
+				    assert(slot.acquired());
+				    size_t now = active_slots.fetch_add(1, std::memory_order_acq_rel) + 1;
+				    update_peak(peak_active_slots, now);
+				    size_t t2_now = t2_active_slots.fetch_add(1, std::memory_order_acq_rel) + 1;
+				    update_peak(t2_peak_slots, t2_now);
+				    std::this_thread::sleep_for(40ms);
+				    t2_active_slots.fetch_sub(1, std::memory_order_acq_rel);
+				    active_slots.fetch_sub(1, std::memory_order_acq_rel);
+			    });
+		    }
+		    for (auto &th : pool) {
+			    th.join();
+		    }
+		    out = "r2_done";
+		    sum = "ok";
+		    return true;
+	    },
+	    agentlib::task_concurrency_hint::dynamic());
+
+	auto info2 = mgr.get_task_info(r2.task_id);
+	assert(info2.has_value() && info2->status == agentlib::background_task_status::running);
+
+	// Release task 1 so task 2 can expand into all 4 slots
+	std::this_thread::sleep_for(20ms);
+	t1_release.store(true, std::memory_order_release);
+
+	assert(mgr.wait_for_task(r1.task_id, 5).has_value());
+	assert(mgr.wait_for_task(r2.task_id, 5).has_value());
+	assert(peak_active_slots.load() <= 4);
+	assert(t2_peak_slots.load() >= 2); // Proves task 2 was NOT permanently stuck at 1 worker
+
+	mgr.clear_for_test();
+}
+
 int main()
 {
 	test_watchdog::setup_watchdog(30);
@@ -450,6 +544,7 @@ int main()
 	test_weighted_parallel_slot_budget();
 	test_wait_any_via_manage_task();
 	test_wait_any_drains_already_completed_and_caps_table();
+	test_dynamic_worker_slot_pool_sharing_and_expansion();
 
 	std::cout << "PASS: test_background_task_manager\n";
 	return 0;
