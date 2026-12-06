@@ -62,6 +62,7 @@ public:
     std::vector<agentlib::tool_example> get_examples() const override;
 
     bool is_pure() const override { return true; }
+    bool eager_in_mcp() const noexcept override { return true; }
 
 
 protected:

@@ -46,6 +46,10 @@ class fs_replace_lines_validator : public agentlib::tool_validator
 	{
 		return "fs_replace_lines";
 	}
+	bool eager_in_mcp() const noexcept override
+	{
+		return true;
+	}
 	std::string get_description() const override
 	{
 		return "Surgically edit a file by providing an array of line operations (add, remove, replace). Edits MUST be sorted in "

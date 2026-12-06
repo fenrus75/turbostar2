@@ -450,6 +450,9 @@ nlohmann::json mcp_stdio_server::handle_tools_list(const nlohmann::json &id)
 		std::string tool_desc = val->get_description();
 		tool_item["inputSchema"] = transform_schema_for_identity(val->get_parameters_schema(), tool_identity_, &tool_desc);
 		tool_item["description"] = std::move(tool_desc);
+		if (val->eager_in_mcp()) {
+			tool_item["_meta"] = {{"antigravity/alwaysLoad", true}};
+		}
 
 		tools_array.push_back(tool_item);
 	}

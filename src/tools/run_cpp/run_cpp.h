@@ -46,6 +46,10 @@ class run_cpp_validator : public agentlib::tool_validator
 	{
 		return true;
 	}
+	bool eager_in_mcp() const noexcept override
+	{
+		return true;
+	}
 
 	std::unordered_map<std::string, std::string> get_custom_parameter_aliases() const override;
 

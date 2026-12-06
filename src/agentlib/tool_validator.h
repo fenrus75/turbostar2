@@ -120,6 +120,14 @@ class tool_validator
 		return true;
 	}
 
+	// Indicates if MCP clients (e.g. Antigravity via `_meta["antigravity/alwaysLoad"]`)
+	// should eagerly load this tool's full schema at session startup rather than lazy-loading it.
+	// Reserved for high-frequency core tools that overlap with built-in agent tools.
+	virtual bool eager_in_mcp() const noexcept
+	{
+		return false;
+	}
+
 	// Indicates if the tool can be executed by the given agent properties.
 	// By default, summarizers are allowed no tools, while other roles can run any tool.
 	virtual bool is_allowed_for_agent(const agent_properties &properties) const;

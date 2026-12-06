@@ -17,6 +17,10 @@ class run_executable_validator : public agentlib::tool_validator
 	{
 		return false;
 	} // Spawns external processes
+	bool eager_in_mcp() const noexcept override
+	{
+		return true;
+	}
 
 	std::string get_name() const override
 	{

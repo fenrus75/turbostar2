@@ -19,6 +19,10 @@ class fs_read_lines_validator : public agentlib::tool_validator
 	{
 		return false;
 	}
+	bool eager_in_mcp() const noexcept override
+	{
+		return true;
+	}
 
 	std::string get_name() const override
 	{
