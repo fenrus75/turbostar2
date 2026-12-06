@@ -86,7 +86,10 @@ std::string yosys_netlist_reader::normalize_net_name(std::string_view raw_net)
 	// is a cells_map.v LUT input port index (A[3:0]), NOT a bit index of the RTL signal.
 	// Any real bit index appearing *before* $SB_ (e.g. LED[3]$SB_IO_OUT) is naturally preserved.
 	size_t best_pos = std::string::npos;
-	for (const auto &marker : {"_SB_", "$SB_", "$sb_", "$func$"}) {
+	for (const auto &marker : {"_SB_", "$SB_", "$sb_", "$func$",
+	                           "_CCU2C_", "$CCU2C_", "_TRELLIS_", "$TRELLIS_",
+	                           "_LUT4_", "$LUT4_", "_PFUMX_", "_L6MUX21_",
+	                           "_DP16KD_", "_DPR16X4_", "_PDPW16KD_", "$techmap"}) {
 		size_t pos = s.find(marker);
 		if (pos != std::string::npos && pos > 0) {
 			if (best_pos == std::string::npos || pos < best_pos) {

@@ -454,23 +454,26 @@ std::vector<std::string> verilog_module_scanner::stage_readmem_files(std::span<c
 			}
 			ec.clear();
 
-			// Look for the referenced file next to the RTL/TB source file first, then up to 2 parent
-			// directories strictly within canon_root (e.g. `tb/tb_foo.sv` or `src/ram.sv` referencing
-			// `ram/init.hex` relative to project root), then recursively in work_dir for bare filenames.
+			// Look for the referenced file next to the RTL/TB source file first, then directly
+			// relative to canon_root (e.g. `src/cpu/decode/foo.hex` from any nesting depth),
+			// then ancestor directories up to canon_root, then recursively in work_dir for bare filenames.
 			std::filesystem::path src_dir = std::filesystem::weakly_canonical(std::filesystem::path(fpath).parent_path(), ec);
 			ec.clear();
 			std::filesystem::path found_p;
 			if (!src_dir.empty() && fs_utils::is_path_within_root(src_dir, canon_root)) {
 				found_p = accept_candidate(src_dir / ref_p);
-				if (found_p.empty()) {
-					std::filesystem::path anc = src_dir.parent_path();
-					for (int up = 0; up < 2 && !anc.empty() && found_p.empty() && fs_utils::is_path_within_root(anc, canon_root); ++up) {
-						found_p = accept_candidate(anc / ref_p);
-						if (anc == canon_root) {
-							break;
-						}
-						anc = anc.parent_path();
+			}
+			if (found_p.empty()) {
+				found_p = accept_candidate(canon_root / ref_p);
+			}
+			if (found_p.empty() && !src_dir.empty() && fs_utils::is_path_within_root(src_dir, canon_root)) {
+				std::filesystem::path anc = src_dir.parent_path();
+				for (int up = 0; up < 6 && !anc.empty() && found_p.empty() && fs_utils::is_path_within_root(anc, canon_root); ++up) {
+					found_p = accept_candidate(anc / ref_p);
+					if (anc == canon_root) {
+						break;
 					}
+					anc = anc.parent_path();
 				}
 			}
 			if (found_p.empty() && ref_p.filename() == ref_p) {

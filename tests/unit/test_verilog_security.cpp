@@ -885,6 +885,27 @@ void test_verilog_include_dirs_and_yosys_flags(const fs::path &tmp_dir)
 	assert(verilog::netlist_graph_analyzer::is_clock_pin("DP16KD", "CLKA"));
 	assert(verilog::netlist_graph_analyzer::is_clock_pin("TRELLIS_DPR16X4", "WCK"));
 
+	// ECP5 CCU2C carry-chain intermediate net-name collapsing
+	assert(verilog::yosys_netlist_reader::normalize_net_name(
+	           "u_alu.sum_CCU2C_COUT_CIN_CCU2C_COUT_CIN_CCU2C_S0") == "u_alu.sum");
+	assert(verilog::yosys_netlist_reader::normalize_net_name(
+	           "u_cpu.pc_TRELLIS_FF_Q_LUT4_Z") == "u_cpu.pc");
+
+	// Deeply nested $readmemh("src/a/b/c/foo.hex", mem) resolves relative to project_root
+	fs::path deep_sv = proj / "src" / "a" / "b" / "c" / "rom.sv";
+	fs::path deep_hex = proj / "src" / "a" / "b" / "c" / "foo.hex";
+	write_text_file(deep_hex, "deadbeef\n");
+	write_text_file(deep_sv, "module rom; reg [31:0] m[0:0]; initial $readmemh(\"src/a/b/c/foo.hex\", m); endmodule\n");
+	fs::path stage_work = tmp_dir / "stage_deep_readmem";
+	fs::remove_all(stage_work, ec);
+	fs::create_directories(stage_work, ec);
+	std::vector<std::string> deep_srcs = {deep_sv.string()};
+	auto staged = verilog::verilog_module_scanner::stage_readmem_files(deep_srcs, stage_work, proj);
+	assert(staged.size() == 1);
+	assert(staged[0] == "src/a/b/c/foo.hex");
+	assert(fs::is_regular_file(stage_work / "src" / "a" / "b" / "c" / "foo.hex", ec));
+	fs::remove_all(stage_work, ec);
+
 	fs::remove_all(proj, ec);
 }
 

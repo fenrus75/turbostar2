@@ -5,14 +5,126 @@
 #include "plugins/verilog/fpga_project_settings.h"
 #include "fs_utils.h"
 
+#include <cmath>
 #include <filesystem>
 #include <format>
+#include <fstream>
+#include <map>
+#include <nlohmann/json.hpp>
 #include <vector>
 
 namespace tools
 {
 
 namespace fs = std::filesystem;
+
+namespace
+{
+
+bool is_headline_pnr_resource(std::string_view name) noexcept
+{
+	return name == "TRELLIS_COMB" || name == "TRELLIS_FF" || name == "LUT4" ||
+	       name == "DP16KD" || name == "MULT18X18D" || name == "CCU2C" ||
+	       name == "ICESTORM_LC" || name == "ICESTORM_RAM" || name == "SB_MAC16" ||
+	       name == "TRELLIS_SLICE";
+}
+
+std::string update_and_format_pnr_delta(const std::string &module_name,
+                                        const verilog::nextpnr_timing_analyzer &analyzer)
+{
+	if (!verilog::fpga_project_settings::is_valid_verilog_identifier(module_name)) {
+		return "";
+	}
+	const fs::path cache_path = fs::path(fs_utils::get_project_tmp_dir()) / std::format("pnr_last_{}.json", module_name);
+
+	// Capture current run metrics
+	double cur_fmax = 0.0;
+	std::string cur_domain;
+	if (!analyzer.clock_domains().empty()) {
+		cur_fmax = analyzer.clock_domains().front().achieved_mhz;
+		cur_domain = analyzer.clock_domains().front().domain_name;
+	}
+	std::map<std::string, int64_t> cur_res;
+	for (const auto &u : analyzer.utilization()) {
+		if (is_headline_pnr_resource(u.resource_name) && u.used > 0) {
+			cur_res[u.resource_name] = static_cast<int64_t>(u.used);
+		}
+	}
+
+	std::string delta_banner;
+	std::error_code ec;
+	if (fs::is_regular_file(cache_path, ec)) {
+		try {
+			std::ifstream ifs(cache_path, std::ios::binary);
+			if (ifs) {
+				nlohmann::json prev = nlohmann::json::parse(ifs);
+				std::vector<std::string> parts;
+				if (prev.contains("fmax_mhz") && prev["fmax_mhz"].is_number() && cur_fmax > 0.0) {
+					const double prev_fmax = prev["fmax_mhz"].get<double>();
+					if (prev_fmax > 0.0) {
+						const double df = cur_fmax - prev_fmax;
+						parts.push_back(std::format("Fmax **{:.2f} MHz** ({:+.2f} MHz)", cur_fmax, df));
+					}
+				}
+				if (prev.contains("resources") && prev["resources"].is_object()) {
+					std::set<std::string> all_keys;
+					for (const auto &[k, _] : cur_res) {
+						all_keys.insert(k);
+					}
+					for (const auto &[k, v] : prev["resources"].items()) {
+						if (v.is_number_integer()) {
+							all_keys.insert(k);
+						}
+					}
+					for (const auto &k : all_keys) {
+						const int64_t cur_v = cur_res.contains(k) ? cur_res[k] : 0;
+						const int64_t prev_v = (prev["resources"].contains(k) && prev["resources"][k].is_number_integer())
+						                       ? prev["resources"][k].get<int64_t>()
+						                       : 0;
+						if (cur_v == 0 && prev_v == 0) {
+							continue;
+						}
+						const int64_t dv = cur_v - prev_v;
+						parts.push_back(std::format("`{}` {} ({:+d})", k, cur_v, dv));
+					}
+				}
+				if (!parts.empty()) {
+					delta_banner = std::format("> **Delta vs. Previous PnR (`{}`)**: ", module_name);
+					for (size_t i = 0; i < parts.size(); ++i) {
+						if (i > 0) {
+							delta_banner += ", ";
+						}
+						delta_banner += parts[i];
+					}
+					delta_banner += "\n\n";
+				}
+			}
+		} catch (...) {
+		}
+	}
+
+	// Persist current snapshot for the next run
+	try {
+		nlohmann::json snap;
+		snap["module"] = module_name;
+		snap["clock_domain"] = cur_domain;
+		snap["fmax_mhz"] = cur_fmax;
+		nlohmann::json res_obj = nlohmann::json::object();
+		for (const auto &[k, v] : cur_res) {
+			res_obj[k] = v;
+		}
+		snap["resources"] = std::move(res_obj);
+		std::ofstream ofs(cache_path, std::ios::binary | std::ios::trunc);
+		if (ofs) {
+			ofs << snap.dump(2) << "\n";
+		}
+	} catch (...) {
+	}
+
+	return delta_banner;
+}
+
+} // namespace
 
 verilog_pnr_timing_tool::verilog_pnr_timing_tool(verilog_pnr_timing_args args)
 	: agentlib::llm_tool_action("Analyzing physical place-and-route timing"),
@@ -202,6 +314,7 @@ std::string verilog_pnr_timing_tool::execute_with_handle(agentlib::tool_context 
 	out_ok = true;
 	out_summary = std::format("PnR timing completed for {}", cfg.top_module);
 	set_success(ctx);
-	return submodule_banner + analyzer.generate_timing_markdown(args_.reg_to_reg_only, args_.group_by_sink, args_.top_k, args_.collapse, args_.verbose, args_.show_code);
+	std::string delta_banner = update_and_format_pnr_delta(cfg.top_module, analyzer);
+	return submodule_banner + delta_banner + analyzer.generate_timing_markdown(args_.reg_to_reg_only, args_.group_by_sink, args_.top_k, args_.collapse, args_.verbose, args_.show_code);
 }
 } // namespace tools
