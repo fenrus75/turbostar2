@@ -22,12 +22,15 @@
 #include "plugins/verilog/yosys_netlist_reader.h"
 #include "test_watchdog.h"
 
+#include <atomic>
 #include <cassert>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -885,6 +888,55 @@ void test_verilog_include_dirs_and_yosys_flags(const fs::path &tmp_dir)
 	fs::remove_all(proj, ec);
 }
 
+void test_formal_parallel_workdir_and_task_locks(const fs::path &tmp_dir)
+{
+	// 1. Unique per-invocation workdirs prevent parallel prove + cover (or prove + prove)
+	//    on the same module from colliding on the shared SBY workdir.
+	const fs::path root = tmp_dir / "sby_formal";
+	const fs::path w_prove1 = tools::verilog_formal_tool::make_unique_formal_workdir(root, "cpu_mmu", "prove");
+	const fs::path w_cover1 = tools::verilog_formal_tool::make_unique_formal_workdir(root, "cpu_mmu", "cover");
+	const fs::path w_prove2 = tools::verilog_formal_tool::make_unique_formal_workdir(root, "cpu_mmu", "prove");
+	assert(w_prove1 != w_cover1);
+	assert(w_prove1 != w_prove2);
+	assert(w_cover1 != w_prove2);
+	assert(w_prove1.parent_path() == root);
+	assert(w_prove1.filename().string().find("cpu_mmu_prove_") == 0);
+	assert(w_cover1.filename().string().find("cpu_mmu_cover_") == 0);
+
+	// 2. Disjoint tasks (prove vs cover) on the same module must NOT block each other.
+	const std::vector<std::string> prove_tasks = {"prove"};
+	const std::vector<std::string> cover_tasks = {"cover"};
+	const std::vector<std::string> all_tasks = {"bmc", "cover"};
+	{
+		auto lock_prove = tools::verilog_formal_tool::acquire_formal_task_locks("/proj/a", "cpu_mmu", prove_tasks);
+		std::atomic<bool> cover_acquired{false};
+		std::thread t_cover([&]() {
+			auto lock_cover = tools::verilog_formal_tool::acquire_formal_task_locks("/proj/a", "cpu_mmu", cover_tasks);
+			cover_acquired.store(true);
+		});
+		t_cover.join();
+		assert(cover_acquired.load());
+	}
+
+	// 3. Overlapping tasks (all={bmc,cover} vs cover) on the same module MUST serialize cleanly.
+	std::atomic<bool> second_entered{false};
+	std::atomic<bool> first_released{false};
+	{
+		auto lock_all = tools::verilog_formal_tool::acquire_formal_task_locks("/proj/a", "cpu_mmu", all_tasks);
+		std::thread t_overlap([&]() {
+			auto lock_cov = tools::verilog_formal_tool::acquire_formal_task_locks("/proj/a", "cpu_mmu", cover_tasks);
+			assert(first_released.load());
+			second_entered.store(true);
+		});
+		std::this_thread::sleep_for(std::chrono::milliseconds(30));
+		assert(!second_entered.load());
+		first_released.store(true);
+		lock_all.locks.clear();
+		t_overlap.join();
+	}
+	assert(second_entered.load());
+}
+
 } // namespace
 
 int main()
@@ -910,6 +962,7 @@ int main()
 	test_project_map_dag_no_exponential_blowup(tmp_dir);
 	test_yosys_scc_parsing_and_attribution(tmp_dir);
 	test_verilog_include_dirs_and_yosys_flags(tmp_dir);
+	test_formal_parallel_workdir_and_task_locks(tmp_dir);
 
 	fs::remove_all(tmp_dir, ec);
 	std::cout << "All test_verilog_security tests passed!\n";

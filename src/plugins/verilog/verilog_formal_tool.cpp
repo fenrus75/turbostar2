@@ -1454,6 +1454,63 @@ bool verilog_formal_tool::is_valid_git_ref(/* untrusted */ std::string_view ref)
 	return true;
 }
 
+std::filesystem::path verilog_formal_tool::make_unique_formal_workdir(const std::filesystem::path &formal_work_root,
+                                                                      std::string_view module_name,
+                                                                      std::string_view mode_name)
+{
+	static std::atomic<uint64_t> s_workdir_seq{0};
+	std::string safe_mode;
+	safe_mode.reserve(mode_name.size());
+	for (unsigned char c : mode_name) {
+		safe_mode.push_back((std::isalnum(c) || c == '_') ? static_cast<char>(c) : '_');
+	}
+	if (safe_mode.empty()) {
+		safe_mode = "run";
+	}
+	const uint64_t seq = s_workdir_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+	return formal_work_root / std::format("{}_{}_{}_{}", module_name, safe_mode,
+	                                      static_cast<long long>(::getpid()), seq);
+}
+
+verilog_formal_tool::scoped_formal_task_lock verilog_formal_tool::acquire_formal_task_locks(
+    std::string_view project_root,
+    std::string_view module_name,
+    std::span<const std::string> tasks)
+{
+	// Protects the registry of per-(project, module, task) mutexes.
+	// Always acquired briefly only to look up/create the shared_ptr<std::mutex> entries,
+	// never held while acquiring any individual task mutex (locks are acquired in sorted
+	// key order afterward to guarantee deadlock freedom).
+	static std::mutex s_task_lock_table_mtx;
+	static std::map<std::string, std::shared_ptr<std::mutex>> s_task_locks;
+
+	std::set<std::string> sorted_keys;
+	for (const auto &t : tasks) {
+		sorted_keys.insert(std::format("{}::{}::{}", project_root, module_name, t));
+	}
+	if (sorted_keys.empty()) {
+		sorted_keys.insert(std::format("{}::{}::default", project_root, module_name));
+	}
+
+	scoped_formal_task_lock guard;
+	guard.owned_mutexes.reserve(sorted_keys.size());
+	guard.locks.reserve(sorted_keys.size());
+	{
+		std::lock_guard<std::mutex> table_lg(s_task_lock_table_mtx);
+		for (const auto &key : sorted_keys) {
+			auto &entry = s_task_locks[key];
+			if (!entry) {
+				entry = std::make_shared<std::mutex>();
+			}
+			guard.owned_mutexes.push_back(entry);
+		}
+	}
+	for (const auto &mtx : guard.owned_mutexes) {
+		guard.locks.emplace_back(*mtx);
+	}
+	return guard;
+}
+
 bool verilog_formal_tool::validate_runtime(const agentlib::tool_context &/*ctx*/, std::string &/*out_error*/) const
 {
 	return true;
@@ -2427,10 +2484,22 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 			lec.clear();
 		}
 
-		fs::path mod_work = formal_work_root / mod;
+		// Serialize overlapping (project, module, task) runs while allowing disjoint tasks
+		// (e.g. parallel `prove` and `cover` on the same module) to execute concurrently.
+		auto task_lock = acquire_formal_task_locks(project_root, mod, task_list);
+
+		fs::path mod_work = make_unique_formal_workdir(formal_work_root, mod, mod_mode);
 		fs::remove_all(mod_work, lec);
 		lec.clear();
 		fs::create_directories(mod_work, lec);
+		struct scoped_mod_work_cleanup {
+			fs::path dir;
+			~scoped_mod_work_cleanup()
+			{
+				std::error_code cec;
+				fs::remove_all(dir, cec);
+			}
+		} mod_work_cleanup{mod_work};
 
 		// Stage $readmemh/$readmemb data files referenced by transitive RTL
 		verilog::verilog_module_scanner::stage_readmem_files(mod_sources, mod_work, root_path);

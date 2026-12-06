@@ -1,6 +1,9 @@
 #pragma once
 
+#include <filesystem>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <span>
@@ -108,6 +111,25 @@ class verilog_formal_tool : public agentlib::llm_tool_action
 		std::span<const std::string> formal_files,
 		const std::string &project_root = ""
 	);
+
+	// RAII lock guard serializing overlapping formal tasks on the same (project, module, task)
+	// while allowing disjoint tasks (e.g. parallel `prove` and `cover` on the same module)
+	// to run concurrently without deadlock.
+	struct scoped_formal_task_lock {
+		std::vector<std::shared_ptr<std::mutex>> owned_mutexes;
+		std::vector<std::unique_lock<std::mutex>> locks;
+	};
+
+	// Allocate a unique per-invocation SBY working directory under `formal_work_root` so
+	// concurrent `verilog_formal` calls on the same module never collide on `fs::remove_all`.
+	static std::filesystem::path make_unique_formal_workdir(const std::filesystem::path &formal_work_root,
+	                                                        std::string_view module_name,
+	                                                        std::string_view mode_name);
+
+	// Acquire sorted per-(project_root, module_name, task) locks for all tasks in `tasks`.
+	static scoped_formal_task_lock acquire_formal_task_locks(std::string_view project_root,
+	                                                         std::string_view module_name,
+	                                                         std::span<const std::string> tasks);
 
       private:
 	std::string execute_with_handle(agentlib::tool_context &ctx,
