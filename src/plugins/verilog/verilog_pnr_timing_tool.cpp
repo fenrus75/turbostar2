@@ -167,7 +167,8 @@ std::string verilog_pnr_timing_tool::execute(agentlib::tool_context &ctx)
 			bool ok = true;
 			out_result = worker_tool.execute_with_handle(worker_ctx, handle, ok, out_summary);
 			return ok;
-		});
+		},
+		agentlib::task_concurrency_hint::dynamic());
 
 	if (!run_res.completed) {
 		set_success(ctx, std::format("Background task {}", run_res.task_id));

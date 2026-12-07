@@ -13,6 +13,7 @@
 #include <chrono>
 #include <map>
 #include <set>
+#include <thread>
 #include <unistd.h>
 namespace verilog {
 
@@ -949,8 +950,6 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 	} cleanup_guard{run_tmp_dir};
 
 	fs::path synth_json = run_tmp_dir / "pnr_synth.json";
-	fs::path asc_file = run_tmp_dir / "pnr_out.asc";
-	fs::path cfg_file = run_tmp_dir / "pnr_out.config";
 
 	std::vector<std::string> rtl_sources;
 	for (const auto &s : sources) {
@@ -1068,7 +1067,6 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 	                       " --detailed-timing-report";
 
 	if (cfg.target == "ice40") {
-		pnr_args += " --asc " + fs_utils::escape_shell_arg(asc_file.string());
 		pnr_args += " --placer heap";
 		if (!safe_device_flag.empty()) {
 			pnr_args += " " + safe_device_flag;
@@ -1088,7 +1086,6 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 			pnr_args += std::format(" --freq {:.1f}", cfg.freq_mhz);
 		}
 	} else if (cfg.target == "ecp5") {
-		pnr_args += " --textcfg " + fs_utils::escape_shell_arg(cfg_file.string());
 		if (!safe_device_flag.empty()) {
 			pnr_args += " " + safe_device_flag;
 		} else {
@@ -1150,67 +1147,114 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 		}
 	};
 
-	fs::path seed1_timing = run_tmp_dir / "pnr_timing_seed1.json";
-	fs::remove(seed1_timing, ec_rm);
+	struct seed_exec_result {
+		int seed{1};
+		fs::path timing_path;
+		std::string raw_output;
+		bool timing_exists{false};
+		bool parsed{false};
+		seed_run run;
+	};
 
-	auto t_start = std::chrono::steady_clock::now();
-	std::string full_pnr_cmd = std::format("{} {} --seed 1 --report {}",
-	                                       escaped_pnr_tool, pnr_args, fs_utils::escape_shell_arg(seed1_timing.string()));
-	std::string p_out;
-	{
-		verilog_sim_build_cache::scoped_eda_permit permit(verilog_sim_build_cache::get_instance());
-		p_out = fs_utils::execute_command_sync(full_pnr_cmd, timeout_sec, is_cancelled);
-	}
-	auto t_end = std::chrono::steady_clock::now();
-	double last_seed_sec = std::chrono::duration<double>(t_end - t_start).count();
-	double total_pnr_sec = last_seed_sec;
+	auto run_one_seed = [&](int seed) -> seed_exec_result {
+		seed_exec_result r;
+		r.seed = seed;
+		r.timing_path = run_tmp_dir / std::format("pnr_timing_seed{}.json", seed);
+		std::error_code lec;
+		fs::remove(r.timing_path, lec);
 
-	if (!fs::exists(seed1_timing)) {
-		out_error = std::format("nextpnr place-and-route failed to generate timing report:\n{}", p_out);
+		std::string per_seed_out_flag;
+		if (cfg.target == "ice40") {
+			fs::path seed_asc = run_tmp_dir / std::format("pnr_out_seed{}.asc", seed);
+			per_seed_out_flag = " --asc " + fs_utils::escape_shell_arg(seed_asc.string());
+		} else if (cfg.target == "ecp5") {
+			fs::path seed_cfg = run_tmp_dir / std::format("pnr_out_seed{}.config", seed);
+			per_seed_out_flag = " --textcfg " + fs_utils::escape_shell_arg(seed_cfg.string());
+		}
+
+		std::string seed_cmd = std::format("{} {}{} --seed {} --report {}",
+		                                   escaped_pnr_tool, pnr_args, per_seed_out_flag, seed,
+		                                   fs_utils::escape_shell_arg(r.timing_path.string()));
+		{
+			verilog_sim_build_cache::scoped_eda_permit permit(verilog_sim_build_cache::get_instance());
+			r.raw_output = fs_utils::execute_command_sync(seed_cmd, timeout_sec, is_cancelled);
+		}
+		r.timing_exists = fs::exists(r.timing_path, lec);
+		if (r.timing_exists) {
+			r.parsed = parse_seed_fmax(seed, r.timing_path, r.run);
+		}
+		return r;
+	};
+
+	auto run_seed_wave = [&](int first_seed, int last_seed, size_t max_workers) -> std::vector<seed_exec_result> {
+		const size_t count = (last_seed >= first_seed) ? static_cast<size_t>(last_seed - first_seed + 1) : 0;
+		std::vector<seed_exec_result> wave(count);
+		if (count == 0) {
+			return wave;
+		}
+		const size_t n_threads = std::min(count, std::max<size_t>(1, max_workers));
+		if (n_threads <= 1) {
+			for (size_t i = 0; i < count; ++i) {
+				if (is_cancelled && is_cancelled()) {
+					break;
+				}
+				wave[i] = run_one_seed(first_seed + static_cast<int>(i));
+			}
+			return wave;
+		}
+		std::atomic<size_t> next_i{0};
+		std::vector<std::thread> pool;
+		pool.reserve(n_threads);
+		for (size_t w = 0; w < n_threads; ++w) {
+			pool.emplace_back([&]() {
+				while (!(is_cancelled && is_cancelled())) {
+					size_t i = next_i.fetch_add(1, std::memory_order_relaxed);
+					if (i >= count) {
+						break;
+					}
+					wave[i] = run_one_seed(first_seed + static_cast<int>(i));
+				}
+			});
+		}
+		for (auto &th : pool) {
+			if (th.joinable()) {
+				th.join();
+			}
+		}
+		return wave;
+	};
+
+	// Run nextpnr seeds in parallel across available host cores (each nextpnr process is single-threaded):
+	// - When requested_seeds > 0: run seeds 1..max_seeds in parallel (up to 20).
+	// - When requested_seeds <= 0: launch an initial parallel wave of up to 3 seeds; if it finishes
+	//   within 5s, launch seeds wave1+1..5 in parallel as well (staying within the ~10s adaptive budget).
+	const bool explicit_seeds = (requested_seeds > 0);
+	const int max_seeds = explicit_seeds ? std::clamp(requested_seeds, 1, 20) : 5;
+	const size_t host_workers = std::max<size_t>(1, fs_utils::get_max_parallel_jobs());
+
+	auto t_wave1_start = std::chrono::steady_clock::now();
+	const int wave1_end = explicit_seeds ? max_seeds : std::min<int>(max_seeds, std::min<int>(3, static_cast<int>(host_workers)));
+	auto wave1 = run_seed_wave(1, wave1_end, host_workers);
+	const double wave1_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_wave1_start).count();
+
+	if (wave1.empty() || !wave1[0].timing_exists) {
+		out_error = std::format("nextpnr place-and-route failed to generate timing report:\n{}",
+		                        wave1.empty() ? std::string("no seeds executed") : wave1[0].raw_output);
 		return false;
 	}
 
-	seed_run sr1;
-	if (parse_seed_fmax(1, seed1_timing, sr1)) {
-		seed_runs.push_back(std::move(sr1));
+	fs::path seed1_timing = wave1[0].timing_path;
+	for (auto &r : wave1) {
+		if (r.parsed) {
+			seed_runs.push_back(std::move(r.run));
+		}
 	}
 
-	// Run additional seeds:
-	// - When requested_seeds > 0: honor the explicit seed count (up to 20), respecting overall timeout_sec.
-	// - When requested_seeds <= 0: adaptively run up to 5 seeds as long as we stay within a 10-second budget.
-	const bool explicit_seeds = (requested_seeds > 0);
-	const int max_seeds = explicit_seeds ? std::clamp(requested_seeds, 1, 20) : 5;
-	for (int seed = 2; seed <= max_seeds; ++seed) {
-		if (is_cancelled && is_cancelled()) {
-			break;
-		}
-		if (explicit_seeds) {
-			if (timeout_sec > 0 && (total_pnr_sec + last_seed_sec) >= static_cast<double>(timeout_sec)) {
-				break;
-			}
-		} else {
-			if (total_pnr_sec >= 10.0 || (total_pnr_sec + last_seed_sec) >= 10.0) {
-				break;
-			}
-		}
-		fs::path seed_timing = run_tmp_dir / std::format("pnr_timing_seed{}.json", seed);
-		fs::remove(seed_timing, ec_rm);
-
-		auto s_start = std::chrono::steady_clock::now();
-		std::string seed_cmd = std::format("{} {} --seed {} --report {}",
-		                                   escaped_pnr_tool, pnr_args, seed, fs_utils::escape_shell_arg(seed_timing.string()));
-		{
-			verilog_sim_build_cache::scoped_eda_permit permit(verilog_sim_build_cache::get_instance());
-			fs_utils::execute_command_sync(seed_cmd, timeout_sec, is_cancelled);
-		}
-		auto s_end = std::chrono::steady_clock::now();
-		last_seed_sec = std::chrono::duration<double>(s_end - s_start).count();
-		total_pnr_sec += last_seed_sec;
-
-		if (fs::exists(seed_timing)) {
-			seed_run sr;
-			if (parse_seed_fmax(seed, seed_timing, sr)) {
-				seed_runs.push_back(std::move(sr));
+	if (!explicit_seeds && wave1_end < max_seeds && wave1_sec < 5.0 && !(is_cancelled && is_cancelled())) {
+		auto wave2 = run_seed_wave(wave1_end + 1, max_seeds, host_workers);
+		for (auto &r : wave2) {
+			if (r.parsed) {
+				seed_runs.push_back(std::move(r.run));
 			}
 		}
 	}
