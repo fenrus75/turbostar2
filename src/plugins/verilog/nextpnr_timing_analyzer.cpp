@@ -1226,14 +1226,19 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 
 	// Run nextpnr seeds in parallel across available host cores (each nextpnr process is single-threaded):
 	// - When requested_seeds > 0: run seeds 1..max_seeds in parallel (up to 20).
-	// - When requested_seeds <= 0: launch an initial parallel wave of up to 3 seeds; if it finishes
-	//   within 5s, launch seeds wave1+1..5 in parallel as well (staying within the ~10s adaptive budget).
+	// - When requested_seeds <= 0: scale the initial parallel wave to `clamp(max(3, host_workers / 3), 1, min(10, host_workers))`
+	//   so high-core machines (e.g. 24 cores -> 8 seeds) get denoised multi-seed medians in 1x wall time
+	//   without starving sibling formal/sim tasks; on smaller machines, if wave 1 finishes within 5s and
+	//   ran fewer than 5 seeds, launch a second wave up to 5 seeds.
 	const bool explicit_seeds = (requested_seeds > 0);
-	const int max_seeds = explicit_seeds ? std::clamp(requested_seeds, 1, 20) : 5;
 	const size_t host_workers = std::max<size_t>(1, fs_utils::get_max_parallel_jobs());
+	const int adaptive_wave1 = std::clamp<int>(
+	    std::max<int>(3, static_cast<int>(host_workers / 3)),
+	    1, std::min<int>(10, static_cast<int>(host_workers)));
+	const int max_seeds = explicit_seeds ? std::clamp(requested_seeds, 1, 20) : std::max<int>(5, adaptive_wave1);
 
 	auto t_wave1_start = std::chrono::steady_clock::now();
-	const int wave1_end = explicit_seeds ? max_seeds : std::min<int>(max_seeds, std::min<int>(3, static_cast<int>(host_workers)));
+	const int wave1_end = explicit_seeds ? max_seeds : adaptive_wave1;
 	auto wave1 = run_seed_wave(1, wave1_end, host_workers);
 	const double wave1_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_wave1_start).count();
 
