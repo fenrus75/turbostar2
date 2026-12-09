@@ -1286,6 +1286,14 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 			synth_pass += " -abc9";
 		}
 		synth_pass += std::format(" -top {} -json {}; check", target_mod, safe_synth_json);
+	} else if (cfg.target == "xc7" || cfg.target == "artix7" || cfg.target == "xilinx") {
+		synth_pass = "synth_xilinx -family xc7";
+		if (!safe_yosys_args.empty()) {
+			synth_pass += " " + safe_yosys_args;
+		} else {
+			synth_pass += " -abc9";
+		}
+		synth_pass += std::format(" -top {} -json {}; check", target_mod, safe_synth_json);
 	} else {
 		synth_pass = std::format("synth -top {}; check; stat; write_json {}", target_mod, safe_synth_json);
 	}
@@ -1383,6 +1391,9 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 					} else if (cfg.target == "ecp5") {
 						post_script = std::format("synth_ecp5 {} -top {} -run :map_luts; select -module {}; write_json -selected -noscopeinfo {}",
 						                          opt_args, target_mod, target_mod, safe_scc_json);
+					} else if (cfg.target == "xc7" || cfg.target == "artix7" || cfg.target == "xilinx") {
+						post_script = std::format("synth_xilinx -family xc7 {} -top {} -run :map_luts; select -module {}; write_json -selected -noscopeinfo {}",
+						                          opt_args, target_mod, target_mod, safe_scc_json);
 					} else {
 						post_script = std::format("synth -top {} -run :fine; select -module {}; write_json -selected -noscopeinfo {}",
 						                          target_mod, target_mod, safe_scc_json);
@@ -1462,14 +1473,19 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 		if (!verilog::fpga_project_settings::is_complete(cfg, missing)) {
 			pnr_skip_guidance = verilog::fpga_project_settings::format_guidance(project_root, cfg, sys_tools, pcfs);
 		} else {
+			const bool is_xc7_target = (cfg.target == "xc7" || cfg.target == "artix7" || cfg.target == "xilinx");
 			std::string pnr_tool_name = (cfg.target == "ice40") ? "nextpnr-ice40" :
-			                            (cfg.target == "ecp5") ? "nextpnr-ecp5" : "nextpnr-generic";
+			                            (cfg.target == "ecp5") ? "nextpnr-ecp5" :
+			                            is_xc7_target ? "nextpnr-xilinx" : "nextpnr-generic";
 			std::string pnr_bin = (cfg.target == "ice40") ? sys_tools.nextpnr_ice40_path :
-			                      (cfg.target == "ecp5") ? sys_tools.nextpnr_ecp5_path : sys_tools.nextpnr_generic_path;
-			if (pnr_bin.empty()) {
+			                      (cfg.target == "ecp5") ? sys_tools.nextpnr_ecp5_path :
+			                      is_xc7_target ? std::string{} : sys_tools.nextpnr_generic_path;
+			if (pnr_bin.empty() && !is_xc7_target) {
 				pnr_bin = fs_utils::find_executable(pnr_tool_name);
 			}
-			if (pnr_bin.empty()) {
+			if (is_xc7_target) {
+				pnr_skip_guidance = "> **Note**: Physical place-and-route for Xilinx 7-Series (`xc7`/`artix7`) is not yet wired to `nextpnr-xilinx`; Yosys `synth_xilinx -family xc7` synthesis completed cleanly.\n";
+			} else if (pnr_bin.empty()) {
 				pnr_skip_guidance = std::format("> **Note**: `{}` is not installed in PATH; skipped physical place-and-route.\n", pnr_tool_name);
 			} else {
 				pnr_ran = true;

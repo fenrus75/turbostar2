@@ -24,7 +24,7 @@ nlohmann::json verilog_update_timing_validator::get_parameters_schema() const
 			}},
 			{"target", {
 				{"type", "string"},
-				{"enum", {"Generic LUT4", "Generic LUT6", "Generic Gates", "iCE40", "ECP5"}},
+				{"enum", {"Generic LUT4", "Generic LUT6", "Generic Gates", "iCE40", "ECP5", "XC7"}},
 				{"description", "Optional. Synthesis/timing target mode. Defaults to 'Generic LUT4'."}
 			}},
 			{"timeout_sec", {
@@ -78,11 +78,15 @@ bool verilog_update_timing_validator::validate_args_impl(/* untrusted */ const n
 		args_.target_mode = raw_json["Target"].get<std::string>();
 	}
 
+	if (args_.target_mode == "xc7" || args_.target_mode == "artix7" || args_.target_mode == "Artix-7" ||
+	    args_.target_mode == "xilinx") {
+		args_.target_mode = "XC7";
+	}
 	if (!args_.target_mode.empty() &&
 	    args_.target_mode != "Generic LUT4" && args_.target_mode != "Generic LUT6" &&
 	    args_.target_mode != "Generic Gates" && args_.target_mode != "iCE40" &&
-	    args_.target_mode != "ECP5") {
-		out_error = "Invalid 'target' parameter: must be 'Generic LUT4', 'Generic LUT6', 'Generic Gates', 'iCE40', or 'ECP5'";
+	    args_.target_mode != "ECP5" && args_.target_mode != "XC7") {
+		out_error = "Invalid 'target' parameter: must be 'Generic LUT4', 'Generic LUT6', 'Generic Gates', 'iCE40', 'ECP5', or 'XC7'";
 		return false;
 	}
 

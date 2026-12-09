@@ -1536,7 +1536,7 @@ std::string netlist_graph_analyzer::format_area_markdown(std::string_view target
 		md += std::format("- **LUTs**: {} | **Flip-Flops**: {}",
 		                  area_summary_.lut_count,
 		                  area_summary_.ff_count);
-		if (area_summary_.carry_count > 0 || target_mode == "iCE40" || target_mode == "ECP5") {
+		if (area_summary_.carry_count > 0 || target_mode == "iCE40" || target_mode == "ECP5" || target_mode == "XC7") {
 			md += std::format(" | **Carry**: {}", area_summary_.carry_count);
 		}
 		if (area_summary_.other_comb_count > 0) {
@@ -2677,6 +2677,12 @@ bool netlist_graph_analyzer::synthesize_and_load(std::string_view module_name, s
 			synth_pipeline = std::format("synth_ecp5 -abc9 -json {}", quoted_tmp_json);
 		} else {
 			synth_pipeline = std::format("synth_ecp5 -abc9 -top {} -json {}", module_name, quoted_tmp_json);
+		}
+	} else if (target_mode == "XC7" || target_mode == "Artix-7") {
+		if (module_name.empty()) {
+			synth_pipeline = std::format("synth_xilinx -family xc7 -abc9 -json {}", quoted_tmp_json);
+		} else {
+			synth_pipeline = std::format("synth_xilinx -family xc7 -abc9 -top {} -json {}", module_name, quoted_tmp_json);
 		}
 	} else if (target_mode == "Generic LUT6") {
 		std::string top_arg = module_name.empty() ? "-auto-top" : std::format("-top {}", module_name);

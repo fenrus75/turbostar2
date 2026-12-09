@@ -29,7 +29,7 @@ nlohmann::json verilog_project_settings_validator::get_parameters_schema() const
 			}},
 			{"target", {
 				{"type", "string"},
-				{"description", "Target FPGA architecture (e.g. 'ice40', 'generic', 'ecp5')."}
+				{"description", "Target FPGA architecture (e.g. 'ice40', 'ecp5', 'xc7'/'artix7', 'generic')."}
 			}},
 			{"device", {
 				{"type", "string"},
@@ -111,7 +111,7 @@ bool verilog_project_settings_validator::validate_args_impl(const nlohmann::json
 	if (untrusted_args.contains("target") && untrusted_args["target"].is_string()) {
 		std::string untrusted_target = untrusted_args["target"].get<std::string>();
 		if (!untrusted_target.empty() && !verilog::fpga_project_settings::is_valid_target(untrusted_target)) {
-			out_error = "Invalid 'target' parameter: must be one of 'ice40', 'ecp5', 'generic', 'xilinx', or 'gowin'";
+			out_error = "Invalid 'target' parameter: must be one of 'ice40', 'ecp5', 'xc7', 'artix7', 'xilinx', 'generic', or 'gowin'";
 			return false;
 		}
 		args_.target = untrusted_target;

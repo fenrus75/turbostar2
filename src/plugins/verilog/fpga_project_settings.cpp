@@ -122,7 +122,8 @@ bool fpga_project_settings::is_valid_verilog_identifier(std::string_view untrust
 bool fpga_project_settings::is_valid_target(std::string_view untrusted_target) noexcept
 {
 	return untrusted_target == "ice40" || untrusted_target == "ecp5" || untrusted_target == "generic" ||
-	       untrusted_target == "xilinx" || untrusted_target == "gowin";
+	       untrusted_target == "xilinx" || untrusted_target == "xc7" || untrusted_target == "artix7" ||
+	       untrusted_target == "gowin";
 }
 
 bool fpga_project_settings::format_safe_device_flag(std::string_view untrusted_device,

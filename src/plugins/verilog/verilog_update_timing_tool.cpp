@@ -87,6 +87,8 @@ std::string verilog_update_timing_tool::execute_with_handle(agentlib::tool_conte
 			target_mode = "iCE40";
 		} else if (cfg.target == "ecp5") {
 			target_mode = "ECP5";
+		} else if (cfg.target == "xc7" || cfg.target == "artix7" || cfg.target == "xilinx") {
+			target_mode = "XC7";
 		}
 	}
 

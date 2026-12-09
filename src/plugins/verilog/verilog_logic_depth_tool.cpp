@@ -54,6 +54,8 @@ std::string verilog_logic_depth_tool::execute(agentlib::tool_context &ctx)
 				target_mode = "iCE40";
 			} else if (cfg.target == "ecp5") {
 				target_mode = "ECP5";
+			} else if (cfg.target == "xc7" || cfg.target == "artix7" || cfg.target == "xilinx") {
+				target_mode = "XC7";
 			}
 		}
 

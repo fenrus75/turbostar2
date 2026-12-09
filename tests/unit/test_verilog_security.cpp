@@ -967,6 +967,48 @@ void test_formal_parallel_workdir_and_task_locks(const fs::path &tmp_dir)
 	tools::verilog_formal_tool::reset_session_hints_for_test();
 }
 
+void test_artix7_xc7_target_support(const fs::path &sandbox_base)
+{
+	// 1. fpga_project_settings accepts xc7, artix7, and xilinx targets.
+	assert(verilog::fpga_project_settings::is_valid_target("xc7"));
+	assert(verilog::fpga_project_settings::is_valid_target("artix7"));
+	assert(verilog::fpga_project_settings::is_valid_target("xilinx"));
+
+	const fs::path proj_dir = sandbox_base / "xc7_proj";
+	std::error_code ec;
+	fs::create_directories(proj_dir, ec);
+
+	agentlib::file_security_manager sec;
+	sec.set_working_directory(proj_dir.string());
+	sec.add_allowed_root(proj_dir, agentlib::access_type::write);
+	agentlib::tool_context ctx;
+	ctx.fs_security = sec;
+
+	// 2. verilog_project_settings_validator accepts xc7, artix7, xilinx.
+	tools::verilog_project_settings_validator settings_val;
+	std::string err;
+	for (const char *tgt : {"xc7", "artix7", "xilinx"}) {
+		assert(settings_val.validate_args(
+			nlohmann::json{{"action", "set"}, {"target", tgt}}, ctx, err));
+	}
+
+	// 3. verilog_logic_depth_validator & verilog_update_timing_validator accept XC7 and aliases.
+	tools::verilog_logic_depth_validator depth_val;
+	tools::verilog_update_timing_validator timing_val;
+	for (const char *tgt : {"XC7", "xc7", "artix7", "Artix-7", "xilinx"}) {
+		assert(depth_val.validate_args(
+			nlohmann::json{{"module", "alu"}, {"target", tgt}}, ctx, err));
+		assert(timing_val.validate_args(
+			nlohmann::json{{"path", "."}, {"target", tgt}}, ctx, err));
+	}
+
+	// 4. yosys_netlist_reader::normalize_net_name strips Xilinx 7-series techmap suffixes.
+	assert(verilog::yosys_netlist_reader::normalize_net_name("alu_sum_CARRY4_CO_CARRY4_CI") == "alu_sum");
+	assert(verilog::yosys_netlist_reader::normalize_net_name("dec_valid_LUT6_O_LUT6_I0") == "dec_valid");
+	assert(verilog::yosys_netlist_reader::normalize_net_name("pipe_q_FDRE_Q") == "pipe_q");
+	assert(verilog::yosys_netlist_reader::normalize_net_name("mux_out_MUXF7_O_MUXF8_I0") == "mux_out");
+}
+
 } // namespace
 
 int main()
@@ -993,6 +1035,7 @@ int main()
 	test_yosys_scc_parsing_and_attribution(tmp_dir);
 	test_verilog_include_dirs_and_yosys_flags(tmp_dir);
 	test_formal_parallel_workdir_and_task_locks(tmp_dir);
+	test_artix7_xc7_target_support(tmp_dir);
 
 	fs::remove_all(tmp_dir, ec);
 	std::cout << "All test_verilog_security tests passed!\n";
