@@ -1,0 +1,13 @@
+Source: turbostar
+Section: utils
+Priority: optional
+Maintainer: Arjan van de Ven <arjanvandeven@gmail.com
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.6.2
+Homepage: https://www.turbostar.com
+
+Package: turbostar
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Description: The turbostar editor, AI harness, mcp server and verilog tools
+ The turbostar editor provides a "worstar" like editor with the looks from the Turbo Pascal era.
