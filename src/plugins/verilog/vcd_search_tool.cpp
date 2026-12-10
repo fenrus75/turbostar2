@@ -56,7 +56,7 @@ std::string vcd_search_tool::execute(agentlib::tool_context &ctx)
 		if (lookup_name.starts_with("x:") || lookup_name.starts_with("b:")) {
 			lookup_name.remove_prefix(2);
 		}
-		const auto *target_sig = parser.find_signal(lookup_name);
+		const auto *target_sig = parser.find_signal(lookup_name, args_.scope);
 		if (!target_sig) {
 			set_failure(ctx, std::format("Signal '{}' not found in VCD file", cond.signal));
 			if (verilog::fpga_project_settings::is_cli_mode()) {
@@ -83,7 +83,9 @@ std::string vcd_search_tool::execute(agentlib::tool_context &ctx)
 		args_.end_time,
 		0, // unlimited rows
 		sample_err,
-		false // collapse_idle = false
+		false, // collapse_idle = false
+		'x',
+		args_.scope
 	);
 
 	if (!sample_err.empty()) {

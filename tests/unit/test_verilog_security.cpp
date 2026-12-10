@@ -7,6 +7,7 @@
 #include "plugins/verilog/netlist_graph_analyzer.h"
 #include "plugins/verilog/nextpnr_timing_analyzer.h"
 #include "plugins/verilog/vcd_parser_cache.h"
+#include "plugins/verilog/vcd_search_validator.h"
 #include "plugins/verilog/vcd_signal_labels_validator.h"
 #include "plugins/verilog/vcd_signal_qualifier_validator.h"
 #include "plugins/verilog/vcd_wave_validator.h"
@@ -1079,6 +1080,47 @@ void test_sv_package_ordering_hierarchy_and_slang(const fs::path &sandbox_base)
 	}
 }
 
+void test_vcd_search_condition_and_scope(const fs::path &sandbox_base)
+{
+	const fs::path proj_dir = sandbox_base / "vcd_search_proj";
+	const fs::path vcd_file = proj_dir / "wave" / "dump.vcd";
+	write_text_file(vcd_file, "$timescale 1ns $end\n$enddefinitions $end\n#0\n");
+
+	agentlib::file_security_manager sec;
+	sec.set_working_directory(proj_dir.string());
+	sec.add_allowed_root(proj_dir, agentlib::access_type::read);
+	agentlib::tool_context ctx;
+	ctx.fs_security = sec;
+
+	tools::vcd_search_validator val;
+	std::string err;
+
+	// Exact shorthand form: condition + scope
+	assert(val.validate_args(
+		nlohmann::json{
+			{"path", "wave/dump.vcd"},
+			{"condition", "cur_ip == 0x26"},
+			{"scope", "cpu386_stack_tb.dut32.u_pipe_fetch"}
+		},
+		ctx, err));
+
+	// Multi-clause && expression
+	assert(val.validate_args(
+		nlohmann::json{
+			{"path", "wave/dump.vcd"},
+			{"condition", "valid == 1 && cur_ip == 0x26"}
+		},
+		ctx, err));
+
+	// Malformed condition (missing operator) must fail validation cleanly
+	assert(!val.validate_args(
+		nlohmann::json{
+			{"path", "wave/dump.vcd"},
+			{"condition", "cur_ip_without_value"}
+		},
+		ctx, err));
+}
+
 } // namespace
 
 int main()
@@ -1107,6 +1149,7 @@ int main()
 	test_formal_parallel_workdir_and_task_locks(tmp_dir);
 	test_artix7_xc7_target_support(tmp_dir);
 	test_sv_package_ordering_hierarchy_and_slang(tmp_dir);
+	test_vcd_search_condition_and_scope(tmp_dir);
 
 	fs::remove_all(tmp_dir, ec);
 	std::cout << "All test_verilog_security tests passed!\n";

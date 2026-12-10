@@ -21,6 +21,7 @@ struct vcd_search_args {
 	// Kept for backward compatibility and single-signal convenience:
 	std::string signal;
 	std::string value;
+	std::string scope; // Optional preferred hierarchy scope for disambiguating short signal names
 	std::string clock_signal;
 	std::string edge{"posedge"}; // "posedge", "negedge", "both"
 	std::string direction{"forward"}; // "forward", "backward"

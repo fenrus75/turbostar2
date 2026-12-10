@@ -2,6 +2,7 @@
 #include "agentlib/json_utils.h"
 #include "agentlib/tool_registry.h"
 #include "plugins/verilog/verilog_module_scanner.h"
+#include <cctype>
 #include <format>
 namespace tools
 {
@@ -25,8 +26,16 @@ nlohmann::json vcd_search_validator::get_parameters_schema() const
 			}},
 			{"conditions", {
 				{"type", "object"},
-				{"description", "Key-value map of signal names to expected values to match simultaneously (logical AND), e.g. {\"valid\": \"1\", \"opcode\": \"0x36\"}. Can be used instead of 'signal' and 'value'."},
+				{"description", "Key-value map of signal names to expected values to match simultaneously (logical AND), e.g. {\"valid\": \"1\", \"opcode\": \"0x36\"}. Can be used instead of 'signal'/'value' or 'condition'."},
 				{"additionalProperties", {{"type", "string"}}}
+			}},
+			{"condition", {
+				{"type", "string"},
+				{"description", "Shorthand equality expression string (supports '&&'-separated clauses), e.g. \"cur_ip == 0x26\" or \"valid == 1 && opcode == 0x36\"."}
+			}},
+			{"scope", {
+				{"type", "string"},
+				{"description", "Optional VCD hierarchy scope prefix used to disambiguate short signal names (e.g. 'tb.dut.u_fetch')."}
 			}},
 			{"signal", {
 				{"type", "string"},
@@ -151,6 +160,52 @@ bool vcd_search_validator::validate_args_impl(/* untrusted */ const nlohmann::js
 		}
 	}
 
+	if (raw_json.contains("condition")) {
+		if (!raw_json["condition"].is_string()) {
+			out_error = "Argument 'condition' must be a string expression such as \"cur_ip == 0x26\"";
+			return false;
+		}
+		std::string untrusted_expr = raw_json["condition"].get<std::string>();
+		auto trim_ws = [](std::string_view sv) -> std::string_view {
+			while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) sv.remove_prefix(1);
+			while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) sv.remove_suffix(1);
+			return sv;
+		};
+		size_t pos = 0;
+		while (pos < untrusted_expr.size()) {
+			size_t amp = untrusted_expr.find("&&", pos);
+			std::string_view clause = (amp == std::string::npos)
+			                              ? std::string_view(untrusted_expr).substr(pos)
+			                              : std::string_view(untrusted_expr).substr(pos, amp - pos);
+			pos = (amp == std::string::npos) ? untrusted_expr.size() : amp + 2;
+			clause = trim_ws(clause);
+			if (clause.empty()) {
+				continue;
+			}
+			size_t eq_pos = clause.find("==");
+			size_t eq_len = 2;
+			if (eq_pos == std::string_view::npos) {
+				eq_pos = clause.find('=');
+				eq_len = 1;
+			}
+			if (eq_pos == std::string_view::npos) {
+				out_error = std::format("Invalid 'condition' clause '{}': expected '<signal> == <value>'", clause);
+				return false;
+			}
+			std::string_view sig = trim_ws(clause.substr(0, eq_pos));
+			std::string_view val = trim_ws(clause.substr(eq_pos + eq_len));
+			if (sig.empty() || val.empty()) {
+				out_error = std::format("Invalid 'condition' clause '{}': signal and value must be non-empty", clause);
+				return false;
+			}
+			args_.conditions.push_back({std::string(sig), std::string(val)});
+		}
+	}
+
+	if (raw_json.contains("scope") && raw_json["scope"].is_string()) {
+		args_.scope = raw_json["scope"].get<std::string>();
+	}
+
 	if (raw_json.contains("signal") && raw_json["signal"].is_string() && !raw_json["signal"].get<std::string>().empty()) {
 		std::string untrusted_sig = raw_json["signal"].get<std::string>();
 		std::string untrusted_val = (raw_json.contains("value") && raw_json["value"].is_string()) ? raw_json["value"].get<std::string>() : "";
@@ -174,7 +229,7 @@ bool vcd_search_validator::validate_args_impl(/* untrusted */ const nlohmann::js
 	}
 
 	if (args_.conditions.empty()) {
-		out_error = "Must provide either 'conditions' (key-value map of signals to values) or both 'signal' and 'value'";
+		out_error = "Must provide 'conditions' (map), 'condition' (e.g. \"sig == 0x26\"), or both 'signal' and 'value'";
 		return false;
 	}
 
