@@ -65,8 +65,20 @@ class vcd_parser
 	// Parse header only (definitions, timescale, signals) - fast
 	bool parse_header(std::string_view untrusted_path, std::string &out_error);
 
+	// Parse header only from an in-memory/mmap buffer
+	bool parse_header_buffer(std::string_view content, std::string &out_error, std::string_view display_path = "");
+
 	// Parse full simulation data
 	bool parse_all(std::string_view untrusted_path, std::string &out_error);
+
+	// Parse full simulation data from an in-memory/mmap buffer
+	bool parse_all_buffer(std::string_view content, std::string &out_error, std::string_view display_path = "");
+
+	// Optional qualifier hooks (wired by TurboStar's vcd_label_manager when linked;
+	// left null in standalone libturbovcd builds so vcd_parser has zero external dependencies).
+	using qualifier_lookup_fn = std::pair<std::string, bool> (*)(std::string_view file_path, std::string_view full_name);
+	using qualifier_valid_fn = bool (*)(std::string_view raw_val, bool active_low);
+	static void set_qualifier_hooks(qualifier_lookup_fn lookup, qualifier_valid_fn is_valid) noexcept;
 
 	// Metadata accessors
 	const std::string &get_date() const noexcept { return date_; }
@@ -127,6 +139,12 @@ class vcd_parser
 
 	// Return the earliest simulation timestamp the signal has held its value at target_time
 	uint64_t get_signal_since_time(const vcd_signal &sig, uint64_t target_time) const;
+
+	// O(log N) point-in-time raw VCD value lookup for a signal at target_time.
+	// Returns std::nullopt if no transition occurred at or before target_time.
+	// When out_since_time is non-null, writes the earliest timestamp the signal held this value.
+	std::optional<std::string_view> value_at(const vcd_signal &sig, uint64_t target_time,
+	                                         uint64_t *out_since_time = nullptr) const noexcept;
 
 	// Extract clock edge timestamps for a given clock signal and edge mode ("posedge", "negedge", "both")
 	std::vector<uint64_t> get_clock_edge_times(

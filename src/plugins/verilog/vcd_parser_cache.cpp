@@ -1,5 +1,6 @@
 #include "plugins/verilog/vcd_parser_cache.h"
 #include "fs_utils.h"
+#include "mapped_file.h"
 #include "plugins/verilog/vcd_parser.h"
 #include <format>
 #include <set>
@@ -49,9 +50,16 @@ std::shared_ptr<const vcd_parser> vcd_parser_cache::get_or_parse(std::string_vie
 		}
 	}
 
-	// 2. Cache miss: Parse file outside lock to avoid blocking other threads
+	// 2. Cache miss: Parse file outside lock to avoid blocking other threads.
+	// Open via mapped_file so compressed VCDs (.vcd.zst / .vcd.gz) work transparently.
+	mapped_file mf;
+	std::string map_err;
+	if (!mf.open(safe_path, map_err, /*populate=*/true)) {
+		out_error = std::format("Failed to open VCD file '{}': {}", safe_path, map_err);
+		return nullptr;
+	}
 	auto new_parser = std::make_shared<vcd_parser>();
-	if (!new_parser->parse_all(safe_path, out_error)) {
+	if (!new_parser->parse_all_buffer(mf.string_view(), out_error, safe_path)) {
 		return nullptr;
 	}
 

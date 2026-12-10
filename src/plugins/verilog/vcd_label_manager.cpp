@@ -1,4 +1,5 @@
 #include "vcd_label_manager.h"
+#include "plugins/verilog/vcd_parser.h"
 #include "plugins/verilog/verilog_module_scanner.h"
 #include <algorithm>
 #include <cctype>
@@ -38,6 +39,28 @@ vcd_label_manager &vcd_label_manager::get_instance()
 	static vcd_label_manager instance;
 	return instance;
 }
+
+namespace
+{
+
+// Automatically wire TurboStar's qualifier lookup hooks into vcd_parser whenever
+// vcd_label_manager is linked (omitted in standalone libturbovcd.so builds).
+struct vcd_qualifier_hook_registrar {
+	vcd_qualifier_hook_registrar() noexcept
+	{
+		vcd_parser::set_qualifier_hooks(
+			[](std::string_view file_path, std::string_view full_name) -> std::pair<std::string, bool> {
+				return vcd_label_manager::get_instance().find_qualifier(file_path, full_name);
+			},
+			[](std::string_view raw_val, bool active_low) -> bool {
+				return vcd_label_manager::is_qualifier_valid(raw_val, active_low);
+			}
+		);
+	}
+};
+const vcd_qualifier_hook_registrar g_vcd_qualifier_hook_registrar{};
+
+} // namespace
 
 namespace
 {

@@ -204,6 +204,12 @@ test_verilog_security = executable('test_verilog_security',
   include_directories: inc)
 test('unit_verilog_security', test_verilog_security, suite: 'plugins')
 
+test_turbovcd = executable('test_turbovcd',
+  ['unit/test_turbovcd.cpp'],
+  dependencies : [turbovcd_dep],
+  include_directories: inc)
+test('unit_turbovcd', test_turbovcd, suite: 'plugins')
+
 test_mcp_client_setup = executable('test_mcp_client_setup',
   ['unit/test_mcp_client_setup.cpp'],
   dependencies : [agent_dep],

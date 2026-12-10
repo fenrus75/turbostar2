@@ -268,3 +268,33 @@ verilog_plugin = shared_module('verilog',
   name_prefix: '',
   install_dir: plugin_dir
 )
+
+# Standalone zero-dependency shared library for external C/C++/Python VCD analysis tools.
+# TurboStar binaries continue to link vcd_parser.cpp directly via libverilog_core.a.
+libturbovcd = shared_library('turbovcd',
+  ['verilog/vcd_parser.cpp',
+   'verilog/turbovcd_c.cpp'],
+  include_directories: inc,
+  gnu_symbol_visibility: 'hidden',
+  version: '0.1.0',
+  soversion: '0',
+  install: true
+)
+
+turbovcd_dep = declare_dependency(
+  link_with: libturbovcd,
+  include_directories: inc
+)
+
+install_headers('verilog/turbovcd.h')
+
+install_data('verilog/turbovcd.py',
+  install_dir: get_option('datadir') / 'turbostar' / 'python'
+)
+
+pkg = import('pkgconfig')
+pkg.generate(libturbovcd,
+  name: 'turbovcd',
+  description: 'Fast mmap-backed VCD waveform parser and selective clock-edge streaming library',
+  version: meson.project_version()
+)

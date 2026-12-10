@@ -1,19 +1,85 @@
 #include "vcd_parser.h"
-#include "mapped_file.h"
-#include "vcd_label_manager.h"
 #include <algorithm>
-#include <charconv>
-#include <fstream>
-#include <format>
-#include <sstream>
+#include <atomic>
 #include <cctype>
-#include <ctre.hpp>
+#include <charconv>
+#include <fcntl.h>
+#include <format>
+#include <fstream>
+#include <sstream>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace verilog
 {
 
 namespace
 {
+
+std::atomic<vcd_parser::qualifier_lookup_fn> g_qualifier_lookup{nullptr};
+std::atomic<vcd_parser::qualifier_valid_fn> g_qualifier_valid{nullptr};
+
+// Lightweight RAII read-only POSIX mmap for standalone zero-dependency file loading.
+class scoped_mmap_ro
+{
+      public:
+	~scoped_mmap_ro() { close(); }
+
+	bool open(std::string_view untrusted_path, bool populate, std::string &out_error)
+	{
+		close();
+		std::string path_str(untrusted_path);
+		int fd = ::open(path_str.c_str(), O_RDONLY | O_CLOEXEC);
+		if (fd < 0) {
+			out_error = std::format("Failed to open VCD file: {}", untrusted_path);
+			return false;
+		}
+		struct stat st {};
+		if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+			::close(fd);
+			out_error = std::format("VCD path is not a regular file: {}", untrusted_path);
+			return false;
+		}
+		size_ = static_cast<size_t>(st.st_size);
+		if (size_ == 0) {
+			::close(fd);
+			return true;
+		}
+		int flags = MAP_PRIVATE;
+#ifdef MAP_POPULATE
+		if (populate) {
+			flags |= MAP_POPULATE;
+		}
+#else
+		(void)populate;
+#endif
+		void *ptr = ::mmap(nullptr, size_, PROT_READ, flags, fd, 0);
+		::close(fd);
+		if (ptr == MAP_FAILED) {
+			size_ = 0;
+			out_error = std::format("Failed to mmap VCD file: {}", untrusted_path);
+			return false;
+		}
+		data_ = static_cast<const char *>(ptr);
+		return true;
+	}
+
+	std::string_view view() const noexcept { return {data_, size_}; }
+
+      private:
+	void close() noexcept
+	{
+		if (data_ != nullptr && size_ > 0) {
+			::munmap(const_cast<char *>(data_), size_);
+		}
+		data_ = nullptr;
+		size_ = 0;
+	}
+
+	const char *data_{nullptr};
+	size_t size_{0};
+};
 
 std::string binary_to_hex(std::string_view bin)
 {
@@ -107,21 +173,28 @@ bool wildcard_match(std::string_view pattern, std::string_view text)
 
 } // namespace
 
+void vcd_parser::set_qualifier_hooks(qualifier_lookup_fn lookup, qualifier_valid_fn is_valid) noexcept
+{
+	g_qualifier_lookup.store(lookup, std::memory_order_release);
+	g_qualifier_valid.store(is_valid, std::memory_order_release);
+}
+
 bool vcd_parser::parse_header(std::string_view untrusted_path, std::string &out_error)
 {
-	mapped_file mf;
-	std::string map_err;
-	if (!mf.open(untrusted_path, map_err, /*populate=*/false)) {
-		out_error = std::format("Failed to open VCD file: {}", untrusted_path);
+	scoped_mmap_ro mf;
+	if (!mf.open(untrusted_path, /*populate=*/false, out_error)) {
 		return false;
 	}
+	return parse_header_buffer(mf.view(), out_error, untrusted_path);
+}
 
-	std::string_view full_sv = mf.string_view();
-	size_t enddef_pos = full_sv.find("$enddefinitions");
-	std::string_view header_sv = full_sv;
+bool vcd_parser::parse_header_buffer(std::string_view content, std::string &out_error, std::string_view display_path)
+{
+	size_t enddef_pos = content.find("$enddefinitions");
+	std::string_view header_sv = content;
 	if (enddef_pos != std::string_view::npos) {
-		size_t nl = full_sv.find('\n', enddef_pos);
-		header_sv = (nl != std::string_view::npos) ? full_sv.substr(0, nl + 1) : full_sv;
+		size_t nl = content.find('\n', enddef_pos);
+		header_sv = (nl != std::string_view::npos) ? content.substr(0, nl + 1) : content;
 	}
 
 	parse_header_tokens(header_sv, out_error);
@@ -130,28 +203,28 @@ bool vcd_parser::parse_header(std::string_view untrusted_path, std::string &out_
 	}
 
 	header_parsed_ = true;
-	file_path_ = std::string(untrusted_path);
+	file_path_ = std::string(display_path);
 	return true;
 }
 
 bool vcd_parser::parse_all(std::string_view untrusted_path, std::string &out_error)
 {
-	mapped_file mf;
-	std::string map_err;
-	if (!mf.open(untrusted_path, map_err, /*populate=*/true)) {
-		out_error = std::format("Failed to open VCD file: {}", untrusted_path);
+	scoped_mmap_ro mf;
+	if (!mf.open(untrusted_path, /*populate=*/true, out_error)) {
 		return false;
 	}
+	return parse_all_buffer(mf.view(), out_error, untrusted_path);
+}
 
-	std::string_view content = mf.string_view();
-
+bool vcd_parser::parse_all_buffer(std::string_view content, std::string &out_error, std::string_view display_path)
+{
 	parse_header_tokens(content, out_error);
 	if (!out_error.empty()) {
 		return false;
 	}
 
 	header_parsed_ = true;
-	file_path_ = std::string(untrusted_path);
+	file_path_ = std::string(display_path);
 
 	parse_body_tokens(content);
 	data_parsed_ = true;
@@ -693,11 +766,10 @@ std::vector<vcd_sample_point> vcd_parser::sample_wave(
 		last_resolved_scope = desc.signal->scope;
 		desc.sig_trans = get_transitions(desc.signal->id_code);
 
-		// Check if signal has a qualifier bound in vcd_label_manager
-		auto [qual_name, active_low] = use_qualifiers
-			? verilog::vcd_label_manager::get_instance().find_qualifier(
-				file_path_, desc.signal->full_name
-			)
+		// Check if signal has a qualifier bound via registered qualifier hooks
+		auto qual_lookup = g_qualifier_lookup.load(std::memory_order_acquire);
+		auto [qual_name, active_low] = (use_qualifiers && qual_lookup != nullptr)
+			? qual_lookup(file_path_, desc.signal->full_name)
 			: std::pair<std::string, bool>{"", false};
 		if (!qual_name.empty()) {
 			desc.qualifier_signal = find_signal(qual_name, desc.signal->scope);
@@ -805,7 +877,10 @@ std::vector<vcd_sample_point> vcd_parser::sample_wave(
 			// Check qualifier validity if present
 			bool is_valid = true;
 			if (r.qualifier_signal) {
-				is_valid = verilog::vcd_label_manager::is_qualifier_valid(r.cur_qual_val, r.qualifier_active_low);
+				auto qual_valid = g_qualifier_valid.load(std::memory_order_acquire);
+				if (qual_valid != nullptr) {
+					is_valid = qual_valid(r.cur_qual_val, r.qualifier_active_low);
+				}
 			}
 
 			if (!is_valid) {
@@ -973,9 +1048,10 @@ vcd_signal_stats vcd_parser::compute_signal_stats(
 			to_tick = std::min(to_tick, total_cycles - 1);
 
 			// Check if signal has a registered qualifier
-			auto [qual_name, active_low] = verilog::vcd_label_manager::get_instance().find_qualifier(
-				file_path_, sig.full_name
-			);
+			auto qual_lookup = g_qualifier_lookup.load(std::memory_order_acquire);
+			auto [qual_name, active_low] = (qual_lookup != nullptr)
+				? qual_lookup(file_path_, sig.full_name)
+				: std::pair<std::string, bool>{"", false};
 			const vcd_signal *qual_sig = !qual_name.empty() ? find_signal(qual_name, sig.scope) : nullptr;
 			const auto *qual_transitions = qual_sig ? get_transitions(qual_sig->id_code) : nullptr;
 
@@ -999,7 +1075,10 @@ vcd_signal_stats vcd_parser::compute_signal_stats(
 						cur_qual_val = qvec[qual_idx].value;
 						++qual_idx;
 					}
-					is_valid = verilog::vcd_label_manager::is_qualifier_valid(cur_qual_val, active_low);
+					auto qual_valid = g_qualifier_valid.load(std::memory_order_acquire);
+					if (qual_valid != nullptr) {
+						is_valid = qual_valid(cur_qual_val, active_low);
+					}
 				}
 
 				if (!is_valid) {
@@ -1095,6 +1174,42 @@ uint64_t vcd_parser::get_signal_since_time(const vcd_signal &sig, uint64_t targe
 		}
 	}
 	return change_time;
+}
+
+std::optional<std::string_view> vcd_parser::value_at(const vcd_signal &sig, uint64_t target_time,
+                                                     uint64_t *out_since_time) const noexcept
+{
+	auto it = id_transitions_.find(sig.id_code);
+	if (it == id_transitions_.end() || it->second.empty()) {
+		return std::nullopt;
+	}
+
+	const auto &transitions = it->second;
+	auto up = std::upper_bound(
+		transitions.begin(), transitions.end(), target_time,
+		[](uint64_t t, const vcd_transition &entry) noexcept { return t < entry.timestamp; }
+	);
+	if (up == transitions.begin()) {
+		return std::nullopt;
+	}
+	--up;
+
+	std::string_view val_at_target = up->value;
+	if (out_since_time != nullptr) {
+		uint64_t change_time = up->timestamp;
+		auto scan = up;
+		while (scan != transitions.begin()) {
+			auto prev = std::prev(scan);
+			if (prev->value == val_at_target) {
+				change_time = prev->timestamp;
+				scan = prev;
+			} else {
+				break;
+			}
+		}
+		*out_since_time = change_time;
+	}
+	return val_at_target;
 }
 
 std::vector<uint64_t> vcd_parser::get_clock_edge_times(
