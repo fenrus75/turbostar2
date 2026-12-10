@@ -315,8 +315,15 @@ class TurboVCD:
         start_time: int = 0,
         end_time: int = 0,
         scope: Optional[str] = None,
+        wide_as_int: bool = True,
     ) -> Iterator[Tuple[int, int, Tuple[int, ...], Tuple[int, ...]]]:
-        """Stream (tick, timestamp, values_tuple, flags_tuple) on every matching clock edge."""
+        """Stream (tick, timestamp, values_tuple, flags_tuple) on every matching clock edge.
+
+        When wide_as_int=True (default), signals wider than 64 bits (VAL_WIDE) are decoded
+        from turbovcd_iter_raw_str() into full arbitrary-precision Python ints so bits(val, hi, lo)
+        works seamlessly on wide structs (e.g. 632-bit pipeline bundles). Any X/Z bits decode as 0
+        while flags[i] still reports VAL_HAS_X / VAL_HAS_Z / VAL_WIDE.
+        """
         clk_idx = self._resolve_idx(clock, scope)
         sig_indices = [self._resolve_idx(s, scope) for s in signals]
         n = len(sig_indices)
@@ -327,10 +334,31 @@ class TurboVCD:
         if not it:
             raise ValueError(f"Failed to create VCD iterator (clock={clock!r}, edge={edge!r})")
         row = _RowStruct()
+        xz_mask = VAL_HAS_X | VAL_HAS_Z
         try:
             while self._lib.turbovcd_iter_next(it, ctypes.byref(row)):
-                vals = tuple(int(row.values[i]) for i in range(n)) if n > 0 else ()
-                flgs = tuple(int(row.flags[i]) for i in range(n)) if n > 0 else ()
+                if n == 0:
+                    yield (int(row.tick), int(row.timestamp), (), ())
+                    continue
+                flgs = tuple(int(row.flags[i]) for i in range(n))
+                if wide_as_int:
+                    vals_list = []
+                    for i in range(n):
+                        flg = flgs[i]
+                        if flg & VAL_WIDE:
+                            raw = self._lib.turbovcd_iter_raw_str(it, i)
+                            if not raw:
+                                vals_list.append(0)
+                            elif flg & xz_mask:
+                                s = raw.decode("ascii", errors="ignore").lower().replace("x", "0").replace("z", "0")
+                                vals_list.append(int(s, 2) if s else 0)
+                            else:
+                                vals_list.append(int(raw, 2))
+                        else:
+                            vals_list.append(int(row.values[i]))
+                    vals = tuple(vals_list)
+                else:
+                    vals = tuple(int(row.values[i]) for i in range(n))
                 yield (int(row.tick), int(row.timestamp), vals, flgs)
         finally:
             self._lib.turbovcd_iter_destroy(it)

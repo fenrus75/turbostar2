@@ -2,6 +2,7 @@
 
 #include <optional>
 #include <string>
+#include <vector>
 #include "agentlib/background_task_manager.h"
 #include "agentlib/llm_tool_action.h"
 
@@ -24,6 +25,7 @@ struct verilog_simulate_args {
 	bool coverage{false};
 	bool gate_toggles{false};
 	bool include_formal{true};
+	std::vector<std::string> plusargs;
 };
 
 class verilog_simulate_tool : public agentlib::llm_tool_action

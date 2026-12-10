@@ -19,6 +19,7 @@
 #include "plugins/verilog/verilog_project_map_tool.h"
 #include "plugins/verilog/verilog_project_map_validator.h"
 #include "plugins/verilog/verilog_project_settings_validator.h"
+#include "plugins/verilog/verilog_simulate_validator.h"
 #include "plugins/verilog/verilog_update_timing_validator.h"
 #include "plugins/verilog/yosys_netlist_reader.h"
 #include "test_watchdog.h"
@@ -1010,9 +1011,22 @@ void test_artix7_xc7_target_support(const fs::path &sandbox_base)
 	assert(verilog::yosys_netlist_reader::normalize_net_name("mux_out_MUXF7_O_MUXF8_I0") == "mux_out");
 }
 
-void test_sv_package_ordering_hierarchy_and_slang(const fs::path &sandbox_base)
+void test_sv_package_ordering_hierarchy_and_slang(const fs::path & /*sandbox_base*/)
 {
-	const fs::path proj_dir = sandbox_base / "sv_pkg_proj";
+	// Place under current working directory (not /tmp) so systemd-run PrivateTmp sandboxes
+	// inside execute_command_sync can see the test RTL files when running yosys -m slang.
+	const fs::path proj_dir = fs::current_path() / ".turbostar_test_sv_pkg";
+	std::error_code ec;
+	fs::remove_all(proj_dir, ec);
+	struct scoped_dir_cleanup {
+		fs::path dir;
+		~scoped_dir_cleanup()
+		{
+			std::error_code rm_ec;
+			fs::remove_all(dir, rm_ec);
+		}
+	} cleanup{proj_dir};
+
 	const fs::path src_dir = proj_dir / "src";
 	const fs::path z_pkg = src_dir / "z_types_pkg.sv";
 	const fs::path m_pkg = src_dir / "m_ops_pkg.sv";
@@ -1076,6 +1090,9 @@ void test_sv_package_ordering_hierarchy_and_slang(const fs::path &sandbox_base)
 		verilog::netlist_graph_analyzer analyzer;
 		std::string synth_err;
 		bool ok = analyzer.synthesize_and_load("a_alu", hier_srcs, "Generic LUT4", synth_err, 60);
+		if (!ok) {
+			std::cerr << "test_sv_package_ordering_hierarchy_and_slang synth_err: " << synth_err << "\n";
+		}
 		assert(ok);
 	}
 }
@@ -1121,6 +1138,40 @@ void test_vcd_search_condition_and_scope(const fs::path &sandbox_base)
 		ctx, err));
 }
 
+void test_verilog_simulate_plusargs_validation(const fs::path &sandbox_base)
+{
+	const fs::path proj_dir = sandbox_base / "sim_plusargs_proj";
+	std::error_code ec;
+	fs::create_directories(proj_dir, ec);
+
+	agentlib::file_security_manager sec;
+	sec.set_working_directory(proj_dir.string());
+	sec.add_allowed_root(proj_dir, agentlib::access_type::read);
+	agentlib::tool_context ctx;
+	ctx.fs_security = sec;
+
+	tools::verilog_simulate_validator val;
+	std::string err;
+
+	// Valid plusargs
+	assert(val.validate_args(
+		nlohmann::json{{"plusargs", nlohmann::json::array({"+VCD_START=10000", "+VCD_END=10200", "+TRACE_FILE=wave/out.vcd"})}},
+		ctx, err));
+
+	// Missing '+' prefix rejected
+	assert(!val.validate_args(
+		nlohmann::json{{"plusargs", nlohmann::json::array({"VCD_START=10000"})}},
+		ctx, err));
+
+	// Shell injection metacharacters rejected
+	assert(!val.validate_args(
+		nlohmann::json{{"plusargs", nlohmann::json::array({"+VCD_START=10;id"})}},
+		ctx, err));
+	assert(!val.validate_args(
+		nlohmann::json{{"plusargs", nlohmann::json::array({"+VCD_START=$(whoami)"})}},
+		ctx, err));
+}
+
 } // namespace
 
 int main()
@@ -1150,6 +1201,7 @@ int main()
 	test_artix7_xc7_target_support(tmp_dir);
 	test_sv_package_ordering_hierarchy_and_slang(tmp_dir);
 	test_vcd_search_condition_and_scope(tmp_dir);
+	test_verilog_simulate_plusargs_validation(tmp_dir);
 
 	fs::remove_all(tmp_dir, ec);
 	std::cout << "All test_verilog_security tests passed!\n";

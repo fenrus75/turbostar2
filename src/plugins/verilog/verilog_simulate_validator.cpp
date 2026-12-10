@@ -75,6 +75,11 @@ nlohmann::json verilog_simulate_validator::get_parameters_schema() const
 			{"include_formal", {
 				{"type", "boolean"},
 				{"description", "When true (default), also compile bind-based formal property files from formal/*.sv so their assert/assume/cover statements run live during Verilator simulation."}
+			}},
+			{"plusargs", {
+				{"type", "array"},
+				{"items", {{"type", "string"}}},
+				{"description", "Optional Verilator runtime plusargs passed to each testbench binary (e.g. ['+VCD_START=10000', '+VCD_END=10200']). Each entry must start with '+' and contain only safe characters."}
 			}}
 		}},
 		{"required", nlohmann::json::array()}
@@ -212,6 +217,38 @@ bool verilog_simulate_validator::validate_args_impl(const nlohmann::json &untrus
 
 	if (untrusted_args.contains("wait_sec") && untrusted_args["wait_sec"].is_number_integer()) {
 		args_.wait_sec = std::clamp(untrusted_args["wait_sec"].get<int>(), 0, 120);
+	}
+
+	if (untrusted_args.contains("plusargs")) {
+		const auto &untrusted_pa = untrusted_args["plusargs"];
+		if (!untrusted_pa.is_array()) {
+			out_error = "Invalid 'plusargs' parameter: must be an array of '+'-prefixed strings";
+			return false;
+		}
+		if (untrusted_pa.size() > 64) {
+			out_error = "Invalid 'plusargs' parameter: too many entries (max 64)";
+			return false;
+		}
+		for (const auto &item : untrusted_pa) {
+			if (!item.is_string()) {
+				out_error = "Invalid 'plusargs' entry: every element must be a string";
+				return false;
+			}
+			std::string untrusted_arg = item.get<std::string>();
+			if (untrusted_arg.size() < 2 || untrusted_arg.size() > 256 || untrusted_arg[0] != '+') {
+				out_error = "Invalid 'plusargs' entry '" + untrusted_arg + "': must start with '+' and be 2..256 characters";
+				return false;
+			}
+			for (unsigned char c : untrusted_arg) {
+				bool safe_ch = std::isalnum(c) || c == '+' || c == '_' || c == '=' ||
+				               c == '.' || c == ',' || c == ':' || c == '/' || c == '-';
+				if (!safe_ch) {
+					out_error = "Invalid character in 'plusargs' entry '" + untrusted_arg + "'";
+					return false;
+				}
+			}
+			args_.plusargs.push_back(std::move(untrusted_arg));
+		}
 	}
 
 	return true;

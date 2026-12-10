@@ -589,6 +589,7 @@ tb_run_outcome run_compiled_testbench(
 	const tb_compile_result &compiled,
 	int timeout_sec,
 	bool enable_coverage,
+	std::span<const std::string> plusargs,
 	std::function<bool()> is_cancelled)
 {
 	tb_run_outcome out;
@@ -688,11 +689,17 @@ tb_run_outcome run_compiled_testbench(
 		cov_arg = " " + fs_utils::escape_shell_arg(std::format("+verilator+coverage+file+{}", cov_dat_file.string()));
 	}
 
+	std::string extra_plusargs;
+	for (const auto &pa : plusargs) {
+		extra_plusargs += " " + fs_utils::escape_shell_arg(pa);
+	}
+
 	std::string run_cmd = std::format(
-		"cd {} && {}{} 2>&1",
+		"cd {} && {}{}{} 2>&1",
 		fs_utils::escape_shell_arg(project_root),
 		fs_utils::escape_shell_arg(sim_bin.string()),
-		cov_arg
+		cov_arg,
+		extra_plusargs
 	);
 	std::string sim_out = fs_utils::execute_command_sync(run_cmd, timeout_sec, std::move(is_cancelled));
 	if (enable_coverage && fs::is_regular_file(cov_dat_file, ec)) {
@@ -1644,7 +1651,7 @@ std::string verilog_simulate_tool::execute_with_handle(agentlib::tool_context &c
 		                    std::format("Simulating {}", plans[i].display_tb));
 		auto outcome = run_compiled_testbench(
 			ctx, root_path, project_root, effective_rtl_files, plans[i], compiled_plans[i], args_.timeout_sec, instrument_verilator,
-			[&handle]() { return handle.is_cancelled(); });
+			args_.plusargs, [&handle]() { return handle.is_cancelled(); });
 		if (args_.gate_toggles && outcome.compile_failed) {
 			bool looks_like_probe =
 			    outcome.section_markdown.find("Can't find definition of") != std::string::npos ||
