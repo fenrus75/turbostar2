@@ -6,6 +6,8 @@
 #include <fstream>
 #include <format>
 #include <algorithm>
+#include <map>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <set>
 #include <unistd.h>
@@ -365,6 +367,35 @@ std::string fpga_project_settings::format_yosys_include_flags(std::span<const st
 	return out;
 }
 
+bool fpga_project_settings::yosys_supports_slang(std::string_view yosys_bin)
+{
+	if (yosys_bin.empty()) {
+		return false;
+	}
+	static std::mutex cache_mutex;
+	static std::map<std::string, bool> cache;
+	std::string key(yosys_bin);
+	{
+		std::lock_guard<std::mutex> lock(cache_mutex);
+		if (auto it = cache.find(key); it != cache.end()) {
+			return it->second;
+		}
+	}
+
+	std::string slang_cmd = fs_utils::format_command(
+		"{} -m slang -q -p \"help read_slang\" >/dev/null 2>&1 && echo SLANG_OK",
+		key
+	);
+	std::string slang_out = fs_utils::execute_command_sync(slang_cmd, 2000);
+	const bool supported = (slang_out.find("SLANG_OK") != std::string::npos);
+
+	{
+		std::lock_guard<std::mutex> lock(cache_mutex);
+		cache[key] = supported;
+	}
+	return supported;
+}
+
 fpga_system_tools fpga_project_settings::detect_system_tools(std::string_view configured_sby_path, bool probe_versions)
 {
 	fpga_system_tools tools;
@@ -454,12 +485,7 @@ fpga_system_tools fpga_project_settings::detect_system_tools(std::string_view co
 		tools.verilator_version = probe_tool_version(tools.verilator_path, "--version");
 		tools.yosys_version = probe_tool_version(tools.yosys_path, "-V");
 		if (!tools.yosys_path.empty()) {
-			std::string slang_cmd = fs_utils::format_command(
-				"{} -m slang -q -p \"help read_slang\" >/dev/null 2>&1 && echo SLANG_OK",
-				tools.yosys_path
-			);
-			std::string slang_out = fs_utils::execute_command_sync(slang_cmd, 2000);
-			tools.yosys_has_slang = (slang_out.find("SLANG_OK") != std::string::npos);
+			tools.yosys_has_slang = yosys_supports_slang(tools.yosys_path);
 		}
 		tools.sby_version = probe_tool_version(tools.sby_path, "--version");
 	}

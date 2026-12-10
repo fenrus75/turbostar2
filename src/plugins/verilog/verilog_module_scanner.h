@@ -170,6 +170,23 @@ public:
 	 */
 	static std::vector<std::string> discover_submodule_hierarchy(std::string_view root_module,
 	                                                             std::span<const std::string> all_rtl_sources);
+
+	/**
+	 * @brief Reorders a list of Verilog/SystemVerilog source files so that files declaring SystemVerilog
+	 *        `package`s appear before module files, topologically sorted by inter-package `import`
+	 *        dependencies (with alphabetical tie-breaking). Required by Verilator and Yosys when modules
+	 *        reference types/parameters via `import pkg::*;`.
+	 */
+	static void order_sources_packages_first(std::vector<std::string> &files);
+
+	/**
+	 * @brief Collects the minimal set of RTL source files required to compile or verify @p root_module:
+	 *        all files declaring @p root_module or its transitive submodules, PLUS all SystemVerilog
+	 *        package files (and module-less RTL files) from @p all_rtl_sources, ordered packages-first.
+	 */
+	static std::vector<std::string> collect_hierarchy_sources(std::string_view root_module,
+	                                                          std::span<const std::string> all_rtl_sources,
+	                                                          std::span<const discovered_module> discovered_mods);
 };
 
 } // namespace verilog

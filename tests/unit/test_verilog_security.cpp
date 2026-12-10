@@ -1009,6 +1009,76 @@ void test_artix7_xc7_target_support(const fs::path &sandbox_base)
 	assert(verilog::yosys_netlist_reader::normalize_net_name("mux_out_MUXF7_O_MUXF8_I0") == "mux_out");
 }
 
+void test_sv_package_ordering_hierarchy_and_slang(const fs::path &sandbox_base)
+{
+	const fs::path proj_dir = sandbox_base / "sv_pkg_proj";
+	const fs::path src_dir = proj_dir / "src";
+	const fs::path z_pkg = src_dir / "z_types_pkg.sv";
+	const fs::path m_pkg = src_dir / "m_ops_pkg.sv";
+	const fs::path a_mod = src_dir / "a_alu.sv";
+	const fs::path other_mod = src_dir / "b_unrelated.sv";
+
+	write_text_file(z_pkg,
+		"package z_types_pkg;\n"
+		"  typedef struct packed {\n"
+		"    logic valid;\n"
+		"    logic [3:0] tag;\n"
+		"  } pkt_t;\n"
+		"endpackage\n");
+	write_text_file(m_pkg,
+		"package m_ops_pkg;\n"
+		"  import z_types_pkg::*;\n"
+		"  localparam logic [3:0] TAG_INC = 4'd1;\n"
+		"endpackage\n");
+	write_text_file(a_mod,
+		"module a_alu import z_types_pkg::*, m_ops_pkg::*; (\n"
+		"  input logic clk,\n"
+		"  input logic [3:0] in_tag,\n"
+		"  output pkt_t out_pkt\n"
+		");\n"
+		"  always_ff @(posedge clk) begin\n"
+		"    out_pkt <= '{valid: 1'b1, tag: in_tag + TAG_INC};\n"
+		"  end\n"
+		"endmodule\n");
+	write_text_file(other_mod,
+		"module b_unrelated(input logic x, output logic y);\n"
+		"  assign y = ~x;\n"
+		"endmodule\n");
+
+	// 1. find_synthesizable_files orders packages before modules AND respects inter-package import order
+	//    (z_types_pkg.sv before m_ops_pkg.sv despite 'z' > 'm', and both before a_alu.sv / b_unrelated.sv).
+	std::vector<std::string> files = verilog::verilog_module_scanner::find_synthesizable_files(proj_dir);
+	assert(files.size() == 4);
+	assert(fs::path(files[0]).filename() == "z_types_pkg.sv");
+	assert(fs::path(files[1]).filename() == "m_ops_pkg.sv");
+	assert(fs::path(files[2]).filename() == "a_alu.sv");
+	assert(fs::path(files[3]).filename() == "b_unrelated.sv");
+
+	// 2. collect_hierarchy_sources includes package-only files (ordered first) + target hierarchy,
+	//    excludes unrelated modules, and returns empty for unknown modules.
+	auto discovered = verilog::verilog_module_scanner::discover_modules_in_files(files);
+	std::vector<std::string> hier_srcs =
+	    verilog::verilog_module_scanner::collect_hierarchy_sources("a_alu", files, discovered);
+	assert(hier_srcs.size() == 3);
+	assert(fs::path(hier_srcs[0]).filename() == "z_types_pkg.sv");
+	assert(fs::path(hier_srcs[1]).filename() == "m_ops_pkg.sv");
+	assert(fs::path(hier_srcs[2]).filename() == "a_alu.sv");
+
+	std::vector<std::string> missing_srcs =
+	    verilog::verilog_module_scanner::collect_hierarchy_sources("does_not_exist", files, discovered);
+	assert(missing_srcs.empty());
+
+	// 3. If yosys -m slang is installed, verify netlist_graph_analyzer synthesizes SV package +
+	//    typedef struct packed + named assignment pattern ('{valid: ..., tag: ...}) end-to-end.
+	std::string yosys_bin = verilog::fpga_project_settings::detect_system_tools("", false).yosys_path;
+	if (!yosys_bin.empty() && verilog::fpga_project_settings::yosys_supports_slang(yosys_bin)) {
+		verilog::netlist_graph_analyzer analyzer;
+		std::string synth_err;
+		bool ok = analyzer.synthesize_and_load("a_alu", hier_srcs, "Generic LUT4", synth_err, 60);
+		assert(ok);
+	}
+}
+
 } // namespace
 
 int main()
@@ -1036,6 +1106,7 @@ int main()
 	test_verilog_include_dirs_and_yosys_flags(tmp_dir);
 	test_formal_parallel_workdir_and_task_locks(tmp_dir);
 	test_artix7_xc7_target_support(tmp_dir);
+	test_sv_package_ordering_hierarchy_and_slang(tmp_dir);
 
 	fs::remove_all(tmp_dir, ec);
 	std::cout << "All test_verilog_security tests passed!\n";

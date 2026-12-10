@@ -1,6 +1,7 @@
 #include "plugins/verilog/netlist_graph_analyzer.h"
 #include "plugins/verilog/fpga_project_settings.h"
 #include "plugins/verilog/vcd_parser_cache.h"
+#include "plugins/verilog/verilog_module_scanner.h"
 #include "plugins/verilog/verilog_sim_build_cache.h"
 #include "plugins/verilog/yosys_netlist_reader.h"
 #include "plugins/verilog/nextpnr_timing_analyzer.h"
@@ -2602,6 +2603,20 @@ bool netlist_graph_analyzer::synthesize_and_load(std::string_view module_name, s
 		return false;
 	}
 
+	// Ensure SystemVerilog packages precede modules (and inter-package imports are ordered)
+	// before invoking read_slang / read_verilog.
+	verilog_module_scanner::order_sources_packages_first(files_to_use);
+
+	std::string proj_dir_for_inc = fs_utils::get_project_dir();
+	if (proj_dir_for_inc.empty()) {
+		proj_dir_for_inc = ".";
+	}
+	fpga_target_config cfg;
+	std::string cfg_err;
+	(void)fpga_project_settings::load_from_project(proj_dir_for_inc, cfg, cfg_err);
+	const auto include_dirs = fpga_project_settings::collect_include_dirs(proj_dir_for_inc, cfg.sv_path, files_to_use);
+	const std::string yosys_inc_flags = fpga_project_settings::format_yosys_include_flags(include_dirs);
+
 	std::string file_args;
 	for (const auto &f : files_to_use) {
 		std::string quoted_f;
@@ -2699,8 +2714,18 @@ bool netlist_graph_analyzer::synthesize_and_load(std::string_view module_name, s
 		                             top_arg, quoted_tmp_json);
 	}
 
-	std::string script = std::format("read_verilog -sv{}; {}", file_args, synth_pipeline);
-	std::string cmd = std::format("{} -q -p {} 2>&1", fs_utils::escape_shell_arg(yosys_bin), fs_utils::escape_shell_arg(script));
+	const bool use_slang = fpga_project_settings::yosys_supports_slang(yosys_bin);
+	std::string script;
+	if (use_slang) {
+		std::string top_opt = module_name.empty() ? "" : std::format(" --top {}", module_name);
+		script = std::format("read_slang --single-unit{}{}{}; {}", yosys_inc_flags, top_opt, file_args, synth_pipeline);
+	} else {
+		script = std::format("read_verilog -sv{}{}; {}", yosys_inc_flags, file_args, synth_pipeline);
+	}
+	std::string cmd = std::format("{}{} -q -p {} 2>&1",
+	                              fs_utils::escape_shell_arg(yosys_bin),
+	                              use_slang ? " -m slang" : "",
+	                              fs_utils::escape_shell_arg(script));
 
 	std::string yosys_out;
 	{

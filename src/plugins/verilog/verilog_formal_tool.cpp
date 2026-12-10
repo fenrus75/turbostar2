@@ -225,13 +225,7 @@ std::string detect_smt_solver(const fs::path &sby_dir, std::string_view requeste
 bool yosys_supports_slang(const fs::path &sby_dir)
 {
 	std::string yosys_bin = find_tool_with_prefix(sby_dir, "yosys");
-	if (yosys_bin.empty()) {
-		return false;
-	}
-	std::string cmd = std::format("{} -m slang -q -p \"help read_slang\" >/dev/null 2>&1 && echo SLANG_OK",
-	                              fs_utils::escape_shell_arg(yosys_bin));
-	std::string out = fs_utils::execute_command_sync(cmd, 10);
-	return out.find("SLANG_OK") != std::string::npos;
+	return verilog::fpga_project_settings::yosys_supports_slang(yosys_bin);
 }
 
 bool is_ident_char(char c)
@@ -1826,17 +1820,7 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 			auto collect_hier_sources = [](const std::string &target_m,
 			                               const std::vector<std::string> &all_rtl,
 			                               const std::vector<verilog::discovered_module> &all_mods) {
-				std::vector<std::string> hier = verilog::verilog_module_scanner::discover_submodule_hierarchy(target_m, all_rtl);
-				std::set<std::string> needed(hier.begin(), hier.end());
-				needed.insert(target_m);
-				std::vector<std::string> srcs;
-				std::set<std::string> seen;
-				for (const auto &dm : all_mods) {
-					if (needed.contains(dm.module_name) && seen.insert(dm.source_file).second) {
-						srcs.push_back(dm.source_file);
-					}
-				}
-				return srcs;
+				return verilog::verilog_module_scanner::collect_hierarchy_sources(target_m, all_rtl, all_mods);
 			};
 
 			std::vector<std::string> work_sources = collect_hier_sources(mod, rtl_files, discovered_mods);
@@ -2261,11 +2245,9 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 				mcfg.formal_files = bit->second;
 			}
 
-			// Scope transitive RTL dependencies for this module
+			// Scope transitive RTL dependencies (plus SV packages) for this module
 			std::vector<std::string> hier =
 			    verilog::verilog_module_scanner::discover_submodule_hierarchy(mod, rtl_files);
-			std::set<std::string> needed_mods(hier.begin(), hier.end());
-			needed_mods.insert(mod);
 			if (!args_.include_submodules) {
 				for (const auto &sub : hier) {
 					if (sub != mod && verified_submodules.contains(sub)) {
@@ -2273,13 +2255,8 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 					}
 				}
 			}
-			std::vector<std::string> mod_rtl;
-			std::set<std::string> seen_rtl;
-			for (const auto &dm : discovered_mods) {
-				if (needed_mods.contains(dm.module_name) && seen_rtl.insert(dm.source_file).second) {
-					mod_rtl.push_back(dm.source_file);
-				}
-			}
+			std::vector<std::string> mod_rtl =
+			    verilog::verilog_module_scanner::collect_hierarchy_sources(mod, rtl_files, discovered_mods);
 			if (mod_rtl.empty()) {
 				mod_rtl = rtl_files;
 			}
@@ -2539,21 +2516,13 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 		}
 		std::vector<std::string> task_list = mode_to_tasks(mod_mode);
 
-		// 3. Collect transitive RTL files + bound formal files for this module
-		std::vector<std::string> hier = verilog::verilog_module_scanner::discover_submodule_hierarchy(mod, rtl_files);
-		std::set<std::string> needed_mods(hier.begin(), hier.end());
-		needed_mods.insert(mod);
-
-		std::vector<std::string> mod_sources;
-		std::set<std::string> seen_src;
-		for (const auto &dm : discovered_mods) {
-			if (needed_mods.contains(dm.module_name) && seen_src.insert(dm.source_file).second) {
-				mod_sources.push_back(dm.source_file);
-			}
-		}
+		// 3. Collect transitive RTL files (plus SV packages, ordered packages-first) + bound formal files
+		std::vector<std::string> mod_sources =
+		    verilog::verilog_module_scanner::collect_hierarchy_sources(mod, rtl_files, discovered_mods);
 		if (mod_sources.empty()) {
 			mod_sources = rtl_files;
 		}
+		std::set<std::string> seen_src(mod_sources.begin(), mod_sources.end());
 		for (const auto &ff : mod_formal_files) {
 			if (seen_src.insert(ff).second) {
 				mod_sources.push_back(ff);

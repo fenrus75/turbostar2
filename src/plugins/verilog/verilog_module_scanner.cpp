@@ -247,6 +247,7 @@ std::vector<std::string> verilog_module_scanner::find_synthesizable_files(const 
 		}
 	}
 	std::sort(sv_files.begin(), sv_files.end());
+	order_sources_packages_first(sv_files);
 	return sv_files;
 }
 
@@ -1555,6 +1556,184 @@ std::vector<std::string> verilog_module_scanner::discover_submodule_hierarchy(st
 
 	dfs(dfs, std::string(root_module));
 	return post_order;
+}
+
+namespace
+{
+
+struct file_package_info {
+	std::vector<std::string> declared_packages;
+	std::vector<std::string> imported_packages;
+};
+
+file_package_info inspect_file_packages(std::string_view fpath)
+{
+	file_package_info info;
+	std::string err;
+	auto mf = mapped_file::get_cached(fpath, err, /*populate=*/false);
+	if (!mf) {
+		return info;
+	}
+	auto clean = get_cached_stripped(fpath, *mf);
+	if (!clean || clean->empty()) {
+		return info;
+	}
+
+	// Fast pre-check: skip regex scanning when neither `package` nor `import` appears.
+	if (clean->find("package") != std::string::npos) {
+		const char *start = clean->data();
+		const char *end = clean->data() + clean->size();
+		while (start < end) {
+			auto match = ctre::search<R"(\bpackage\s+(?:automatic\s+|static\s+)?([a-zA-Z_][a-zA-Z_0-9]*)\b)">(start, end);
+			if (!match) {
+				break;
+			}
+			std::string pkg_name = match.get<1>().to_string();
+			if (pkg_name != "endpackage") {
+				info.declared_packages.push_back(std::move(pkg_name));
+			}
+			start = match.data() + match.size();
+		}
+	}
+
+	if (!info.declared_packages.empty() && clean->find("import") != std::string::npos) {
+		const char *start = clean->data();
+		const char *end = clean->data() + clean->size();
+		while (start < end) {
+			auto match = ctre::search<R"(\bimport\s+([a-zA-Z_][a-zA-Z_0-9]*)\s*::)">(start, end);
+			if (!match) {
+				break;
+			}
+			info.imported_packages.push_back(match.get<1>().to_string());
+			start = match.data() + match.size();
+		}
+	}
+
+	return info;
+}
+
+} // namespace
+
+void verilog_module_scanner::order_sources_packages_first(std::vector<std::string> &files)
+{
+	if (files.size() <= 1) {
+		return;
+	}
+
+	std::vector<std::string> pkg_files;
+	std::vector<std::string> other_files;
+	std::map<std::string, size_t> pkg_name_to_idx;
+	std::vector<std::vector<std::string>> pkg_imports;
+
+	for (const auto &f : files) {
+		file_package_info pinfo = inspect_file_packages(f);
+		std::string fname = std::filesystem::path(f).filename().string();
+		const bool looks_like_pkg_name =
+		    fname.ends_with("_pkg.sv") || fname.ends_with("_pkg.v") || fname.ends_with(".svh") || fname.ends_with(".vh");
+		if (!pinfo.declared_packages.empty() || looks_like_pkg_name) {
+			size_t idx = pkg_files.size();
+			pkg_files.push_back(f);
+			for (const auto &pname : pinfo.declared_packages) {
+				pkg_name_to_idx.try_emplace(pname, idx);
+			}
+			pkg_imports.push_back(std::move(pinfo.imported_packages));
+		} else {
+			other_files.push_back(f);
+		}
+	}
+
+	if (pkg_files.empty()) {
+		return;
+	}
+
+	// Topologically sort package files so imported packages appear before importers,
+	// breaking ties by original (sorted) index for determinism.
+	const size_t n = pkg_files.size();
+	std::vector<std::set<size_t>> adj(n);
+	std::vector<size_t> indeg(n, 0);
+	for (size_t i = 0; i < n; ++i) {
+		for (const auto &imp : pkg_imports[i]) {
+			auto it = pkg_name_to_idx.find(imp);
+			if (it != pkg_name_to_idx.end() && it->second != i) {
+				if (adj[it->second].insert(i).second) {
+					++indeg[i];
+				}
+			}
+		}
+	}
+
+	std::set<size_t> ready;
+	for (size_t i = 0; i < n; ++i) {
+		if (indeg[i] == 0) {
+			ready.insert(i);
+		}
+	}
+
+	std::vector<std::string> ordered;
+	ordered.reserve(files.size());
+	std::vector<bool> emitted(n, false);
+	while (!ready.empty()) {
+		size_t cur = *ready.begin();
+		ready.erase(ready.begin());
+		emitted[cur] = true;
+		ordered.push_back(std::move(pkg_files[cur]));
+		for (size_t nxt : adj[cur]) {
+			if (indeg[nxt] > 0 && --indeg[nxt] == 0) {
+				ready.insert(nxt);
+			}
+		}
+	}
+	// If any cycle exists among packages, append remaining package files deterministically.
+	for (size_t i = 0; i < n; ++i) {
+		if (!emitted[i]) {
+			ordered.push_back(std::move(pkg_files[i]));
+		}
+	}
+	for (auto &f : other_files) {
+		ordered.push_back(std::move(f));
+	}
+	files = std::move(ordered);
+}
+
+std::vector<std::string> verilog_module_scanner::collect_hierarchy_sources(
+    std::string_view root_module,
+    std::span<const std::string> all_rtl_sources,
+    std::span<const discovered_module> discovered_mods)
+{
+	std::vector<std::string> hier = discover_submodule_hierarchy(root_module, all_rtl_sources);
+	std::set<std::string> needed_mods(hier.begin(), hier.end());
+	if (!root_module.empty()) {
+		needed_mods.insert(std::string(root_module));
+	}
+
+	std::set<std::string> files_with_any_module;
+	std::set<std::string> files_with_needed_module;
+	for (const auto &dm : discovered_mods) {
+		files_with_any_module.insert(dm.source_file);
+		if (needed_mods.contains(dm.module_name)) {
+			files_with_needed_module.insert(dm.source_file);
+		}
+	}
+
+	// If the requested root module was not found in discovered_mods, return empty so callers
+	// (such as git_equiv) can distinguish "module not found" from a valid hierarchy.
+	if (files_with_needed_module.empty()) {
+		return {};
+	}
+
+	std::vector<std::string> result;
+	std::set<std::string> seen;
+	for (const auto &src : all_rtl_sources) {
+		const bool is_needed_mod_file = files_with_needed_module.contains(src);
+		const bool is_moduleless_file = !files_with_any_module.contains(src);
+		const bool has_pkg = !is_needed_mod_file && !is_moduleless_file && !inspect_file_packages(src).declared_packages.empty();
+		if ((is_needed_mod_file || is_moduleless_file || has_pkg) && seen.insert(src).second) {
+			result.push_back(src);
+		}
+	}
+
+	order_sources_packages_first(result);
+	return result;
 }
 
 std::vector<module_port_info> verilog_module_scanner::extract_module_ports(std::string_view module_name,

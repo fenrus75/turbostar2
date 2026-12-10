@@ -129,6 +129,9 @@ public:
 	// skipping any path containing disallowed control or injection characters.
 	static std::string format_yosys_include_flags(std::span<const std::string> include_dirs);
 
+	// Cached probe for whether `yosys_bin -m slang` supports `read_slang`.
+	static bool yosys_supports_slang(std::string_view yosys_bin);
+
 	// Detect EDA tool binaries installed on PATH (and optional configured sby_path).
 	// Set probe_versions=true to also query concise --version strings for core tools.
 	static fpga_system_tools detect_system_tools(std::string_view configured_sby_path = "", bool probe_versions = false);

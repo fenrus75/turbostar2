@@ -1010,37 +1010,27 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 
 	bool is_top_module = cfg.top_module.empty() || (target_mod == cfg.top_module);
 
-	// Filter RTL sources to the transitive submodule hierarchy of target_mod (plus any package-only files)
+	// Filter RTL sources to the transitive submodule hierarchy of target_mod (plus any package files)
 	// so compiling a leaf module does not parse or emit warnings from unrelated modules in the workspace.
 	auto all_mods = verilog::verilog_module_scanner::discover_modules_in_files(sources);
-	auto hier_mods = verilog::verilog_module_scanner::discover_submodule_hierarchy(target_mod, sources);
-	std::set<std::string> hier_mod_set(hier_mods.begin(), hier_mods.end());
-
-	std::set<std::string> files_with_any_module;
-	std::set<std::string> files_with_hier_module;
-	for (const auto &dm : all_mods) {
-		files_with_any_module.insert(dm.source_file);
-		if (hier_mod_set.contains(dm.module_name)) {
-			files_with_hier_module.insert(dm.source_file);
-		}
-	}
-
-	std::vector<std::string> active_sources;
-	if (!files_with_hier_module.empty()) {
-		for (const auto &src : sources) {
-			if (files_with_hier_module.contains(src) || !files_with_any_module.contains(src)) {
-				active_sources.push_back(src);
+	std::vector<std::string> active_sources =
+	    verilog::verilog_module_scanner::collect_hierarchy_sources(target_mod, sources, all_mods);
+	if (active_sources.empty()) {
+		if (!args_.safe_file.empty()) {
+			std::set<std::string> files_with_any_module;
+			for (const auto &dm : all_mods) {
+				files_with_any_module.insert(dm.source_file);
 			}
-		}
-	} else if (!args_.safe_file.empty()) {
-		active_sources.push_back(args_.safe_file);
-		for (const auto &src : sources) {
-			if (!files_with_any_module.contains(src) && src != args_.safe_file) {
-				active_sources.push_back(src);
+			active_sources.push_back(args_.safe_file);
+			for (const auto &src : sources) {
+				if (!files_with_any_module.contains(src) && src != args_.safe_file) {
+					active_sources.push_back(src);
+				}
 			}
+			verilog::verilog_module_scanner::order_sources_packages_first(active_sources);
+		} else {
+			active_sources = sources;
 		}
-	} else {
-		active_sources = sources;
 	}
 
 	std::string scope_summary;
@@ -1297,10 +1287,28 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 	} else {
 		synth_pass = std::format("synth -top {}; check; stat; write_json {}", target_mod, safe_synth_json);
 	}
-	std::string yosys_cmd = fs_utils::escape_shell_arg(yosys_bin) + " -p " + fs_utils::escape_shell_arg(synth_pass);
+	const bool use_slang = verilog::fpga_project_settings::yosys_supports_slang(yosys_bin);
+	const std::string yosys_inc_flags = verilog::fpga_project_settings::format_yosys_include_flags(include_dirs);
+	std::string yosys_file_args;
 	for (const auto &src : active_sources) {
-		yosys_cmd += " " + fs_utils::escape_shell_arg(src);
+		std::string quoted_src;
+		std::string qerr;
+		if (!verilog::fpga_project_settings::quote_yosys_path(src, quoted_src, qerr)) {
+			set_failure(ctx, qerr);
+			return std::format("Error: {}", qerr);
+		}
+		yosys_file_args += " " + quoted_src;
 	}
+	const std::string yosys_read_cmd =
+	    use_slang
+	        ? std::format("read_slang --single-unit{} --top {}{}", yosys_inc_flags, target_mod, yosys_file_args)
+	        : std::format("read_verilog -sv{}{}", yosys_inc_flags, yosys_file_args);
+	const std::string yosys_module_flag = use_slang ? " -m slang" : "";
+
+	std::string yosys_cmd = std::format("{}{} -p {}",
+	                                    fs_utils::escape_shell_arg(yosys_bin),
+	                                    yosys_module_flag,
+	                                    fs_utils::escape_shell_arg(std::format("{}; {}", yosys_read_cmd, synth_pass)));
 
 	std::string y_out = fs_utils::execute_command_sync(yosys_cmd, args_.timeout_sec, [&handle]() { return handle.is_cancelled(); });
 	combined_raw_log += "================================================================================\n";
@@ -1328,11 +1336,10 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 		if (verilog::fpga_project_settings::quote_yosys_path(scc_json.string(), safe_scc_json, scc_path_err)) {
 			auto run_scc_dump = [&](std::string_view yosys_script) -> nlohmann::json {
 				fs::remove(scc_json, ec_rm);
-				std::string cmd = fs_utils::escape_shell_arg(yosys_bin) + " -q -p " +
-				                  fs_utils::escape_shell_arg(std::string(yosys_script));
-				for (const auto &src : active_sources) {
-					cmd += " " + fs_utils::escape_shell_arg(src);
-				}
+				std::string cmd = std::format("{}{} -q -p {}",
+				                              fs_utils::escape_shell_arg(yosys_bin),
+				                              yosys_module_flag,
+				                              fs_utils::escape_shell_arg(std::format("{}; {}", yosys_read_cmd, yosys_script)));
 				std::string scc_out = fs_utils::execute_command_sync(
 				    cmd, std::min(args_.timeout_sec, 120), [&handle]() { return handle.is_cancelled(); });
 				combined_raw_log += "================================================================================\n";
