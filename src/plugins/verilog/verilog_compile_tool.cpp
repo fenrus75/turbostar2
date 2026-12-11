@@ -1582,16 +1582,25 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 					}
 				}
 
+				std::string safe_extra_pnr;
 				if (!cfg.nextpnr_args.empty()) {
-					std::string safe_extra_pnr;
 					std::string cli_err;
 					if (!verilog::fpga_project_settings::format_safe_cli_args(cfg.nextpnr_args, safe_extra_pnr, cli_err)) {
 						set_failure(ctx, std::format("Invalid nextpnr_args: {}", cli_err));
 						return std::format("Error: Invalid `nextpnr_args` in project configuration: {}", cli_err);
 					}
-					if (!safe_extra_pnr.empty()) {
-						pnr_args += " " + safe_extra_pnr;
+				}
+				if (cfg.target == "ice40" || cfg.target == "ecp5") {
+					const size_t host_workers = std::max<size_t>(1, fs_utils::get_max_parallel_jobs());
+					if (safe_extra_pnr.find("--threads") == std::string::npos) {
+						pnr_args += std::format(" --threads {}", host_workers);
 					}
+					if (safe_extra_pnr.find("--parallel-refine") == std::string::npos) {
+						pnr_args += " --parallel-refine";
+					}
+				}
+				if (!safe_extra_pnr.empty()) {
+					pnr_args += " " + safe_extra_pnr;
 				}
 
 				std::string full_pnr_cmd = std::format("{} {} --seed 1 --report {}",

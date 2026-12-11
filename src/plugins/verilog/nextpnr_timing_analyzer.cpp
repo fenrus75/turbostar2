@@ -1110,6 +1110,18 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 		}
 	}
 
+	const size_t host_workers = std::max<size_t>(1, fs_utils::get_max_parallel_jobs());
+	if (cfg.target == "ice40" || cfg.target == "ecp5") {
+		if (safe_extra_pnr.find("--threads") == std::string::npos) {
+			const size_t pnr_threads =
+			    (requested_seeds == 1) ? host_workers : std::clamp<size_t>(host_workers / 2, 2, 16);
+			pnr_args += std::format(" --threads {}", pnr_threads);
+		}
+		if (safe_extra_pnr.find("--parallel-refine") == std::string::npos) {
+			pnr_args += " --parallel-refine";
+		}
+	}
+
 	if (!safe_extra_pnr.empty()) {
 		pnr_args += " " + safe_extra_pnr;
 	}
@@ -1231,7 +1243,6 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 	//   without starving sibling formal/sim tasks; on smaller machines, if wave 1 finishes within 5s and
 	//   ran fewer than 5 seeds, launch a second wave up to 5 seeds.
 	const bool explicit_seeds = (requested_seeds > 0);
-	const size_t host_workers = std::max<size_t>(1, fs_utils::get_max_parallel_jobs());
 	const int adaptive_wave1 = std::clamp<int>(
 	    std::max<int>(3, static_cast<int>(host_workers / 3)),
 	    1, std::min<int>(10, static_cast<int>(host_workers)));
