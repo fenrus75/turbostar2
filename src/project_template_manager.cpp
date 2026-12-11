@@ -68,7 +68,7 @@ const std::vector<language_preset_definition> &project_template_manager::get_lan
 	     "Cargo"},
 	    {"SystemVerilog",
 	     'S',
-	     {{"Generic LUT4", '4'}, {"Generic LUT6", '6'}, {"Generic Gates", 'G'}, {"iCE40", 'i'}, {"Other", 'r'}},
+	     {{"Generic LUT4", '4'}, {"Generic LUT6", '6'}, {"Generic Gates", 'G'}, {"iCE40", 'i'}, {"ECP5", 'E'}, {"Artix-7", 'A'}, {"Other", 'r'}},
 	     {{"Yosys + Verilator", 'Y'}, {"None / Custom", 'N'}, {"Other", 'O'}},
 	     "Generic LUT4",
 	     "Yosys + Verilator"},
@@ -225,6 +225,27 @@ bool project_template_manager::create_project(const project_create_options &opts
 			substituted = replace_all(substituted, "@@AUTHOR_EMAIL@@", author_email);
 			substituted = replace_all(substituted, "@@YEAR@@", current_year);
 			substituted = replace_all(substituted, "@@LANGUAGE_STD@@", opts.language_standard);
+
+			if (target_template_id == "systemverilog" && rel_path == "turbostar.json") {
+				if (opts.language_standard == "ECP5") {
+					substituted = replace_all(substituted, "\"target\": \"ice40\"", "\"target\": \"ecp5\"");
+					substituted = replace_all(substituted, "\"device\": \"hx8k\"", "\"device\": \"25k\"");
+					substituted = replace_all(substituted, "\"package\": \"cb132\"", "\"package\": \"CABGA381\"");
+					substituted = replace_all(substituted, "\"pcf_file\": \"pins.pcf\"", "\"pcf_file\": \"\"");
+				} else if (opts.language_standard == "Artix-7" || opts.language_standard == "XC7") {
+					substituted = replace_all(substituted, "\"target\": \"ice40\"", "\"target\": \"xc7\"");
+					substituted = replace_all(substituted, "\"device\": \"hx8k\"", "\"device\": \"xc7a35t\"");
+					substituted = replace_all(substituted, "\"package\": \"cb132\"", "\"package\": \"csg324\"");
+					substituted = replace_all(substituted, "\"pcf_file\": \"pins.pcf\"", "\"pcf_file\": \"\"");
+				} else if (opts.language_standard == "Generic LUT4" ||
+				           opts.language_standard == "Generic LUT6" ||
+				           opts.language_standard == "Generic Gates") {
+					substituted = replace_all(substituted, "\"target\": \"ice40\"", "\"target\": \"generic\"");
+					substituted = replace_all(substituted, "\"device\": \"hx8k\"", "\"device\": \"\"");
+					substituted = replace_all(substituted, "\"package\": \"cb132\"", "\"package\": \"\"");
+					substituted = replace_all(substituted, "\"pcf_file\": \"pins.pcf\"", "\"pcf_file\": \"\"");
+				}
+			}
 
 			auto dest_file_path = opts.target_directory / rel_path;
 			std::filesystem::create_directories(dest_file_path.parent_path());

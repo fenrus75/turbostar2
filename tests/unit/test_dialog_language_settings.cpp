@@ -181,12 +181,20 @@ int main()
 	auto *wiz_std_radio = dynamic_cast<ui_radiobutton_group *>(wiz_std_elem);
 	assert(wiz_std_radio != nullptr);
 
+	bool found_ecp5 = false;
+	bool found_artix7 = false;
 	for (const auto &child : wiz_std_radio->children()) {
 		assert(child->width() >= child->natural_width());
 		if (child->name() == "Generic LUT4") {
 			assert(child->width() >= 14);
+		} else if (child->name() == "ECP5") {
+			found_ecp5 = true;
+		} else if (child->name() == "Artix-7") {
+			found_artix7 = true;
 		}
 	}
+	assert(found_ecp5);
+	assert(found_artix7);
 
 	// Case 8: Verify Wizard Page 1 (Step 2 of 3) language radio buttons do not overlap left dialog border (x == 0)
 	wizard_paged->set_current_page(1);

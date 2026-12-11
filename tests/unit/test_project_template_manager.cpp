@@ -212,8 +212,42 @@ int main()
 		assert(top_sv.find("counter_reg") != std::string::npos);
 
 		std::string agents_md = read_file_content(opts.target_directory / "AGENTS.md");
-		assert(agents_md.find("Lattice iCE40-HX8K") != std::string::npos);
+		assert(agents_md.find("verilog_compile") != std::string::npos);
 		assert(agents_md.find("fpga_demo") != std::string::npos);
+	}
+
+	// 7. Verify ECP5 and Artix-7 SystemVerilog targets populate turbostar.json accordingly
+	{
+		turbostar::project_create_options opts;
+		opts.project_name = "ecp5_demo";
+		opts.executable_name = "ecp5_demo";
+		opts.language = "SystemVerilog";
+		opts.buildsystem = "Yosys + Verilator";
+		opts.language_standard = "ECP5";
+		opts.target_directory = temp_dir / "demo_ecp5";
+		opts.init_git = false;
+
+		std::string err;
+		assert(mgr.create_project(opts, err));
+		std::string ts_json = read_file_content(opts.target_directory / "turbostar.json");
+		assert(ts_json.find("\"target\": \"ecp5\"") != std::string::npos);
+		assert(ts_json.find("\"device\": \"25k\"") != std::string::npos);
+	}
+	{
+		turbostar::project_create_options opts;
+		opts.project_name = "xc7_demo";
+		opts.executable_name = "xc7_demo";
+		opts.language = "SystemVerilog";
+		opts.buildsystem = "Yosys + Verilator";
+		opts.language_standard = "Artix-7";
+		opts.target_directory = temp_dir / "demo_xc7";
+		opts.init_git = false;
+
+		std::string err;
+		assert(mgr.create_project(opts, err));
+		std::string ts_json = read_file_content(opts.target_directory / "turbostar.json");
+		assert(ts_json.find("\"target\": \"xc7\"") != std::string::npos);
+		assert(ts_json.find("\"device\": \"xc7a35t\"") != std::string::npos);
 	}
 	// Cleanup
 	std::filesystem::remove_all(temp_dir);

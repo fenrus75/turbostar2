@@ -466,7 +466,8 @@ std::unique_ptr<dialog> create_new_project_dialog()
 	wizard_ptr->add_page(std::move(page2));
 
 	// Page Entry Callback: Populate Page 2 based on Page 1 language selection
-	wizard_ptr->set_page_entered_callback([wizard_ptr, build_group_ptr, std_group_ptr](size_t page) {
+	auto *dlg_ptr = dlg.get();
+	wizard_ptr->set_page_entered_callback([dlg_ptr, wizard_ptr, build_group_ptr, std_group_ptr](size_t page) {
 		if (page == 2 && build_group_ptr && std_group_ptr) {
 			std::string selected_lang = wizard_ptr->get_value("language").value_or("C++");
 
@@ -497,6 +498,11 @@ std::unique_ptr<dialog> create_new_project_dialog()
 				std_group_ptr->parent()->flow();
 			} else {
 				std_group_ptr->flow();
+			}
+			if (dlg_ptr) {
+				dlg_ptr->flow();
+				dlg_ptr->set_width(std::max(dlg_ptr->width(), wizard_ptr->width() + 4));
+				dlg_ptr->set_height(std::max(dlg_ptr->height(), wizard_ptr->height() + 2));
 			}
 		}
 	});
