@@ -142,8 +142,10 @@ public:
 
 	// Synthesize RTL with Yosys and run nextpnr on demand
 	// requested_seeds == 0: adaptive multi-seed (up to 5 seeds within 10s budget); >= 1: run exact seed count
+	// Optional on_progress(done, total, stage) reports live seed completion and best Fmax so far.
 	bool synthesize_and_route(const fpga_target_config &cfg, std::span<const std::string> sources, std::string &out_error,
-	                          int timeout_sec = 600, std::function<bool()> is_cancelled = nullptr, int requested_seeds = 0);
+	                          int timeout_sec = 600, std::function<bool()> is_cancelled = nullptr, int requested_seeds = 0,
+	                          std::function<void(int64_t, int64_t, std::string_view)> on_progress = nullptr);
 
 	// Access parsed metrics
 	// Clean and normalize synthetic net names (e.g. cpu8008.A_reg.load_SB_LUT4... -> cpu8008.A_reg.load)

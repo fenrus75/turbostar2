@@ -12,6 +12,7 @@
 #include <charconv>
 #include <chrono>
 #include <map>
+#include <mutex>
 #include <set>
 #include <thread>
 #include <unistd.h>
@@ -929,7 +930,8 @@ std::vector<timing_endpoint_summary> nextpnr_timing_analyzer::get_top_endpoint_t
 
 bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg, std::span<const std::string> sources,
                                                    std::string &out_error, int timeout_sec,
-                                                   std::function<bool()> is_cancelled, int requested_seeds)
+                                                   std::function<bool()> is_cancelled, int requested_seeds,
+                                                   std::function<void(int64_t, int64_t, std::string_view)> on_progress)
 {
 	// Per-invocation isolated temp directory guarded by RAII so concurrent verilog_pnr_timing
 	// calls never race on pnr_synth.json / pnr_out.asc / pnr_timing_seed*.json.
@@ -1012,6 +1014,9 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 	}
 
 	// 1. Run Yosys with each source file passed as a separate argument
+	if (on_progress) {
+		on_progress(0, 0, "Yosys synthesis");
+	}
 	std::string synth_pass;
 	if (cfg.target == "ice40") {
 		synth_pass = "synth_ice40";
@@ -1168,6 +1173,12 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 		seed_run run;
 	};
 
+	std::mutex progress_mu;
+	int64_t completed_seeds = 0;
+	int64_t planned_total_seeds = 1;
+	double best_fmax_so_far = 0.0;
+	int best_seed_so_far = 0;
+
 	auto run_one_seed = [&](int seed) -> seed_exec_result {
 		seed_exec_result r;
 		r.seed = seed;
@@ -1194,6 +1205,28 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 		r.timing_exists = fs::exists(r.timing_path, lec);
 		if (r.timing_exists) {
 			r.parsed = parse_seed_fmax(seed, r.timing_path, r.run);
+		}
+		if (on_progress) {
+			int64_t done_now = 0;
+			int64_t total_now = 0;
+			double best_now = 0.0;
+			int best_seed_now = 0;
+			{
+				std::lock_guard<std::mutex> lock(progress_mu);
+				++completed_seeds;
+				if (r.parsed && r.run.primary_fmax > best_fmax_so_far) {
+					best_fmax_so_far = r.run.primary_fmax;
+					best_seed_so_far = seed;
+				}
+				done_now = completed_seeds;
+				total_now = planned_total_seeds;
+				best_now = best_fmax_so_far;
+				best_seed_now = best_seed_so_far;
+			}
+			std::string stage = (best_now > 0.0)
+			                        ? std::format("PnR best {:.2f} MHz (seed {})", best_now, best_seed_now)
+			                        : std::string("PnR routing");
+			on_progress(done_now, total_now, stage);
 		}
 		return r;
 	};
@@ -1250,6 +1283,13 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 
 	auto t_wave1_start = std::chrono::steady_clock::now();
 	const int wave1_end = explicit_seeds ? max_seeds : adaptive_wave1;
+	{
+		std::lock_guard<std::mutex> lock(progress_mu);
+		planned_total_seeds = wave1_end;
+	}
+	if (on_progress) {
+		on_progress(0, wave1_end, std::format("PnR routing ({} seed{})", wave1_end, wave1_end == 1 ? "" : "s"));
+	}
 	auto wave1 = run_seed_wave(1, wave1_end, host_workers);
 	const double wave1_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_wave1_start).count();
 
@@ -1267,6 +1307,10 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 	}
 
 	if (!explicit_seeds && wave1_end < max_seeds && wave1_sec < 5.0 && !(is_cancelled && is_cancelled())) {
+		{
+			std::lock_guard<std::mutex> lock(progress_mu);
+			planned_total_seeds = max_seeds;
+		}
 		auto wave2 = run_seed_wave(wave1_end + 1, max_seeds, host_workers);
 		for (auto &r : wave2) {
 			if (r.parsed) {

@@ -306,7 +306,13 @@ std::string verilog_pnr_timing_tool::execute_with_handle(agentlib::tool_context 
 	}
 
 	handle.set_stage(std::format("Synthesizing & routing {}", cfg.top_module));
-	if (!analyzer.synthesize_and_route(cfg, sources, err, args_.timeout_sec, [&handle]() { return handle.is_cancelled(); }, args_.seeds)) {
+	if (!analyzer.synthesize_and_route(
+	        cfg, sources, err, args_.timeout_sec,
+	        [&handle]() { return handle.is_cancelled(); },
+	        args_.seeds,
+	        [&handle](int64_t done, int64_t total, std::string_view stage) {
+		        handle.set_progress(done, total, stage);
+	        })) {
 		out_summary = err;
 		set_failure(ctx, err);
 		return std::format("On-demand synthesis and place-and-route failed: {}", err);
