@@ -14,6 +14,15 @@ void tool_validator::normalize_object_args(nlohmann::json &args, const nlohmann:
 	}
 
 	const auto &props = schema["properties"];
+
+	// Strip harness-injected UI metadata fields (e.g. Antigravity / Gemini CLI "toolSummary")
+	// when not explicitly declared by the tool's own schema, without advertising them in tools/list.
+	for (const char *meta_key : {"toolSummary", "tool_summary"}) {
+		if (!props.contains(meta_key) && args.contains(meta_key)) {
+			args.erase(meta_key);
+		}
+	}
+
 	std::unordered_map<std::string, std::string> alias_map;
 
 	auto register_aliases = [&](const std::string &canonical, std::initializer_list<const char *> aliases) {

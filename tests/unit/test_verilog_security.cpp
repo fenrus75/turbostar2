@@ -1153,9 +1153,13 @@ void test_verilog_simulate_plusargs_validation(const fs::path &sandbox_base)
 	tools::verilog_simulate_validator val;
 	std::string err;
 
-	// Valid plusargs
+	// Valid plusargs (also verify harness-injected 'toolSummary' is silently ignored and not advertised)
+	assert(!val.get_parameters_schema()["properties"].contains("toolSummary"));
 	assert(val.validate_args(
-		nlohmann::json{{"plusargs", nlohmann::json::array({"+VCD_START=10000", "+VCD_END=10200", "+TRACE_FILE=wave/out.vcd"})}},
+		nlohmann::json{
+			{"plusargs", nlohmann::json::array({"+VCD_START=10000", "+VCD_END=10200", "+TRACE_FILE=wave/out.vcd"})},
+			{"toolSummary", "Run windowed VCD simulation"}
+		},
 		ctx, err));
 
 	// Missing '+' prefix rejected
