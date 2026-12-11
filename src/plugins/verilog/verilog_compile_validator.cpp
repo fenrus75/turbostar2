@@ -133,8 +133,9 @@ bool verilog_compile_validator::validate_args_impl(const nlohmann::json &untrust
 	args_.requested_output_file = untrusted_out;
 	args_.safe_output_file = safe_out;
 
+	args_.timeout_sec = ctx.default_tool_timeout_sec();
 	if (untrusted_args.contains("timeout_sec") && untrusted_args["timeout_sec"].is_number_integer()) {
-		args_.timeout_sec = std::clamp(untrusted_args["timeout_sec"].get<int>(), 1, 3600);
+		args_.timeout_sec = std::clamp(untrusted_args["timeout_sec"].get<int>(), 1, ctx.max_tool_timeout_sec());
 	}
 
 	if (untrusted_args.contains("wait_sec") && untrusted_args["wait_sec"].is_number_integer()) {

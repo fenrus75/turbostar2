@@ -71,6 +71,22 @@ class tool_context
 		return supports_reactive_notify() ? 30 : 90;
 	}
 
+	// Default execution timeout (seconds) for long-running EDA/build/sim tools:
+	// - CLI mode: 86400s (24h; user can Ctrl-C anytime)
+	// - Agent / MCP mode: 600s (10 minutes)
+	int default_tool_timeout_sec() const noexcept
+	{
+		return is_cli_mode ? 86400 : 600;
+	}
+
+	// Maximum allowed explicit timeout_sec:
+	// - CLI mode: 86400s (24h)
+	// - Agent / MCP mode: 3600s (1h)
+	int max_tool_timeout_sec() const noexcept
+	{
+		return is_cli_mode ? 86400 : 3600;
+	}
+
 	// Callback to trigger a UI redraw during long-running tool executions
 	std::function<void()> trigger_ui_update{};
 

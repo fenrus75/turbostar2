@@ -1,6 +1,7 @@
 #include "plugins/verilog/verilog_simulate_validator.h"
 
 #include <cctype>
+#include <format>
 #include "agentlib/tool_registry.h"
 #include "fs_utils.h"
 #include "plugins/verilog/fpga_project_settings.h"
@@ -180,10 +181,12 @@ bool verilog_simulate_validator::validate_args_impl(const nlohmann::json &untrus
 		}
 	}
 
+	const int max_timeout = ctx.max_tool_timeout_sec();
+	args_.timeout_sec = ctx.default_tool_timeout_sec();
 	if (untrusted_args.contains("timeout_sec") && untrusted_args["timeout_sec"].is_number_integer()) {
 		int untrusted_timeout = untrusted_args["timeout_sec"].get<int>();
-		if (untrusted_timeout < 1 || untrusted_timeout > 3600) {
-			out_error = "Parameter 'timeout_sec' must be between 1 and 3600 seconds";
+		if (untrusted_timeout < 1 || untrusted_timeout > max_timeout) {
+			out_error = std::format("Parameter 'timeout_sec' must be between 1 and {} seconds", max_timeout);
 			return false;
 		}
 		args_.timeout_sec = untrusted_timeout;
@@ -193,7 +196,7 @@ bool verilog_simulate_validator::validate_args_impl(const nlohmann::json &untrus
 			out_error = "Parameter 'timeout_ms' must be >= 1";
 			return false;
 		}
-		args_.timeout_sec = std::clamp((untrusted_ms + 999) / 1000, 1, 3600);
+		args_.timeout_sec = std::clamp((untrusted_ms + 999) / 1000, 1, max_timeout);
 	}
 
 	if (untrusted_args.contains("summary_only") && untrusted_args["summary_only"].is_boolean()) {

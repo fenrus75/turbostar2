@@ -124,7 +124,7 @@ std::unordered_map<std::string, std::string> verilog_formal_validator::get_custo
 }
 
 bool verilog_formal_validator::validate_args_impl(const nlohmann::json &untrusted_args,
-                                                  const agentlib::tool_context &/*ctx*/,
+                                                  const agentlib::tool_context &ctx,
                                                   std::string &out_error) const
 {
 	args_ = verilog_formal_args{};
@@ -185,9 +185,10 @@ bool verilog_formal_validator::validate_args_impl(const nlohmann::json &untruste
 		args_.solver_explicit = true;
 	}
 
+	args_.timeout_sec = ctx.default_tool_timeout_sec();
 	if (untrusted_args.contains("timeout_sec") && untrusted_args["timeout_sec"].is_number_integer()) {
 		int untrusted_to = untrusted_args["timeout_sec"].get<int>();
-		args_.timeout_sec = std::clamp(untrusted_to, 5, 3600);
+		args_.timeout_sec = std::clamp(untrusted_to, 5, ctx.max_tool_timeout_sec());
 		args_.timeout_explicit = true;
 	}
 

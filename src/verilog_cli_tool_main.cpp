@@ -690,7 +690,7 @@ int main(int argc, char **argv)
 	sub_formal->add_option("--git-ref,--ref", frm_git_ref, "Git revision/ref to compare against in git_equiv mode (default: HEAD)");
 	sub_formal->add_option("--depth", frm_depth, "Maximum step depth for BMC, prove, and cover tasks (default: 20)");
 	sub_formal->add_option("--solver", frm_solver, "SMT solver: auto, bitwuzla, yices, or z3 (default: auto)");
-	sub_formal->add_option("--timeout", frm_timeout, "Timeout in seconds per module (default: 600)");
+	sub_formal->add_option("--timeout", frm_timeout, "Timeout in seconds per module (default: 86400 in CLI mode)");
 	sub_formal->add_option("--mutations", frm_mutations, "Mutation sample budget for mutate/gaps mode (1..500)");
 	sub_formal->add_option("--max-findings", frm_max_findings, "Target distinct gaps before early-stopping in gaps mode (default: 5)");
 	auto *opt_frm_seed = sub_formal->add_option("--seed", frm_seed, "PRNG seed for yosys mutate -list (default: 1)");

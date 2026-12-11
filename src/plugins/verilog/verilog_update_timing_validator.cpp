@@ -90,8 +90,9 @@ bool verilog_update_timing_validator::validate_args_impl(/* untrusted */ const n
 		return false;
 	}
 
+	args_.timeout_sec = ctx.default_tool_timeout_sec();
 	if (raw_json.contains("timeout_sec") && raw_json["timeout_sec"].is_number_integer()) {
-		args_.timeout_sec = std::clamp(raw_json["timeout_sec"].get<int>(), 1, 3600);
+		args_.timeout_sec = std::clamp(raw_json["timeout_sec"].get<int>(), 1, ctx.max_tool_timeout_sec());
 	}
 
 	if (raw_json.contains("wait_sec") && raw_json["wait_sec"].is_number_integer()) {

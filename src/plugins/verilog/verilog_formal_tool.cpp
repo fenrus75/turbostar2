@@ -1396,7 +1396,7 @@ void verilog_formal_tool::resolve_module_formal_config(const verilog_formal_args
 	}
 
 	out_timeout_sec = (!args.timeout_explicit && pragma.timeout_sec.has_value())
-		? *pragma.timeout_sec
+		? std::max(args.timeout_sec, *pragma.timeout_sec)
 		: args.timeout_sec;
 
 	out_solver = (!args.solver_explicit && pragma.solver.has_value())

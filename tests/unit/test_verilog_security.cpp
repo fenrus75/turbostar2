@@ -1174,6 +1174,13 @@ void test_verilog_simulate_plusargs_validation(const fs::path &sandbox_base)
 	assert(!val.validate_args(
 		nlohmann::json{{"plusargs", nlohmann::json::array({"+VCD_START=$(whoami)"})}},
 		ctx, err));
+
+	// MCP/agent mode caps timeout_sec at 3600 (default 600); CLI mode allows up to 86400 (default 86400)
+	assert(ctx.default_tool_timeout_sec() == 600);
+	assert(!val.validate_args(nlohmann::json{{"timeout_sec", 7200}}, ctx, err));
+	ctx.is_cli_mode = true;
+	assert(ctx.default_tool_timeout_sec() == 86400);
+	assert(val.validate_args(nlohmann::json{{"timeout_sec", 7200}}, ctx, err));
 }
 
 } // namespace

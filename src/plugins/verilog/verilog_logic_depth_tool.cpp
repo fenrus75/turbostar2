@@ -125,7 +125,7 @@ std::string verilog_logic_depth_tool::execute(agentlib::tool_context &ctx)
 		}
 		args_.requested_module = resolved_module;
 
-		loaded = analyzer.synthesize_and_load(args_.requested_module, sources, target_mode, err);
+		loaded = analyzer.synthesize_and_load(args_.requested_module, sources, target_mode, err, ctx.default_tool_timeout_sec());
 		if (!loaded) {
 			auto discovered = verilog::verilog_module_scanner::discover_modules_in_files(sources);
 			if (!discovered.empty()) {
