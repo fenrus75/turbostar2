@@ -1947,7 +1947,10 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 				sf << std::format("design -copy-from gold -as {}_gold {}_gold\n", mod, mod);
 				sf << std::format("miter -equiv -flatten -make_assert -make_outputs {}_gold {}_work miter\n", mod, mod);
 				sf << "prep -top miter\n";
-				sf << "setundef -init -zero\n\n";
+				// Include -params so $mem_v2 INIT and RD_INIT_VALUE parameters (unreset BRAMs
+				// and synchronous read-data registers) start identically at 0 in gold and work
+				// instead of getting independent free SMT values at Tick 0.
+				sf << "setundef -init -zero -params\n\n";
 
 				sf << "[files]\n";
 				for (const auto &[sname, src_path] : staged_files) {
@@ -2633,9 +2636,19 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 		} else {
 			std::vector<std::string> task_outs(task_list.size());
 			auto run_one_task = [&](size_t ti) {
+				// Isolate each concurrent SBY task in its own subdirectory so parallel
+				// `prove`/`bmc` and `cover` runs never race on SBY's shared SQLite status DB.
+				std::error_code tec;
+				fs::path task_dir = mod_work / std::format("run_{}", task_list[ti]);
+				fs::create_directories(task_dir, tec);
+				tec.clear();
+				fs::copy_file(sby_file, task_dir / sby_file.filename(),
+				              fs::copy_options::overwrite_existing, tec);
+				tec.clear();
+
 				std::string cmd = std::format(
 					"cd {} && PATH={} {} -f {} {} 2>&1",
-					fs_utils::escape_shell_arg(mod_work.string()),
+					fs_utils::escape_shell_arg(task_dir.string()),
 					fs_utils::escape_shell_arg(path_prefix),
 					fs_utils::escape_shell_arg(sby_bin),
 					fs_utils::escape_shell_arg(sby_file.filename().string()),
@@ -2748,7 +2761,12 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 			} else if (auto vm = ctre::search<R"(Writing trace to VCD file:\s*(\S+))">(line)) {
 				// Copy counterexample VCD on bmc/prove failure into wave/ for vcd_wave inspection (when writable)
 				if (allow_wave_write && matched_task != "cover" && to.counterexample_vcd_rel.empty()) {
-					fs::path src_vcd = mod_work / std::format("{}_{}", mod, matched_task) / vm.get<1>().to_string();
+					fs::path src_vcd = mod_work / std::format("run_{}", matched_task) /
+					                   std::format("{}_{}", mod, matched_task) / vm.get<1>().to_string();
+					if (!fs::is_regular_file(src_vcd, lec)) {
+						lec.clear();
+						src_vcd = mod_work / std::format("{}_{}", mod, matched_task) / vm.get<1>().to_string();
+					}
 					if (fs::is_regular_file(src_vcd, lec)) {
 						fs::path wave_dir = root_path / "wave";
 						fs::create_directories(wave_dir, lec);
