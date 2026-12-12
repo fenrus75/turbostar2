@@ -1,4 +1,5 @@
 #include "plugins/verilog/nextpnr_timing_analyzer.h"
+#include "plugins/verilog/verilog_module_scanner.h"
 #include "plugins/verilog/verilog_sim_build_cache.h"
 #include "plugins/verilog/yosys_netlist_reader.h"
 #include "fs_utils.h"
@@ -1040,10 +1041,34 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 
 	const auto sys_tools = fpga_project_settings::detect_system_tools(cfg.sby_path, /*probe_versions=*/false);
 	std::string yosys_bin = !sys_tools.yosys_path.empty() ? sys_tools.yosys_path : "yosys";
-	std::string yosys_cmd = fs_utils::escape_shell_arg(yosys_bin) + " -p " + fs_utils::escape_shell_arg(synth_pass);
-	for (const auto &src : rtl_sources) {
-		yosys_cmd += " " + fs_utils::escape_shell_arg(src);
+	verilog_module_scanner::order_sources_packages_first(rtl_sources);
+
+	std::string proj_root = fs_utils::get_project_dir();
+	if (proj_root.empty()) {
+		proj_root = ".";
 	}
+	const auto include_dirs = fpga_project_settings::collect_include_dirs(proj_root, cfg.sv_path, rtl_sources);
+	const std::string yosys_inc_flags = fpga_project_settings::format_yosys_include_flags(include_dirs);
+	std::string yosys_file_args;
+	for (const auto &src : rtl_sources) {
+		std::string quoted_src;
+		std::string qerr;
+		if (!fpga_project_settings::quote_yosys_path(src, quoted_src, qerr)) {
+			out_error = std::format("Invalid source path for Yosys: {}", qerr);
+			return false;
+		}
+		yosys_file_args += " " + quoted_src;
+	}
+
+	const bool use_slang = fpga_project_settings::yosys_supports_slang(yosys_bin);
+	const std::string yosys_read_cmd =
+	    use_slang
+	        ? std::format("read_slang --single-unit{} --top {}{}", yosys_inc_flags, top_mod, yosys_file_args)
+	        : std::format("read_verilog -sv{}{}", yosys_inc_flags, yosys_file_args);
+	std::string yosys_cmd = std::format("{}{} -p {}",
+	                                    fs_utils::escape_shell_arg(yosys_bin),
+	                                    use_slang ? " -m slang" : "",
+	                                    fs_utils::escape_shell_arg(std::format("{}; {}", yosys_read_cmd, synth_pass)));
 
 	std::string y_out;
 	{
