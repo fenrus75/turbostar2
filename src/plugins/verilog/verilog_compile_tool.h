@@ -20,6 +20,7 @@ struct verilog_compile_args {
 	bool synth_only{false};
 	bool style{false};
 	std::optional<bool> no_flatten; // Overrides turbostar.json fpga.no_flatten when set
+	std::optional<bool> no_abc9;    // Overrides turbostar.json fpga.no_abc9 when set
 	std::string requested_output_file{"tmp://synthesis.log"};
 	std::string safe_output_file{"tmp://synthesis.log"};
 	int timeout_sec{600};

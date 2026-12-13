@@ -38,7 +38,11 @@ nlohmann::json verilog_compile_validator::get_parameters_schema() const
 			}},
 			{"no_flatten", {
 				{"type", "boolean"},
-				{"description", "Optional. When true, keep module hierarchy during Yosys abc9 synthesis (-noflatten, flattening only after mapping for JSON output). Overrides turbostar.json 'no_flatten' setting."}
+				{"description", "Optional. When true, keep module hierarchy during Yosys LUT mapping (-noflatten, flattening only after mapping for JSON output). Overrides turbostar.json 'no_flatten' setting."}
+			}},
+			{"no_abc9", {
+				{"type", "boolean"},
+				{"description", "Optional. When true, replace Yosys abc9 with classic abc -lut {4,6} (splitting synth_<target> around map_luts for Yosys 0.71+). Overrides turbostar.json 'no_abc9' setting."}
 			}},
 			{"output_file", {
 				{"type", "string"},
@@ -148,6 +152,10 @@ bool verilog_compile_validator::validate_args_impl(const nlohmann::json &untrust
 
 	if (untrusted_args.contains("no_flatten") && untrusted_args["no_flatten"].is_boolean()) {
 		args_.no_flatten = untrusted_args["no_flatten"].get<bool>();
+	}
+
+	if (untrusted_args.contains("no_abc9") && untrusted_args["no_abc9"].is_boolean()) {
+		args_.no_abc9 = untrusted_args["no_abc9"].get<bool>();
 	}
 
 	return true;

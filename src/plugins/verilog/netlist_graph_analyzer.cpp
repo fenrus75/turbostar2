@@ -2560,7 +2560,7 @@ bool netlist_graph_analyzer::is_synthesis_source_file(const std::filesystem::pat
 bool netlist_graph_analyzer::synthesize_and_load(std::string_view module_name, std::span<const std::string> source_files,
                                                  std::string_view target_mode, std::string &out_error,
                                                  int timeout_sec, std::function<bool()> is_cancelled,
-                                                 bool no_flatten)
+                                                 bool no_flatten, bool no_abc9)
 {
 	if (!module_name.empty() && !fpga_project_settings::is_valid_verilog_identifier(module_name)) {
 		out_error = std::format("Invalid Verilog module identifier '{}'", module_name);
@@ -2681,21 +2681,17 @@ bool netlist_graph_analyzer::synthesize_and_load(std::string_view module_name, s
 		return false;
 	}
 
-	std::string synth_pipeline;
-	auto build_fpga_synth = [&](std::string_view synth_cmd) {
-		std::string top_opt = module_name.empty() ? "" : std::format(" -top {}", module_name);
-		if (no_flatten) {
-			return std::format("{} -abc9 -noflatten{}; flatten; opt_clean; write_json {}",
-			                   synth_cmd, top_opt, quoted_tmp_json);
-		}
-		return std::format("{} -abc9{} -json {}", synth_cmd, top_opt, quoted_tmp_json);
-	};
-	if (target_mode == "iCE40") {
-		synth_pipeline = build_fpga_synth("synth_ice40");
-	} else if (target_mode == "ECP5") {
-		synth_pipeline = build_fpga_synth("synth_ecp5");
-	} else if (target_mode == "XC7" || target_mode == "Artix-7") {
-		synth_pipeline = build_fpga_synth("synth_xilinx -family xc7");
+	std::string synth_pipeline = fpga_project_settings::build_yosys_fpga_synth_script({
+	    .target = target_mode,
+	    .top_module = module_name,
+	    .quoted_out_json = quoted_tmp_json,
+	    .safe_yosys_args = "",
+	    .no_flatten = no_flatten,
+	    .no_abc9 = no_abc9,
+	    .run_check = false,
+	});
+	if (!synth_pipeline.empty()) {
+		// Handled by build_yosys_fpga_synth_script (iCE40, ECP5, XC7/Artix-7, Gowin)
 	} else if (target_mode == "Generic LUT6") {
 		std::string top_arg = module_name.empty() ? "-auto-top" : std::format("-top {}", module_name);
 		if (no_flatten) {

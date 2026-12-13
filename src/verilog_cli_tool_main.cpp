@@ -1701,7 +1701,8 @@ int main(int argc, char **argv)
 			if (!safe_netlist.empty()) {
 				loaded = analyzer.load_from_file(safe_netlist, err, decl.module_name);
 			} else {
-				loaded = analyzer.synthesize_and_load(decl.module_name, sv_files, safe_target, err, 86400);
+				loaded = analyzer.synthesize_and_load(decl.module_name, sv_files, safe_target, err, 86400,
+				                                      nullptr, cfg.no_flatten, cfg.no_abc9);
 			}
 
 			module_result res;
@@ -1805,7 +1806,8 @@ int main(int argc, char **argv)
 				}
 			}
 		}
-		if (!analyzer.synthesize_and_load(resolved_module, sv_files, safe_target, err, 86400, nullptr, cfg.no_flatten)) {
+		if (!analyzer.synthesize_and_load(resolved_module, sv_files, safe_target, err, 86400,
+		                                  nullptr, cfg.no_flatten, cfg.no_abc9)) {
 			std::cerr << std::format("Synthesis/analysis failed for module '{}': {}\n", resolved_module, err);
 			return 1;
 		}

@@ -396,6 +396,69 @@ bool fpga_project_settings::yosys_supports_slang(std::string_view yosys_bin)
 	return supported;
 }
 
+std::string fpga_project_settings::build_yosys_fpga_synth_script(const yosys_synth_options &opts)
+{
+	std::string_view synth_cmd;
+	std::string_view map_luts_replacement;
+	std::string_view resume_label = "map_cells:";
+
+	if (opts.target == "ecp5" || opts.target == "ECP5") {
+		synth_cmd = "synth_ecp5";
+		map_luts_replacement = "techmap -map +/lattice/latches_map.v; abc -lut 4; clean";
+	} else if (opts.target == "ice40" || opts.target == "iCE40") {
+		synth_cmd = "synth_ice40";
+		map_luts_replacement =
+		    "techmap -map +/ice40/latches_map.v; abc -lut 4; ice40_wrapcarry -unwrap; "
+		    "techmap -map +/ice40/ff_map.v; clean; opt_lut -tech ice40";
+	} else if (opts.target == "gowin" || opts.target == "Gowin") {
+		synth_cmd = "synth_gowin";
+		map_luts_replacement = "abc -lut 4; clean";
+	} else if (opts.target == "xc7" || opts.target == "XC7" || opts.target == "artix7" ||
+	           opts.target == "Artix-7" || opts.target == "xilinx") {
+		synth_cmd = "synth_xilinx -family xc7";
+		map_luts_replacement =
+		    "opt_expr -mux_undef -noclkinv; abc -lut 6; clean; xilinx_srl -fixed -minlen 3; "
+		    "techmap -map +/xilinx/lut_map.v -map +/xilinx/cells_map.v -D LUT_WIDTH=6; "
+		    "xilinx_dffopt; opt_lut_ins -tech xilinx";
+		resume_label = "finalize:";
+	} else {
+		return "";
+	}
+
+	std::string pass_flags;
+	if (!opts.safe_yosys_args.empty()) {
+		pass_flags += " ";
+		pass_flags.append(opts.safe_yosys_args);
+	} else if (!opts.no_abc9) {
+		pass_flags += " -abc9";
+	}
+	if (opts.no_flatten && pass_flags.find("-noflatten") == std::string::npos) {
+		pass_flags += " -noflatten";
+	}
+
+	const std::string top_opt = opts.top_module.empty() ? "" : std::format(" -top {}", opts.top_module);
+	const std::string base = std::format("{}{}{}", synth_cmd, pass_flags, top_opt);
+
+	if (opts.no_abc9) {
+		// Yosys 0.71+ removed -noabc9 (e.g. synth_ecp5 -> synth_lattice hardcodes abc9 inside map_luts).
+		// Split around map_luts and run classic abc -lut {4,6} instead.
+		if (opts.no_flatten) {
+			return std::format("{} -run :map_luts; {}; {} -run {}; flatten; opt_clean; {}write_json {}",
+			                   base, map_luts_replacement, base, resume_label,
+			                   opts.run_check ? "check; " : "", opts.quoted_out_json);
+		}
+		return std::format("{} -run :map_luts; {}; {} -run {} -json {}{}",
+		                   base, map_luts_replacement, base, resume_label,
+		                   opts.quoted_out_json, opts.run_check ? "; check" : "");
+	}
+
+	if (opts.no_flatten) {
+		return std::format("{}; flatten; opt_clean; {}write_json {}",
+		                   base, opts.run_check ? "check; " : "", opts.quoted_out_json);
+	}
+	return std::format("{} -json {}{}", base, opts.quoted_out_json, opts.run_check ? "; check" : "");
+}
+
 fpga_system_tools fpga_project_settings::detect_system_tools(std::string_view configured_sby_path, bool probe_versions)
 {
 	fpga_system_tools tools;
@@ -647,6 +710,9 @@ bool fpga_project_settings::load_from_project(std::string_view project_root, fpg
 	if (fpga.contains("no_flatten") && fpga["no_flatten"].is_boolean()) {
 		out_cfg.no_flatten = fpga["no_flatten"].get<bool>();
 	}
+	if (fpga.contains("no_abc9") && fpga["no_abc9"].is_boolean()) {
+		out_cfg.no_abc9 = fpga["no_abc9"].get<bool>();
+	}
 	return true;
 }
 
@@ -718,6 +784,9 @@ bool fpga_project_settings::save_to_project(std::string_view project_root, const
 	if (cfg.no_flatten || fpga_obj.contains("no_flatten")) {
 		fpga_obj["no_flatten"] = cfg.no_flatten;
 	}
+	if (cfg.no_abc9 || fpga_obj.contains("no_abc9")) {
+		fpga_obj["no_abc9"] = cfg.no_abc9;
+	}
 
 	j["fpga"] = fpga_obj;
 
@@ -780,7 +849,10 @@ std::string fpga_project_settings::format_summary(const fpga_target_config &cfg,
 	                                    cfg.port_depth_goal, cfg.port_depth_goal, cfg.port_depth_goal)
 	                      : "`0` (always show exact depth)");
 	if (cfg.no_flatten) {
-		md += "- **Hierarchical Synthesis (`no_flatten`)**: `true` (passes `-noflatten` during Yosys `abc9` mapping)\n";
+		md += "- **Hierarchical Synthesis (`no_flatten`)**: `true` (passes `-noflatten` during Yosys LUT mapping)\n";
+	}
+	if (cfg.no_abc9) {
+		md += "- **Classic ABC LUT Mapping (`no_abc9`)**: `true` (splits `synth_<target>` around `map_luts` to use `abc -lut` instead of `abc9`)\n";
 	}
 
 	auto fmt_tool_entry = [](std::string_view path, std::string_view version) -> std::string {

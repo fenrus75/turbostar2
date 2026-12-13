@@ -1260,33 +1260,17 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 	}
 
 	const bool effective_no_flatten = args_.no_flatten.value_or(cfg.no_flatten);
-	auto finish_target_synth = [&](std::string &pass) {
-		if (!safe_yosys_args.empty()) {
-			pass += " " + safe_yosys_args;
-		} else {
-			pass += " -abc9";
-		}
-		if (effective_no_flatten) {
-			if (pass.find("-noflatten") == std::string::npos) {
-				pass += " -noflatten";
-			}
-			pass += std::format(" -top {}; flatten; opt_clean; check; write_json {}", target_mod, safe_synth_json);
-		} else {
-			pass += std::format(" -top {} -json {}; check", target_mod, safe_synth_json);
-		}
-	};
-
-	std::string synth_pass;
-	if (cfg.target == "ice40") {
-		synth_pass = "synth_ice40";
-		finish_target_synth(synth_pass);
-	} else if (cfg.target == "ecp5") {
-		synth_pass = "synth_ecp5";
-		finish_target_synth(synth_pass);
-	} else if (cfg.target == "xc7" || cfg.target == "artix7" || cfg.target == "xilinx") {
-		synth_pass = "synth_xilinx -family xc7";
-		finish_target_synth(synth_pass);
-	} else {
+	const bool effective_no_abc9 = args_.no_abc9.value_or(cfg.no_abc9);
+	std::string synth_pass = verilog::fpga_project_settings::build_yosys_fpga_synth_script({
+	    .target = cfg.target,
+	    .top_module = target_mod,
+	    .quoted_out_json = safe_synth_json,
+	    .safe_yosys_args = safe_yosys_args,
+	    .no_flatten = effective_no_flatten,
+	    .no_abc9 = effective_no_abc9,
+	    .run_check = true,
+	});
+	if (synth_pass.empty()) {
 		synth_pass = std::format("synth -top {}; check; stat; write_json {}", target_mod, safe_synth_json);
 	}
 	const bool use_slang = verilog::fpga_project_settings::yosys_supports_slang(yosys_bin);

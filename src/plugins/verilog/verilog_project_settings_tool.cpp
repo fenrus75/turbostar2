@@ -45,7 +45,8 @@ std::string verilog_project_settings_tool::execute(agentlib::tool_context &ctx)
 	                     args_.sby_path.has_value() ||
 	                     !args_.toggle_info.empty() ||
 	                     args_.port_depth_goal.has_value() ||
-	                     args_.no_flatten.has_value();
+	                     args_.no_flatten.has_value() ||
+	                     args_.no_abc9.has_value();
 
 	if (is_set_action) {
 		if (!args_.target.empty()) cfg.target = args_.target;
@@ -61,6 +62,7 @@ std::string verilog_project_settings_tool::execute(agentlib::tool_context &ctx)
 		if (!args_.toggle_info.empty()) cfg.toggle_info = args_.toggle_info;
 		if (args_.port_depth_goal.has_value()) cfg.port_depth_goal = *args_.port_depth_goal;
 		if (args_.no_flatten.has_value()) cfg.no_flatten = *args_.no_flatten;
+		if (args_.no_abc9.has_value()) cfg.no_abc9 = *args_.no_abc9;
 
 		// Default PCF if not explicitly cleared and not set when exactly one is present
 		if (!args_.pcf_file.has_value() && cfg.pcf_file.empty() && pcfs.size() == 1) {

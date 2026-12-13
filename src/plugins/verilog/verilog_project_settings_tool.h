@@ -21,7 +21,8 @@ struct verilog_project_settings_args {
 	std::optional<std::string> sby_path;         // "" clears
 	std::string toggle_info; // "", "always", "coverage", or "never"
 	std::optional<int> port_depth_goal; // 0 = always exact depth; >0 = show `comb` for 1..goal and `N!` for >goal
-	std::optional<bool> no_flatten;     // true = pass -noflatten during Yosys abc9 synthesis by default
+	std::optional<bool> no_flatten;     // true = pass -noflatten during Yosys LUT mapping by default
+	std::optional<bool> no_abc9;        // true = replace abc9 with classic abc -lut {4,6} by splitting around map_luts
 };
 
 class verilog_project_settings_tool : public agentlib::llm_tool_action

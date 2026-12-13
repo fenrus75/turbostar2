@@ -122,7 +122,7 @@ class netlist_graph_analyzer
 	bool synthesize_and_load(std::string_view module_name, std::span<const std::string> source_files,
 	                         std::string_view target_mode, std::string &out_error,
 	                         int timeout_sec = 600, std::function<bool()> is_cancelled = nullptr,
-	                         bool no_flatten = false);
+	                         bool no_flatten = false, bool no_abc9 = false);
 
 	// Queries
 	const std::string &get_module_name() const noexcept { return module_name_; }

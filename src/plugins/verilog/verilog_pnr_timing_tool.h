@@ -21,6 +21,7 @@ struct verilog_pnr_timing_args {
 	int timeout_sec{600};
 	std::optional<int> wait_sec;
 	std::optional<bool> no_flatten; // Overrides turbostar.json fpga.no_flatten when set
+	std::optional<bool> no_abc9;    // Overrides turbostar.json fpga.no_abc9 when set
 	bool group_by_sink{true};
 	bool reg_to_reg_only{true};
 	bool collapse{true};

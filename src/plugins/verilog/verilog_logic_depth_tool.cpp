@@ -126,8 +126,10 @@ std::string verilog_logic_depth_tool::execute(agentlib::tool_context &ctx)
 		args_.requested_module = resolved_module;
 
 		const bool effective_no_flatten = args_.no_flatten.value_or(cfg.no_flatten);
+		const bool effective_no_abc9 = args_.no_abc9.value_or(cfg.no_abc9);
 		loaded = analyzer.synthesize_and_load(args_.requested_module, sources, target_mode, err,
-		                                      ctx.default_tool_timeout_sec(), nullptr, effective_no_flatten);
+		                                      ctx.default_tool_timeout_sec(), nullptr,
+		                                      effective_no_flatten, effective_no_abc9);
 		if (!loaded) {
 			auto discovered = verilog::verilog_module_scanner::discover_modules_in_files(sources);
 			if (!discovered.empty()) {

@@ -1182,7 +1182,8 @@ void test_verilog_simulate_plusargs_validation(const fs::path &sandbox_base)
 	assert(ctx.default_tool_timeout_sec() == 86400);
 	assert(val.validate_args(nlohmann::json{{"timeout_sec", 7200}}, ctx, err));
 
-	// no_flatten option round-trips in turbostar.json and is accepted by settings, compile, pnr_timing, logic_depth
+	// no_flatten & no_abc9 options round-trip in turbostar.json, are accepted by settings/compile/pnr_timing/logic_depth,
+	// and build_yosys_fpga_synth_script generates the expected Yosys 0.71+ map_luts split pipelines.
 	{
 		sec.add_allowed_root(proj_dir, agentlib::access_type::write);
 		ctx.fs_security = sec;
@@ -1190,21 +1191,88 @@ void test_verilog_simulate_plusargs_validation(const fs::path &sandbox_base)
 		verilog::fpga_target_config cfg;
 		cfg.target = "ecp5";
 		cfg.no_flatten = true;
+		cfg.no_abc9 = true;
 		std::string used_path, save_err;
 		assert(verilog::fpga_project_settings::save_to_project(proj_dir.string(), cfg, used_path, save_err));
 		verilog::fpga_target_config loaded;
 		std::string load_err;
 		assert(verilog::fpga_project_settings::load_from_project(proj_dir.string(), loaded, load_err));
 		assert(loaded.no_flatten);
+		assert(loaded.no_abc9);
 
 		tools::verilog_project_settings_validator ps_val;
 		tools::verilog_compile_validator cmp_val;
 		tools::verilog_pnr_timing_validator pnr_val;
 		tools::verilog_logic_depth_validator ld_val;
-		assert(ps_val.validate_args(nlohmann::json{{"no_flatten", true}}, ctx, err));
-		assert(cmp_val.validate_args(nlohmann::json{{"no_flatten", true}}, ctx, err));
-		assert(pnr_val.validate_args(nlohmann::json{{"no_flatten", true}}, ctx, err));
-		assert(ld_val.validate_args(nlohmann::json{{"module", "alu"}, {"no_flatten", true}}, ctx, err));
+		assert(ps_val.validate_args(nlohmann::json{{"no_flatten", true}, {"no_abc9", true}}, ctx, err));
+		assert(cmp_val.validate_args(nlohmann::json{{"no_flatten", true}, {"no_abc9", true}}, ctx, err));
+		assert(pnr_val.validate_args(nlohmann::json{{"no_flatten", true}, {"no_abc9", true}}, ctx, err));
+		assert(ld_val.validate_args(nlohmann::json{{"module", "alu"}, {"no_flatten", true}, {"no_abc9", true}}, ctx, err));
+
+		// Default ECP5 (abc9, flat)
+		const std::string ecp5_def = verilog::fpga_project_settings::build_yosys_fpga_synth_script({
+		    .target = "ecp5",
+		    .top_module = "top",
+		    .quoted_out_json = "\"out.json\"",
+		    .safe_yosys_args = "",
+		    .no_flatten = false,
+		    .no_abc9 = false,
+		    .run_check = true,
+		});
+		assert(ecp5_def == "synth_ecp5 -abc9 -top top -json \"out.json\"; check");
+
+		// ECP5 no_abc9 (splits around map_luts, no -abc9 flag)
+		const std::string ecp5_noabc9 = verilog::fpga_project_settings::build_yosys_fpga_synth_script({
+		    .target = "ecp5",
+		    .top_module = "top",
+		    .quoted_out_json = "\"out.json\"",
+		    .safe_yosys_args = "",
+		    .no_flatten = false,
+		    .no_abc9 = true,
+		    .run_check = false,
+		});
+		assert(ecp5_noabc9.find("-abc9") == std::string::npos);
+		assert(ecp5_noabc9.find("synth_ecp5 -top top -run :map_luts") != std::string::npos);
+		assert(ecp5_noabc9.find("techmap -map +/lattice/latches_map.v; abc -lut 4; clean") != std::string::npos);
+		assert(ecp5_noabc9.find("synth_ecp5 -top top -run map_cells: -json \"out.json\"") != std::string::npos);
+
+		// ECP5 no_abc9 + no_flatten + run_check
+		const std::string ecp5_both = verilog::fpga_project_settings::build_yosys_fpga_synth_script({
+		    .target = "ecp5",
+		    .top_module = "top",
+		    .quoted_out_json = "\"out.json\"",
+		    .safe_yosys_args = "",
+		    .no_flatten = true,
+		    .no_abc9 = true,
+		    .run_check = true,
+		});
+		assert(ecp5_both.find("synth_ecp5 -noflatten -top top -run :map_luts") != std::string::npos);
+		assert(ecp5_both.find("synth_ecp5 -noflatten -top top -run map_cells:; flatten; opt_clean; check; write_json \"out.json\"") != std::string::npos);
+
+		// XC7 no_abc9 uses abc -lut 6 and resumes at finalize:
+		const std::string xc7_noabc9 = verilog::fpga_project_settings::build_yosys_fpga_synth_script({
+		    .target = "XC7",
+		    .top_module = "top",
+		    .quoted_out_json = "\"out.json\"",
+		    .safe_yosys_args = "",
+		    .no_flatten = false,
+		    .no_abc9 = true,
+		    .run_check = false,
+		});
+		assert(xc7_noabc9.find("abc -lut 6") != std::string::npos);
+		assert(xc7_noabc9.find("-run finalize:") != std::string::npos);
+
+		// Generic target returns empty string so callers use generic LUT4/LUT6 pipeline
+		const std::string gen = verilog::fpga_project_settings::build_yosys_fpga_synth_script({
+		    .target = "Generic LUT4",
+		    .top_module = "top",
+		    .quoted_out_json = "\"out.json\"",
+		    .safe_yosys_args = "",
+		    .no_flatten = false,
+		    .no_abc9 = false,
+		    .run_check = false,
+		});
+		assert(gen.empty());
 	}
 }
 

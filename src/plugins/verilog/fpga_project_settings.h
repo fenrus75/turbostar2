@@ -25,6 +25,7 @@ struct fpga_target_config {
 	std::string toggle_info{"coverage"}; // Toggle-activity reporting: "always", "coverage" (default), or "never"
 	int port_depth_goal{20};             // Max port-boundary LUT depth before showing exact count (0 = always exact)
 	bool no_flatten{false};              // Keep module hierarchy during Yosys abc9 synthesis (-noflatten) to avoid giant AIGs
+	bool no_abc9{false};                 // Replace abc9 with classic abc -lut {4,6} by splitting synth_<target> around map_luts
 	std::string active_config_file; // Source file path loaded from or written to
 };
 
@@ -132,6 +133,25 @@ public:
 
 	// Cached probe for whether `yosys_bin -m slang` supports `read_slang`.
 	static bool yosys_supports_slang(std::string_view yosys_bin);
+
+	/**
+	 * @brief Parameters for constructing a Yosys FPGA target synthesis pipeline.
+	 */
+	struct yosys_synth_options {
+		std::string_view target;          // "ecp5", "ice40", "gowin", "xc7", "artix7", "xilinx"
+		std::string_view top_module;      // Validated top module name (empty omits -top)
+		std::string_view quoted_out_json; // Already quoted output JSON path (from quote_yosys_path)
+		std::string_view safe_yosys_args; // Already validated extra args (from format_safe_yosys_args)
+		bool no_flatten{false};           // Pass -noflatten during LUT mapping, then flatten; opt_clean before write_json
+		bool no_abc9{false};              // Split around map_luts and run classic abc -lut {4,6} instead of abc9
+		bool run_check{false};            // Run Yosys `check` pass (used by verilog_compile)
+	};
+
+	// Build the Yosys synthesis script fragment for a supported FPGA target.
+	// Handles -noflatten (hierarchical LUT mapping + post-map flatten) and no_abc9
+	// (splitting around map_luts for Yosys 0.71+ where -noabc9 was removed).
+	// Returns empty string if target is not a recognized FPGA synth_<target> family.
+	static std::string build_yosys_fpga_synth_script(const yosys_synth_options &opts);
 
 	// Detect EDA tool binaries installed on PATH (and optional configured sby_path).
 	// Set probe_versions=true to also query concise --version strings for core tools.

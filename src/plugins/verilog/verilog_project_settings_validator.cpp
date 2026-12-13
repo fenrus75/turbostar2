@@ -82,7 +82,11 @@ nlohmann::json verilog_project_settings_validator::get_parameters_schema() const
 			}},
 			{"no_flatten", {
 				{"type", "boolean"},
-				{"description", "Optional. When true, keep module hierarchy during Yosys abc9 synthesis (-noflatten, flattening only after mapping for JSON output) across verilog_compile, verilog_pnr_timing, and verilog_logic_depth. Speeds up large designs and avoids abc9 hangs (default: false)."}
+				{"description", "Optional. When true, keep module hierarchy during Yosys LUT mapping (-noflatten, flattening only after mapping for JSON output) across verilog_compile, verilog_pnr_timing, and verilog_logic_depth. Speeds up large designs and avoids abc9 hangs (default: false)."}
+			}},
+			{"no_abc9", {
+				{"type", "boolean"},
+				{"description", "Optional. When true, replace Yosys abc9 with classic abc -lut {4,6} (splitting synth_<target> around map_luts for Yosys 0.71+) across verilog_compile, verilog_pnr_timing, and verilog_logic_depth (default: false)."}
 			}}
 		}},
 		{"required", nlohmann::json::array()}
@@ -234,6 +238,9 @@ bool verilog_project_settings_validator::validate_args_impl(const nlohmann::json
 	if (untrusted_args.contains("no_flatten") && untrusted_args["no_flatten"].is_boolean()) {
 		args_.no_flatten = untrusted_args["no_flatten"].get<bool>();
 	}
+	if (untrusted_args.contains("no_abc9") && untrusted_args["no_abc9"].is_boolean()) {
+		args_.no_abc9 = untrusted_args["no_abc9"].get<bool>();
+	}
 
 	const bool is_set_action = (args_.action == "set") ||
 	                           !args_.target.empty() || !args_.device.empty() || args_.package.has_value() ||
@@ -241,7 +248,7 @@ bool verilog_project_settings_validator::validate_args_impl(const nlohmann::json
 	                           args_.sv_path.has_value() || args_.yosys_synth_args.has_value() ||
 	                           args_.nextpnr_args.has_value() || args_.sby_path.has_value() ||
 	                           !args_.toggle_info.empty() || args_.port_depth_goal.has_value() ||
-	                           args_.no_flatten.has_value();
+	                           args_.no_flatten.has_value() || args_.no_abc9.has_value();
 	if (is_set_action) {
 		std::string safe_cfg;
 		if (!ctx.fs_security.validate_access("turbostar.json", agentlib::access_type::write, safe_cfg, out_error)) {

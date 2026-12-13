@@ -21,6 +21,7 @@ struct verilog_logic_depth_args {
 	bool collapse{true};
 	int show_code{1};
 	std::optional<bool> no_flatten; // Overrides turbostar.json fpga.no_flatten when set
+	std::optional<bool> no_abc9;    // Overrides turbostar.json fpga.no_abc9 when set
 };
 
 class verilog_logic_depth_tool : public agentlib::llm_tool_action

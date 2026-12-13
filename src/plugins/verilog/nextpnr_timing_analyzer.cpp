@@ -1018,30 +1018,16 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 	if (on_progress) {
 		on_progress(0, 0, "Yosys synthesis");
 	}
-	auto finish_target_synth = [&](std::string &pass) {
-		if (!safe_yosys_args.empty()) {
-			pass += " " + safe_yosys_args;
-		} else {
-			pass += " -abc9";
-		}
-		if (cfg.no_flatten) {
-			if (pass.find("-noflatten") == std::string::npos) {
-				pass += " -noflatten";
-			}
-			pass += std::format(" -top {}; flatten; opt_clean; write_json {}", top_mod, quoted_synth_json);
-		} else {
-			pass += std::format(" -top {} -json {}", top_mod, quoted_synth_json);
-		}
-	};
-
-	std::string synth_pass;
-	if (cfg.target == "ice40") {
-		synth_pass = "synth_ice40";
-		finish_target_synth(synth_pass);
-	} else if (cfg.target == "ecp5") {
-		synth_pass = "synth_ecp5";
-		finish_target_synth(synth_pass);
-	} else {
+	std::string synth_pass = fpga_project_settings::build_yosys_fpga_synth_script({
+	    .target = cfg.target,
+	    .top_module = top_mod,
+	    .quoted_out_json = quoted_synth_json,
+	    .safe_yosys_args = safe_yosys_args,
+	    .no_flatten = cfg.no_flatten,
+	    .no_abc9 = cfg.no_abc9,
+	    .run_check = false,
+	});
+	if (synth_pass.empty()) {
 		synth_pass = std::format("synth -top {}; write_json {}", top_mod, quoted_synth_json);
 	}
 

@@ -51,7 +51,11 @@ nlohmann::json verilog_logic_depth_validator::get_parameters_schema() const
 			}},
 			{"no_flatten", {
 				{"type", "boolean"},
-				{"description", "Optional. When true, keep module hierarchy during Yosys abc9/abc synthesis (-noflatten, flattening only after mapping for JSON analysis). Overrides turbostar.json 'no_flatten' setting."}
+				{"description", "Optional. When true, keep module hierarchy during Yosys LUT mapping (-noflatten, flattening only after mapping for JSON analysis). Overrides turbostar.json 'no_flatten' setting."}
+			}},
+			{"no_abc9", {
+				{"type", "boolean"},
+				{"description", "Optional. When true, replace Yosys abc9 with classic abc -lut {4,6} (splitting synth_<target> around map_luts for Yosys 0.71+). Overrides turbostar.json 'no_abc9' setting."}
 			}}
 		}}
 	};
@@ -173,6 +177,12 @@ bool verilog_logic_depth_validator::validate_args_impl(/* untrusted */ const nlo
 		args_.no_flatten = raw_json["no_flatten"].get<bool>();
 	} else if (raw_json.contains("NoFlatten") && raw_json["NoFlatten"].is_boolean()) {
 		args_.no_flatten = raw_json["NoFlatten"].get<bool>();
+	}
+
+	if (raw_json.contains("no_abc9") && raw_json["no_abc9"].is_boolean()) {
+		args_.no_abc9 = raw_json["no_abc9"].get<bool>();
+	} else if (raw_json.contains("NoAbc9") && raw_json["NoAbc9"].is_boolean()) {
+		args_.no_abc9 = raw_json["NoAbc9"].get<bool>();
 	}
 
 	return true;
