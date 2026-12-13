@@ -702,7 +702,6 @@ bool yosys_ooc_synthesizer::synthesize(const yosys_ooc_options &opts, yosys_ooc_
 	}
 
 	std::string bb_cmds;
-	std::string rm_cmds;
 	std::string rd_cmds;
 	for (const auto &job : jobs) {
 		std::string q_cpath;
@@ -711,8 +710,9 @@ bool yosys_ooc_synthesizer::synthesize(const yosys_ooc_options &opts, yosys_ooc_
 			return false;
 		}
 		bb_cmds += std::format("blackbox {}; ", job.mod_name);
-		rm_cmds += std::format("delete {}; ", job.mod_name);
-		rd_cmds += std::format("read_rtlil {}; ", q_cpath);
+		// Use -overwrite instead of `delete <mod>` because synth_<target> may already prune
+		// blackbox stubs, which otherwise emits benign "Selection did not match any module" warnings.
+		rd_cmds += std::format("read_rtlil -overwrite {}; ", q_cpath);
 	}
 
 	const std::string top_synth = fpga_project_settings::build_yosys_fpga_synth_script({
@@ -726,11 +726,10 @@ bool yosys_ooc_synthesizer::synthesize(const yosys_ooc_options &opts, yosys_ooc_
 	});
 
 	const std::string link_script = std::format(
-	    "read_rtlil {}; {}{}; {}{}flatten; opt_clean; {}write_json {}",
+	    "read_rtlil {}; {}{}; {}flatten; opt_clean; {}write_json {}",
 	    quoted_elab_il,
 	    bb_cmds,
 	    top_synth,
-	    rm_cmds,
 	    rd_cmds,
 	    opts.run_check ? "check; stat; " : "",
 	    quoted_out_json);

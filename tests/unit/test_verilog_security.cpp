@@ -1405,6 +1405,7 @@ void test_yosys_ooc_synthesizer()
 		assert(res1.total_submodules == 2);
 		assert(res1.cache_hits == 0);
 		assert(res1.synthesized == 2);
+		assert(res1.combined_log.find("did not match any module") == std::string::npos);
 		assert(fs::exists(out_json_1));
 		bool saw_waiting_on = false;
 		for (const auto &m : progress_msgs) {
