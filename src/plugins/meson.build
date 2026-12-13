@@ -288,7 +288,7 @@ turbovcd_dep = declare_dependency(
 
 install_headers('verilog/turbovcd.h')
 
-install_data('verilog/turbovcd.py',
+install_data(['verilog/turbovcd.py', 'verilog/turbovcd.md'],
   install_dir: get_option('datadir') / 'turbostar' / 'python'
 )
 

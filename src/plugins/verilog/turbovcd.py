@@ -1,5 +1,10 @@
 """Python ctypes bindings for libturbovcd (TurboStar's mmap-backed VCD library).
 
+See ``turbovcd.md`` (installed alongside this module) for the full API reference,
+performance guide (header-only selective mmap streaming vs lazy body indexing),
+and agent patterns (DUT scope auto-detection, wide SV struct unpacking, pipeline
+visualizers, architectural execution tracers, and C11 pkg-config usage).
+
 Example:
     from turbovcd import TurboVCD, bits
 
