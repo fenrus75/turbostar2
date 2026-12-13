@@ -60,7 +60,7 @@ with TurboVCD("wave/dump.vcd") as vcd:
 | `TurboVCD(path, lib_path=None)` | Context-managed VCD handle (mmaps file, parses header only). |
 | `vcd.timescale` | Timescale string (e.g. `"1ns"`, `"1ps"`). |
 | `vcd.signal_count` | Total number of declared signals. |
-| `vcd.signal(idx) -> SignalInfo` | Signal metadata by dense index (`index`, `full_name`, `short_name`, `scope`, `id_code`, `var_type`, `bit_width`, `slice`). |
+| `vcd.signal(idx) -> SignalInfo` | Signal metadata by dense index (`index`, `full_name`, `short_name`, `scope`, `id_code`, `var_type`, `bit_width`, `slice`). Note: `full_name` omits bit-vector ranges (e.g. `tb.dut.pc`, while `slice` is `"[31:0]"`), whereas unpacked array indices are part of `full_name` (e.g. `tb.dut.u_prf.data(1)`). |
 | `vcd.find(name, scope=None) -> SignalInfo` | Lookup by full path, unique suffix, or short leaf name with optional `scope` disambiguation. Raises `KeyError` if not found. |
 | `vcd.filter_signals(scope=None, glob=None) -> list[SignalInfo]` | Header-only filter by scope prefix and glob (e.g. `scope="tb.dut"`, `glob="*stall*"`). |
 
@@ -82,10 +82,18 @@ Yields `(tick, timestamp, vals, flags)`:
 - `vals`: `tuple[int, ...]` — one integer per subscribed signal (`X`/`Z` bits decode as `0`).
 - `flags`: `tuple[int, ...]` — bitmask of `VAL_OK` (`0`), `VAL_HAS_X` (`1`), `VAL_HAS_Z` (`2`), `VAL_WIDE` (`4`), `VAL_UNSET` (`8`).
 - **Same-timestamp guarantee**: Within a `#T` block, signals may appear in any order relative to `clk`; `iter_clock()` always yields post-transition values at `#T`.
+- **Verilator NBA timing nuance**: In Verilator VCDs, `#T` (`posedge clk`) already reflects **post-NBA** register updates for that edge. If you are logging a combinational handshake or commit that fired *on* `posedge T` (e.g. checking a `commit_valid` + `commit_pc` pair or computing register deltas), either sample on `edge="negedge"` (stable pre-edge combinational/register state) or compare against `prev_vals` from `tick - 1`.
+- **Fast subscription**: Passing integer indices (`[all_sigs[n].index for n in ...]`) or `SignalInfo` objects directly to `iter_clock()` avoids repeated `find()` string lookups when subscribing to 50+ signals.
 
-### Bit-Slicing Helper
+### Bit-Slicing & Sign-Extension Helpers
 ```python
 bits(v, hi, lo)  # Inclusive bit slice v[hi:lo], works on both <=64-bit and arbitrary-width Python ints
+
+def sbits(v: int, hi: int, lo: int) -> int:
+    """Signed inclusive bit slice v[hi:lo] (two's-complement sign-extended)."""
+    w = hi - lo + 1
+    u = bits(v, hi, lo)
+    return u - (1 << w) if (u & (1 << (w - 1))) else u
 ```
 
 ### Random-Access Queries (Lazily Loads Full Body)
@@ -248,6 +256,12 @@ int main(int argc, char **argv) {
     while (turbovcd_iter_next(it, &row)) {
         total++;
         if (row.values[1]) stalled++;
+        // Bit slicing on <=64-bit values:
+        // uint64_t opcode = turbovcd_bits(row.values[0], 7, 0);
+        // For >64-bit signals (TURBOVCD_VAL_WIDE), read the full MSB-first bitstring:
+        // if (row.flags[0] & TURBOVCD_VAL_WIDE) {
+        //     const char *raw_bits = turbovcd_iter_raw_str(it, 0);
+        // }
     }
     printf("Stall rate: %.2f%% (%zu/%zu)\n", total ? 100.0 * stalled / total : 0.0, stalled, total);
     turbovcd_iter_destroy(it);
