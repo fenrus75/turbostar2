@@ -2,6 +2,7 @@
 #include "plugins/verilog/verilog_module_scanner.h"
 #include "plugins/verilog/verilog_sim_build_cache.h"
 #include "plugins/verilog/yosys_netlist_reader.h"
+#include "plugins/verilog/yosys_ooc_synthesizer.h"
 #include "fs_utils.h"
 #include "mapped_file.h"
 
@@ -1053,19 +1054,58 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 	}
 
 	const bool use_slang = fpga_project_settings::yosys_supports_slang(yosys_bin);
-	const std::string yosys_read_cmd =
-	    use_slang
-	        ? std::format("read_slang --single-unit{} --top {}{}", yosys_inc_flags, top_mod, yosys_file_args)
-	        : std::format("read_verilog -sv{}{}", yosys_inc_flags, yosys_file_args);
-	std::string yosys_cmd = std::format("{}{} -p {}",
-	                                    fs_utils::escape_shell_arg(yosys_bin),
-	                                    use_slang ? " -m slang" : "",
-	                                    fs_utils::escape_shell_arg(std::format("{}; {}", yosys_read_cmd, synth_pass)));
-
 	std::string y_out;
-	{
-		verilog_sim_build_cache::scoped_eda_permit permit(verilog_sim_build_cache::get_instance());
-		y_out = fs_utils::execute_command_sync(yosys_cmd, timeout_sec, is_cancelled);
+	bool ran_ooc = false;
+	if (cfg.no_flatten) {
+		yosys_ooc_result ooc_res;
+		yosys_ooc_synthesizer::synthesize(
+		    yosys_ooc_options{
+		        .yosys_bin = yosys_bin,
+		        .use_slang = use_slang,
+		        .yosys_inc_flags = yosys_inc_flags,
+		        .source_files = rtl_sources,
+		        .target = cfg.target,
+		        .top_module = top_mod,
+		        .out_json_path = synth_json.string(),
+		        .safe_yosys_args = safe_yosys_args,
+		        .no_abc9 = cfg.no_abc9,
+		        .run_check = false,
+		        .timeout_sec = timeout_sec,
+		        .min_ooc_cells = 10,
+		        .cache_dir = "",
+		        .is_cancelled = is_cancelled,
+		        .on_progress = on_progress,
+		    },
+		    ooc_res);
+		if (ooc_res.used_ooc) {
+			ran_ooc = true;
+			y_out = ooc_res.combined_log;
+			if (!ooc_res.ok) {
+				fs::remove(synth_json, ec_rm);
+				out_error = !ooc_res.failed_module.empty()
+				                ? std::format("Yosys OOC synthesis failed on module '{}': {}\n{}",
+				                              ooc_res.failed_module, ooc_res.error, y_out)
+				                : std::format("Yosys OOC synthesis failed: {}\n{}", ooc_res.error, y_out);
+				return false;
+			}
+		}
+	}
+
+	if (!ran_ooc) {
+		const std::string yosys_read_cmd =
+		    use_slang
+		        ? std::format("read_slang --single-unit{}{} --top {}{}",
+		                      cfg.no_flatten ? " --keep-hierarchy" : "", yosys_inc_flags, top_mod, yosys_file_args)
+		        : std::format("read_verilog -sv{}{}", yosys_inc_flags, yosys_file_args);
+		std::string yosys_cmd = std::format("{}{} -p {}",
+		                                    fs_utils::escape_shell_arg(yosys_bin),
+		                                    use_slang ? " -m slang" : "",
+		                                    fs_utils::escape_shell_arg(std::format("{}; {}", yosys_read_cmd, synth_pass)));
+
+		{
+			verilog_sim_build_cache::scoped_eda_permit permit(verilog_sim_build_cache::get_instance());
+			y_out = fs_utils::execute_command_sync(yosys_cmd, timeout_sec, is_cancelled);
+		}
 	}
 	bool yosys_has_error = y_out.starts_with("ERROR:") || y_out.find("\nERROR:") != std::string::npos;
 	if (!fs::exists(synth_json) || yosys_has_error) {

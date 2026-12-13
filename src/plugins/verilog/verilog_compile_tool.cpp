@@ -19,6 +19,7 @@
 #include "plugins/verilog/verilog_design_vfs.h"
 #include "plugins/verilog/verilog_module_scanner.h"
 #include "plugins/verilog/yosys_netlist_reader.h"
+#include "plugins/verilog/yosys_ooc_synthesizer.h"
 
 namespace tools
 {
@@ -1287,21 +1288,63 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 	}
 	const std::string yosys_read_cmd =
 	    use_slang
-	        ? std::format("read_slang --single-unit{} --top {}{}", yosys_inc_flags, target_mod, yosys_file_args)
+	        ? std::format("read_slang --single-unit{}{} --top {}{}",
+	                      effective_no_flatten ? " --keep-hierarchy" : "", yosys_inc_flags, target_mod, yosys_file_args)
 	        : std::format("read_verilog -sv{}{}", yosys_inc_flags, yosys_file_args);
 	const std::string yosys_module_flag = use_slang ? " -m slang" : "";
 
-	std::string yosys_cmd = std::format("{}{} -p {}",
-	                                    fs_utils::escape_shell_arg(yosys_bin),
-	                                    yosys_module_flag,
-	                                    fs_utils::escape_shell_arg(std::format("{}; {}", yosys_read_cmd, synth_pass)));
+	std::string y_out;
+	bool ran_ooc = false;
+	if (effective_no_flatten) {
+		verilog::yosys_ooc_result ooc_res;
+		verilog::yosys_ooc_synthesizer::synthesize(
+		    verilog::yosys_ooc_options{
+		        .yosys_bin = yosys_bin,
+		        .use_slang = use_slang,
+		        .yosys_inc_flags = yosys_inc_flags,
+		        .source_files = active_sources,
+		        .target = cfg.target,
+		        .top_module = target_mod,
+		        .out_json_path = synth_json.string(),
+		        .safe_yosys_args = safe_yosys_args,
+		        .no_abc9 = effective_no_abc9,
+		        .run_check = true,
+		        .timeout_sec = args_.timeout_sec,
+		        .min_ooc_cells = 10,
+		        .cache_dir = "",
+		        .is_cancelled = [&handle]() { return handle.is_cancelled(); },
+		        .on_progress = [&handle](int64_t done, int64_t total, std::string_view stage) {
+			        handle.set_progress(done, total, stage);
+		        },
+		    },
+		    ooc_res);
+		if (ooc_res.used_ooc) {
+			ran_ooc = true;
+			y_out = ooc_res.combined_log;
+			combined_raw_log += "================================================================================\n";
+			combined_raw_log += std::format("=== Stage 2: Parallel OOC Yosys Synthesis ({}, {} submodules, {} cached)\n",
+			                                target_mod, ooc_res.total_submodules, ooc_res.cache_hits);
+			if (!ooc_res.failed_module.empty()) {
+				combined_raw_log += std::format("=== Failed Submodule: {}\n", ooc_res.failed_module);
+			}
+			combined_raw_log += "================================================================================\n";
+			combined_raw_log += y_out + "\n";
+		}
+	}
 
-	std::string y_out = fs_utils::execute_command_sync(yosys_cmd, args_.timeout_sec, [&handle]() { return handle.is_cancelled(); });
-	combined_raw_log += "================================================================================\n";
-	combined_raw_log += "=== Stage 2: Yosys Synthesis (" + target_mod + ")\n";
-	combined_raw_log += "=== Command: " + yosys_cmd + "\n";
-	combined_raw_log += "================================================================================\n";
-	combined_raw_log += y_out + "\n";
+	if (!ran_ooc) {
+		std::string yosys_cmd = std::format("{}{} -p {}",
+		                                    fs_utils::escape_shell_arg(yosys_bin),
+		                                    yosys_module_flag,
+		                                    fs_utils::escape_shell_arg(std::format("{}; {}", yosys_read_cmd, synth_pass)));
+
+		y_out = fs_utils::execute_command_sync(yosys_cmd, args_.timeout_sec, [&handle]() { return handle.is_cancelled(); });
+		combined_raw_log += "================================================================================\n";
+		combined_raw_log += "=== Stage 2: Yosys Synthesis (" + target_mod + ")\n";
+		combined_raw_log += "=== Command: " + yosys_cmd + "\n";
+		combined_raw_log += "================================================================================\n";
+		combined_raw_log += y_out + "\n";
+	}
 
 	parsed_yosys_diagnostics y_diag = parse_yosys_output(y_out, target_mod);
 	bool yosys_ok = fs::exists(synth_json) && y_diag.errors.empty();

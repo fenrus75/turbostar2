@@ -22,6 +22,7 @@
 #include "plugins/verilog/verilog_simulate_validator.h"
 #include "plugins/verilog/verilog_update_timing_validator.h"
 #include "plugins/verilog/yosys_netlist_reader.h"
+#include "plugins/verilog/yosys_ooc_synthesizer.h"
 #include "test_watchdog.h"
 
 #include <atomic>
@@ -1276,6 +1277,179 @@ void test_verilog_simulate_plusargs_validation(const fs::path &sandbox_base)
 	}
 }
 
+void test_yosys_ooc_synthesizer()
+{
+	using verilog::yosys_ooc_synthesizer;
+
+	// 1. RTLIL module parser & transitive slice extraction
+	const std::string sample_rtlil =
+	    "autoidx 10\n"
+	    "attribute \\src \"a.sv:1\"\n"
+	    "module \\leaf$top.u0.u_leaf\n"
+	    "  wire input 1 \\a\n"
+	    "end\n"
+	    "attribute \\src \"b.sv:1\"\n"
+	    "module \\mid$top.u0\n"
+	    "  cell \\leaf$top.u0.u_leaf \\u_leaf\n"
+	    "  end\n"
+	    "end\n"
+	    "module \\other$top.u1\n"
+	    "  wire output 1 \\y\n"
+	    "end\n";
+	auto parsed = yosys_ooc_synthesizer::parse_rtlil_modules(sample_rtlil);
+	assert(parsed.size() == 3);
+	assert(parsed.contains("leaf$top.u0.u_leaf"));
+	assert(parsed.contains("mid$top.u0"));
+	assert(parsed.contains("other$top.u1"));
+	assert(parsed["mid$top.u0"].find("attribute \\src \"b.sv:1\"") != std::string::npos);
+
+	std::map<std::string, std::vector<std::string>> children{
+	    {"mid$top.u0", {"leaf$top.u0.u_leaf"}},
+	};
+	std::string slice = yosys_ooc_synthesizer::extract_module_slice(parsed, children, "mid$top.u0");
+	assert(slice.find("module \\leaf$top.u0.u_leaf") != std::string::npos);
+	assert(slice.find("module \\mid$top.u0") != std::string::npos);
+	assert(slice.find("other$top.u1") == std::string::npos);
+	assert(yosys_ooc_synthesizer::hash_cache_key(slice).size() == 32);
+
+	// 2. Display name & progress formatting (single outstanding module explicitly named!)
+	assert(yosys_ooc_synthesizer::format_display_name("cpu_decode$fenrus86_core.u_dec") == "cpu_decode (u_dec)");
+	assert(yosys_ooc_synthesizer::format_display_name("cpu_alu") == "cpu_alu");
+
+	std::set<std::string> one_active{"cpu_decode (u_dec)"};
+	assert(yosys_ooc_synthesizer::format_progress_message(11, 12, 5, one_active) ==
+	       "OOC synth 11/12, 5 cached (waiting on: cpu_decode (u_dec))");
+
+	std::set<std::string> three_active{"cpu_alu (u_alu)", "cpu_decode (u_dec)", "cpu_rob (u_rob)"};
+	assert(yosys_ooc_synthesizer::format_progress_message(4, 12, 0, three_active) ==
+	       "OOC synth 4/12 (running: cpu_alu (u_alu), cpu_decode (u_dec), +1 more)");
+
+	// 3. End-to-end real-Yosys OOC test with non-default parameterized submodules + warm cache verification
+	const auto sys_tools = verilog::fpga_project_settings::detect_system_tools("", false);
+	if (!sys_tools.yosys_path.empty()) {
+		// Place E2E scratch files under the project directory (not /tmp) so systemd-run PrivateTmp=true can access them.
+		const fs::path ooc_dir =
+		    fs::current_path() / std::format(".turbostar_ooc_test_{}", static_cast<long>(getpid()));
+		std::error_code ooc_ec;
+		fs::remove_all(ooc_dir, ooc_ec);
+		struct ooc_test_cleanup {
+			fs::path dir;
+			~ooc_test_cleanup()
+			{
+				std::error_code ec;
+				fs::remove_all(dir, ec);
+			}
+		} ooc_cleanup{ooc_dir};
+		const fs::path ooc_cache = ooc_dir / "cache";
+		fs::create_directories(ooc_dir, ooc_ec);
+		const fs::path sv_path = ooc_dir / "top.sv";
+		write_text_file(sv_path,
+		                "module sub_param #(parameter int W = 8) (\n"
+		                "  input logic clk,\n"
+		                "  input logic [W-1:0] a, b,\n"
+		                "  output logic [W-1:0] y\n"
+		                ");\n"
+		                "  logic [W-1:0] r;\n"
+		                "  always_ff @(posedge clk) r <= (a + b) ^ (a & b);\n"
+		                "  assign y = r;\n"
+		                "endmodule\n"
+		                "module top(\n"
+		                "  input logic clk,\n"
+		                "  input logic [7:0] a8, b8,\n"
+		                "  input logic [15:0] a16, b16,\n"
+		                "  output logic [7:0] y8,\n"
+		                "  output logic [15:0] y16\n"
+		                ");\n"
+		                "  sub_param #(.W(8))  u8 (.clk(clk), .a(a8),  .b(b8),  .y(y8));\n"
+		                "  sub_param #(.W(16)) u16(.clk(clk), .a(a16), .b(b16), .y(y16));\n"
+		                "endmodule\n");
+
+		std::vector<std::string> sources{sv_path.string()};
+		const bool use_slang = verilog::fpga_project_settings::yosys_supports_slang(sys_tools.yosys_path);
+		const fs::path out_json_1 = ooc_dir / "out1.json";
+		std::vector<std::string> progress_msgs;
+
+		verilog::yosys_ooc_result res1;
+		bool ok1 = yosys_ooc_synthesizer::synthesize(
+		    verilog::yosys_ooc_options{
+		        .yosys_bin = sys_tools.yosys_path,
+		        .use_slang = use_slang,
+		        .yosys_inc_flags = "",
+		        .source_files = sources,
+		        .target = "ecp5",
+		        .top_module = "top",
+		        .out_json_path = out_json_1.string(),
+		        .safe_yosys_args = "",
+		        .no_abc9 = false,
+		        .run_check = true,
+		        .timeout_sec = 60,
+		        .min_ooc_cells = 1,
+		        .cache_dir = ooc_cache.string(),
+		        .is_cancelled = nullptr,
+		        .on_progress = [&](int64_t, int64_t, std::string_view stage) {
+			        progress_msgs.emplace_back(stage);
+		        },
+		    },
+		    res1);
+		if (!ok1) {
+			std::cerr << "OOC test failed: used_ooc=" << res1.used_ooc
+			          << " yosys=" << sys_tools.yosys_path
+			          << " use_slang=" << use_slang
+			          << " failed_mod=" << res1.failed_module
+			          << " err=" << res1.error << "\n"
+			          << res1.combined_log << "\n";
+		}
+		assert(ok1);
+		assert(res1.ok);
+		assert(res1.used_ooc);
+		assert(res1.total_submodules == 2);
+		assert(res1.cache_hits == 0);
+		assert(res1.synthesized == 2);
+		assert(fs::exists(out_json_1));
+		bool saw_waiting_on = false;
+		for (const auto &m : progress_msgs) {
+			if (m.find("waiting on:") != std::string::npos) {
+				saw_waiting_on = true;
+			}
+		}
+		assert(saw_waiting_on);
+
+		// Verify linked flat JSON loads cleanly in netlist_graph_analyzer
+		verilog::netlist_graph_analyzer nga;
+		std::string load_err;
+		assert(nga.load_from_file(out_json_1.string(), load_err, "top"));
+
+		// Second run with same RTL should hit 100% OOC cache (0 submodules re-synthesized)
+		const fs::path out_json_2 = ooc_dir / "out2.json";
+		verilog::yosys_ooc_result res2;
+		bool ok2 = yosys_ooc_synthesizer::synthesize(
+		    verilog::yosys_ooc_options{
+		        .yosys_bin = sys_tools.yosys_path,
+		        .use_slang = use_slang,
+		        .yosys_inc_flags = "",
+		        .source_files = sources,
+		        .target = "ecp5",
+		        .top_module = "top",
+		        .out_json_path = out_json_2.string(),
+		        .safe_yosys_args = "",
+		        .no_abc9 = false,
+		        .run_check = true,
+		        .timeout_sec = 60,
+		        .min_ooc_cells = 1,
+		        .cache_dir = ooc_cache.string(),
+		        .is_cancelled = nullptr,
+		        .on_progress = nullptr,
+		    },
+		    res2);
+		assert(ok2);
+		assert(res2.ok);
+		assert(res2.used_ooc);
+		assert(res2.total_submodules == 2);
+		assert(res2.cache_hits == 2);
+		assert(res2.synthesized == 0);
+	}
+}
+
 } // namespace
 
 int main()
@@ -1306,6 +1480,7 @@ int main()
 	test_sv_package_ordering_hierarchy_and_slang(tmp_dir);
 	test_vcd_search_condition_and_scope(tmp_dir);
 	test_verilog_simulate_plusargs_validation(tmp_dir);
+	test_yosys_ooc_synthesizer();
 
 	fs::remove_all(tmp_dir, ec);
 	std::cout << "All test_verilog_security tests passed!\n";

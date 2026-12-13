@@ -439,6 +439,14 @@ std::string fpga_project_settings::build_yosys_fpga_synth_script(const yosys_syn
 	const std::string top_opt = opts.top_module.empty() ? "" : std::format(" -top {}", opts.top_module);
 	const std::string base = std::format("{}{}{}", synth_cmd, pass_flags, top_opt);
 
+	if (opts.quoted_out_json.empty()) {
+		if (opts.no_abc9) {
+			return std::format("{} -run :map_luts; {}; {} -run {}",
+			                   base, map_luts_replacement, base, resume_label);
+		}
+		return base;
+	}
+
 	if (opts.no_abc9) {
 		// Yosys 0.71+ removed -noabc9 (e.g. synth_ecp5 -> synth_lattice hardcodes abc9 inside map_luts).
 		// Split around map_luts and run classic abc -lut {4,6} instead.

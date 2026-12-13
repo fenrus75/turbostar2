@@ -4,6 +4,7 @@
 #include "plugins/verilog/verilog_module_scanner.h"
 #include "plugins/verilog/verilog_sim_build_cache.h"
 #include "plugins/verilog/yosys_netlist_reader.h"
+#include "plugins/verilog/yosys_ooc_synthesizer.h"
 #include "plugins/verilog/nextpnr_timing_analyzer.h"
 #include "fs_utils.h"
 #include "mapped_file.h"
@@ -2723,10 +2724,44 @@ bool netlist_graph_analyzer::synthesize_and_load(std::string_view module_name, s
 	}
 
 	const bool use_slang = fpga_project_settings::yosys_supports_slang(yosys_bin);
+	if (no_flatten && !module_name.empty()) {
+		yosys_ooc_result ooc_res;
+		yosys_ooc_synthesizer::synthesize(
+		    yosys_ooc_options{
+		        .yosys_bin = yosys_bin,
+		        .use_slang = use_slang,
+		        .yosys_inc_flags = yosys_inc_flags,
+		        .source_files = files_to_use,
+		        .target = target_mode,
+		        .top_module = module_name,
+		        .out_json_path = tmp_json,
+		        .safe_yosys_args = "",
+		        .no_abc9 = no_abc9,
+		        .run_check = false,
+		        .timeout_sec = timeout_sec,
+		        .min_ooc_cells = 10,
+		        .cache_dir = "",
+		        .is_cancelled = is_cancelled,
+		        .on_progress = nullptr,
+		    },
+		    ooc_res);
+		if (ooc_res.used_ooc) {
+			if (!ooc_res.ok) {
+				out_error = !ooc_res.failed_module.empty()
+				                ? std::format("Yosys OOC synthesis failed on module '{}': {}\n{}",
+				                              ooc_res.failed_module, ooc_res.error, ooc_res.combined_log)
+				                : std::format("Yosys OOC synthesis failed: {}\n{}", ooc_res.error, ooc_res.combined_log);
+				return false;
+			}
+			return load_from_file(tmp_json, out_error, module_name);
+		}
+	}
+
 	std::string script;
 	if (use_slang) {
 		std::string top_opt = module_name.empty() ? "" : std::format(" --top {}", module_name);
-		script = std::format("read_slang --single-unit{}{}{}; {}", yosys_inc_flags, top_opt, file_args, synth_pipeline);
+		script = std::format("read_slang --single-unit{}{}{}{}; {}",
+		                     no_flatten ? " --keep-hierarchy" : "", yosys_inc_flags, top_opt, file_args, synth_pipeline);
 	} else {
 		script = std::format("read_verilog -sv{}{}; {}", yosys_inc_flags, file_args, synth_pipeline);
 	}
