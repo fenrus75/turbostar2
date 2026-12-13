@@ -179,8 +179,47 @@ for tick, ts, vals, flags in vcd.iter_clock(clk_sig, sig_names, scope=core):
 print("\n".join(tail_lines))
 ```
 
-### Pattern F: Combining with `verilog_simulate(plusargs=...)`
-For huge benchmarks, capture a small scoped/windowed VCD using `verilog_simulate(testbench="...", plusargs=["+VCD_START=10000", "+VCD_END=10200", "+VCD_STOP"])`, then stream it with `turbovcd.py` for zero-recompile microarchitectural profiling (IPC, stall breakdown, ROB occupancy, O3PipeView Gantt charts, or architectural commit traces).
+### Pattern F: Windowed / Sliced VCD Capture for Long Benchmarks (`+VCD_START` / `+VCD_END`)
+Long benchmarks (>50k cycles) should disable unconditional `$dumpvars` so normal regression runs stay fast and don't produce >100 MB VCDs. Add opt-in plusarg hooks to the testbench and trigger them directly via `verilog_simulate(testbench="...", plusargs=["+VCD_START=5000", "+VCD_END=5200", "+VCD_STOP"])`:
+
+```systemverilog
+int vcd_start = -1, vcd_end = -1;
+bit vcd_en = 1'b0, vcd_stop = 1'b0;
+
+initial begin
+    if ($value$plusargs("VCD_START=%d", vcd_start)) begin
+        vcd_en = 1'b1;
+        if (!$value$plusargs("VCD_END=%d", vcd_end)) vcd_end = vcd_start + 200;
+        vcd_stop = $test$plusargs("VCD_STOP");
+    end else if ($test$plusargs("dump")) begin
+        $dumpfile("wave/dump_my_bench.vcd");
+        $dumpvars(1, my_tb.dut); // scope to pipeline/core, not large RAMs
+    end
+end
+
+// Inside the main simulation cycle loop:
+if (vcd_en && cyc == vcd_start) begin
+    $dumpfile("wave/dump_my_bench.vcd");
+    $dumpvars(1, my_tb.dut);
+end
+tick();
+cyc++;
+if (vcd_en && cyc == vcd_end) begin
+    $dumpoff;
+    if (vcd_stop) $finish; // Verilator ignores $dumpoff once active
+end
+```
+
+> **Verilator `$dumpoff` caveat**: Verilator ignores `$dumpoff` once a VCD dump is open. Delaying `$dumpfile`/`$dumpvars` until `cyc == vcd_start`, scoping `$dumpvars` to the pipeline/core (excluding large memory arrays), and passing `+VCD_STOP` to `$finish` at `cyc == vcd_end` keeps mid-benchmark slices tiny (< 1 MB) and fast to analyze.
+
+### Pattern G: Recommended Custom Tools for CPU / SoC Projects
+Two small `turbovcd.py` scripts pay back immediately on complex RTL designs:
+1. **Architectural Execution Tracer (`tools/exectrace.py`)**:
+   - Streams retired uOps/instructions, ring/privilege level, PC, changed-register deltas (with `--full-regs` option), flags, flushes, exceptions/faults, and I/O accesses.
+   - Annotates each PC with disassembly from an ELF (`objdump -d -M intel <elf>`) or flat binary/BIOS (`objdump -D -b binary -m i8086|i386 -M intel --adjust-vma=0x<base> <bin>`).
+   - Supports `--start N`, `--end N`, and `--tail N` (ring buffer of the last `N` events right before a fault/timeout).
+2. **Pipeline Visualizer (`tools/pipeviz.py`)**:
+   - Renders a compact Markdown report with: (1) window summary (IPC, N-wide commit %, flush count, ROB occupancy, stall-cause breakdown), (2) cycle-by-cycle pipeline stage table, and (3) instruction-per-row O3PipeView Gantt diagram (`D -> w -> I -> W -> r -> C`).
 
 ---
 
