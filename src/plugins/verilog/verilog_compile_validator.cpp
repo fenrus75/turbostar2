@@ -36,6 +36,10 @@ nlohmann::json verilog_compile_validator::get_parameters_schema() const
 				{"type", "boolean"},
 				{"description", "When true, runs installed style linters (verible-verilog-lint and/or svlint, honoring .rules.verible_lint / .svlint.toml) after syntax/semantic lint passes with zero errors (default: false)."}
 			}},
+			{"no_flatten", {
+				{"type", "boolean"},
+				{"description", "Optional. When true, keep module hierarchy during Yosys abc9 synthesis (-noflatten, flattening only after mapping for JSON output). Overrides turbostar.json 'no_flatten' setting."}
+			}},
 			{"output_file", {
 				{"type", "string"},
 				{"description", "Path or VFS URI where the full raw compiler, synthesis, and place-and-route output log is saved (default: 'tmp://synthesis.log')."}
@@ -140,6 +144,10 @@ bool verilog_compile_validator::validate_args_impl(const nlohmann::json &untrust
 
 	if (untrusted_args.contains("wait_sec") && untrusted_args["wait_sec"].is_number_integer()) {
 		args_.wait_sec = std::clamp(untrusted_args["wait_sec"].get<int>(), 0, 120);
+	}
+
+	if (untrusted_args.contains("no_flatten") && untrusted_args["no_flatten"].is_boolean()) {
+		args_.no_flatten = untrusted_args["no_flatten"].get<bool>();
 	}
 
 	return true;

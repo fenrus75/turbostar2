@@ -644,6 +644,9 @@ bool fpga_project_settings::load_from_project(std::string_view project_root, fpg
 	if (fpga.contains("port_depth_goal") && fpga["port_depth_goal"].is_number_integer()) {
 		out_cfg.port_depth_goal = std::clamp(fpga["port_depth_goal"].get<int>(), 0, 100);
 	}
+	if (fpga.contains("no_flatten") && fpga["no_flatten"].is_boolean()) {
+		out_cfg.no_flatten = fpga["no_flatten"].get<bool>();
+	}
 	return true;
 }
 
@@ -712,6 +715,9 @@ bool fpga_project_settings::save_to_project(std::string_view project_root, const
 	if (cfg.port_depth_goal != 20 || fpga_obj.contains("port_depth_goal")) {
 		fpga_obj["port_depth_goal"] = cfg.port_depth_goal;
 	}
+	if (cfg.no_flatten || fpga_obj.contains("no_flatten")) {
+		fpga_obj["no_flatten"] = cfg.no_flatten;
+	}
 
 	j["fpga"] = fpga_obj;
 
@@ -773,6 +779,9 @@ std::string fpga_project_settings::format_summary(const fpga_target_config &cfg,
 	                      ? std::format("`{}` (ports 1..{} show `comb`, >{} show exact depth with `!`)",
 	                                    cfg.port_depth_goal, cfg.port_depth_goal, cfg.port_depth_goal)
 	                      : "`0` (always show exact depth)");
+	if (cfg.no_flatten) {
+		md += "- **Hierarchical Synthesis (`no_flatten`)**: `true` (passes `-noflatten` during Yosys `abc9` mapping)\n";
+	}
 
 	auto fmt_tool_entry = [](std::string_view path, std::string_view version) -> std::string {
 		if (path.empty()) {

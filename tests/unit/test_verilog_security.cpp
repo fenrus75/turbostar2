@@ -1181,6 +1181,31 @@ void test_verilog_simulate_plusargs_validation(const fs::path &sandbox_base)
 	ctx.is_cli_mode = true;
 	assert(ctx.default_tool_timeout_sec() == 86400);
 	assert(val.validate_args(nlohmann::json{{"timeout_sec", 7200}}, ctx, err));
+
+	// no_flatten option round-trips in turbostar.json and is accepted by settings, compile, pnr_timing, logic_depth
+	{
+		sec.add_allowed_root(proj_dir, agentlib::access_type::write);
+		ctx.fs_security = sec;
+
+		verilog::fpga_target_config cfg;
+		cfg.target = "ecp5";
+		cfg.no_flatten = true;
+		std::string used_path, save_err;
+		assert(verilog::fpga_project_settings::save_to_project(proj_dir.string(), cfg, used_path, save_err));
+		verilog::fpga_target_config loaded;
+		std::string load_err;
+		assert(verilog::fpga_project_settings::load_from_project(proj_dir.string(), loaded, load_err));
+		assert(loaded.no_flatten);
+
+		tools::verilog_project_settings_validator ps_val;
+		tools::verilog_compile_validator cmp_val;
+		tools::verilog_pnr_timing_validator pnr_val;
+		tools::verilog_logic_depth_validator ld_val;
+		assert(ps_val.validate_args(nlohmann::json{{"no_flatten", true}}, ctx, err));
+		assert(cmp_val.validate_args(nlohmann::json{{"no_flatten", true}}, ctx, err));
+		assert(pnr_val.validate_args(nlohmann::json{{"no_flatten", true}}, ctx, err));
+		assert(ld_val.validate_args(nlohmann::json{{"module", "alu"}, {"no_flatten", true}}, ctx, err));
+	}
 }
 
 } // namespace

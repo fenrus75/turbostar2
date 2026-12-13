@@ -48,6 +48,10 @@ nlohmann::json verilog_logic_depth_validator::get_parameters_schema() const
 			{"show_code", {
 				{"type", "integer"},
 				{"description", "Optional. Number of RTL source code lines to display per hop/endpoint: 1 (default) shows a concise 1-line statement snippet inline, >1 prints a multi-line code block of up to N lines, and 0 (or false) disables code snippets."}
+			}},
+			{"no_flatten", {
+				{"type", "boolean"},
+				{"description", "Optional. When true, keep module hierarchy during Yosys abc9/abc synthesis (-noflatten, flattening only after mapping for JSON analysis). Overrides turbostar.json 'no_flatten' setting."}
 			}}
 		}}
 	};
@@ -163,6 +167,12 @@ bool verilog_logic_depth_validator::validate_args_impl(/* untrusted */ const nlo
 			int sc = raw_json["show_code"].get<int>();
 			args_.show_code = (sc < 0) ? 0 : std::min(sc, 50);
 		}
+	}
+
+	if (raw_json.contains("no_flatten") && raw_json["no_flatten"].is_boolean()) {
+		args_.no_flatten = raw_json["no_flatten"].get<bool>();
+	} else if (raw_json.contains("NoFlatten") && raw_json["NoFlatten"].is_boolean()) {
+		args_.no_flatten = raw_json["NoFlatten"].get<bool>();
 	}
 
 	return true;

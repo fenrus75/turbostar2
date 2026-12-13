@@ -1259,31 +1259,33 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 		}
 	}
 
+	const bool effective_no_flatten = args_.no_flatten.value_or(cfg.no_flatten);
+	auto finish_target_synth = [&](std::string &pass) {
+		if (!safe_yosys_args.empty()) {
+			pass += " " + safe_yosys_args;
+		} else {
+			pass += " -abc9";
+		}
+		if (effective_no_flatten) {
+			if (pass.find("-noflatten") == std::string::npos) {
+				pass += " -noflatten";
+			}
+			pass += std::format(" -top {}; flatten; opt_clean; check; write_json {}", target_mod, safe_synth_json);
+		} else {
+			pass += std::format(" -top {} -json {}; check", target_mod, safe_synth_json);
+		}
+	};
+
 	std::string synth_pass;
 	if (cfg.target == "ice40") {
 		synth_pass = "synth_ice40";
-		if (!safe_yosys_args.empty()) {
-			synth_pass += " " + safe_yosys_args;
-		} else {
-			synth_pass += " -abc9";
-		}
-		synth_pass += std::format(" -top {} -json {}; check", target_mod, safe_synth_json);
+		finish_target_synth(synth_pass);
 	} else if (cfg.target == "ecp5") {
 		synth_pass = "synth_ecp5";
-		if (!safe_yosys_args.empty()) {
-			synth_pass += " " + safe_yosys_args;
-		} else {
-			synth_pass += " -abc9";
-		}
-		synth_pass += std::format(" -top {} -json {}; check", target_mod, safe_synth_json);
+		finish_target_synth(synth_pass);
 	} else if (cfg.target == "xc7" || cfg.target == "artix7" || cfg.target == "xilinx") {
 		synth_pass = "synth_xilinx -family xc7";
-		if (!safe_yosys_args.empty()) {
-			synth_pass += " " + safe_yosys_args;
-		} else {
-			synth_pass += " -abc9";
-		}
-		synth_pass += std::format(" -top {} -json {}; check", target_mod, safe_synth_json);
+		finish_target_synth(synth_pass);
 	} else {
 		synth_pass = std::format("synth -top {}; check; stat; write_json {}", target_mod, safe_synth_json);
 	}

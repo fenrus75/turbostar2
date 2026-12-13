@@ -20,6 +20,7 @@ struct verilog_logic_depth_args {
 	bool group_by_sink{true};
 	bool collapse{true};
 	int show_code{1};
+	std::optional<bool> no_flatten; // Overrides turbostar.json fpga.no_flatten when set
 };
 
 class verilog_logic_depth_tool : public agentlib::llm_tool_action

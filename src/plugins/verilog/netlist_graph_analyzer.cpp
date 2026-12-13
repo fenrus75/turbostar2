@@ -2559,7 +2559,8 @@ bool netlist_graph_analyzer::is_synthesis_source_file(const std::filesystem::pat
 
 bool netlist_graph_analyzer::synthesize_and_load(std::string_view module_name, std::span<const std::string> source_files,
                                                  std::string_view target_mode, std::string &out_error,
-                                                 int timeout_sec, std::function<bool()> is_cancelled)
+                                                 int timeout_sec, std::function<bool()> is_cancelled,
+                                                 bool no_flatten)
 {
 	if (!module_name.empty() && !fpga_project_settings::is_valid_verilog_identifier(module_name)) {
 		out_error = std::format("Invalid Verilog module identifier '{}'", module_name);
@@ -2681,37 +2682,48 @@ bool netlist_graph_analyzer::synthesize_and_load(std::string_view module_name, s
 	}
 
 	std::string synth_pipeline;
+	auto build_fpga_synth = [&](std::string_view synth_cmd) {
+		std::string top_opt = module_name.empty() ? "" : std::format(" -top {}", module_name);
+		if (no_flatten) {
+			return std::format("{} -abc9 -noflatten{}; flatten; opt_clean; write_json {}",
+			                   synth_cmd, top_opt, quoted_tmp_json);
+		}
+		return std::format("{} -abc9{} -json {}", synth_cmd, top_opt, quoted_tmp_json);
+	};
 	if (target_mode == "iCE40") {
-		if (module_name.empty()) {
-			synth_pipeline = std::format("synth_ice40 -abc9 -json {}", quoted_tmp_json);
-		} else {
-			synth_pipeline = std::format("synth_ice40 -abc9 -top {} -json {}", module_name, quoted_tmp_json);
-		}
+		synth_pipeline = build_fpga_synth("synth_ice40");
 	} else if (target_mode == "ECP5") {
-		if (module_name.empty()) {
-			synth_pipeline = std::format("synth_ecp5 -abc9 -json {}", quoted_tmp_json);
-		} else {
-			synth_pipeline = std::format("synth_ecp5 -abc9 -top {} -json {}", module_name, quoted_tmp_json);
-		}
+		synth_pipeline = build_fpga_synth("synth_ecp5");
 	} else if (target_mode == "XC7" || target_mode == "Artix-7") {
-		if (module_name.empty()) {
-			synth_pipeline = std::format("synth_xilinx -family xc7 -abc9 -json {}", quoted_tmp_json);
-		} else {
-			synth_pipeline = std::format("synth_xilinx -family xc7 -abc9 -top {} -json {}", module_name, quoted_tmp_json);
-		}
+		synth_pipeline = build_fpga_synth("synth_xilinx -family xc7");
 	} else if (target_mode == "Generic LUT6") {
 		std::string top_arg = module_name.empty() ? "-auto-top" : std::format("-top {}", module_name);
-		synth_pipeline = std::format("hierarchy -check {}; proc; opt; flatten; opt; fsm; opt; memory -nomap; opt; techmap; abc -lut 6 -dress; write_json {}",
-		                             top_arg, quoted_tmp_json);
+		if (no_flatten) {
+			synth_pipeline = std::format("hierarchy -check {}; proc; opt; fsm; opt; memory -nomap; opt; techmap; abc -lut 6 -dress; flatten; opt_clean; write_json {}",
+			                             top_arg, quoted_tmp_json);
+		} else {
+			synth_pipeline = std::format("hierarchy -check {}; proc; opt; flatten; opt; fsm; opt; memory -nomap; opt; techmap; abc -lut 6 -dress; write_json {}",
+			                             top_arg, quoted_tmp_json);
+		}
 	} else if (target_mode == "Generic Gates") {
 		std::string top_arg = module_name.empty() ? "-auto-top" : std::format("-top {}", module_name);
-		synth_pipeline = std::format("hierarchy -check {}; proc; opt; flatten; opt; fsm; opt; memory -nomap; opt; techmap; write_json {}",
-		                             top_arg, quoted_tmp_json);
+		if (no_flatten) {
+			synth_pipeline = std::format("hierarchy -check {}; proc; opt; fsm; opt; memory -nomap; opt; techmap; flatten; opt_clean; write_json {}",
+			                             top_arg, quoted_tmp_json);
+		} else {
+			synth_pipeline = std::format("hierarchy -check {}; proc; opt; flatten; opt; fsm; opt; memory -nomap; opt; techmap; write_json {}",
+			                             top_arg, quoted_tmp_json);
+		}
 	} else {
 		// Default: Generic LUT4
 		std::string top_arg = module_name.empty() ? "-auto-top" : std::format("-top {}", module_name);
-		synth_pipeline = std::format("hierarchy -check {}; proc; opt; flatten; opt; fsm; opt; memory -nomap; opt; techmap; abc -lut 4 -dress; write_json {}",
-		                             top_arg, quoted_tmp_json);
+		if (no_flatten) {
+			synth_pipeline = std::format("hierarchy -check {}; proc; opt; fsm; opt; memory -nomap; opt; techmap; abc -lut 4 -dress; flatten; opt_clean; write_json {}",
+			                             top_arg, quoted_tmp_json);
+		} else {
+			synth_pipeline = std::format("hierarchy -check {}; proc; opt; flatten; opt; fsm; opt; memory -nomap; opt; techmap; abc -lut 4 -dress; write_json {}",
+			                             top_arg, quoted_tmp_json);
+		}
 	}
 
 	const bool use_slang = fpga_project_settings::yosys_supports_slang(yosys_bin);

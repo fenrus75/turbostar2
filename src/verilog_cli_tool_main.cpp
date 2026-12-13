@@ -1805,7 +1805,7 @@ int main(int argc, char **argv)
 				}
 			}
 		}
-		if (!analyzer.synthesize_and_load(resolved_module, sv_files, safe_target, err, 86400)) {
+		if (!analyzer.synthesize_and_load(resolved_module, sv_files, safe_target, err, 86400, nullptr, cfg.no_flatten)) {
 			std::cerr << std::format("Synthesis/analysis failed for module '{}': {}\n", resolved_module, err);
 			return 1;
 		}

@@ -76,6 +76,10 @@ nlohmann::json verilog_pnr_timing_validator::get_parameters_schema() const
 			{"wait_sec", {
 				{"type", "integer"},
 				{"description", "Optional seconds to wait synchronously before auto-backgrounding and returning a task_id (0 = immediate async; default: 30s native / 90s MCP; range 0..120). Check progress with manage_task."}
+			}},
+			{"no_flatten", {
+				{"type", "boolean"},
+				{"description", "Optional. When true, keep module hierarchy during Yosys abc9 synthesis (-noflatten, flattening only after mapping for JSON output). Overrides turbostar.json 'no_flatten' setting."}
 			}}
 		}},
 		{"required", nlohmann::json::array()}
@@ -231,6 +235,10 @@ bool verilog_pnr_timing_validator::validate_args_impl(const nlohmann::json &untr
 
 	if (untrusted_args.contains("wait_sec") && untrusted_args["wait_sec"].is_number_integer()) {
 		args_.wait_sec = std::clamp(untrusted_args["wait_sec"].get<int>(), 0, 120);
+	}
+
+	if (untrusted_args.contains("no_flatten") && untrusted_args["no_flatten"].is_boolean()) {
+		args_.no_flatten = untrusted_args["no_flatten"].get<bool>();
 	}
 
 	return true;

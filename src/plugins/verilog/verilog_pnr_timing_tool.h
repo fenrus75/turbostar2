@@ -20,6 +20,7 @@ struct verilog_pnr_timing_args {
 	int seeds{0}; // 0 = adaptive up to 5 seeds within 10s budget; >= 1 = explicit seed count
 	int timeout_sec{600};
 	std::optional<int> wait_sec;
+	std::optional<bool> no_flatten; // Overrides turbostar.json fpga.no_flatten when set
 	bool group_by_sink{true};
 	bool reg_to_reg_only{true};
 	bool collapse{true};

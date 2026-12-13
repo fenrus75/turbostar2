@@ -79,6 +79,10 @@ nlohmann::json verilog_project_settings_validator::get_parameters_schema() const
 			{"port_depth_goal", {
 				{"type", "integer"},
 				{"description", "Max port-boundary LUT depth for // [timing: ...] annotations (default: 20). Ports with 0 layers show '0', 1..goal show stable 'comb' (preventing jitter/edit churn), and >goal show exact depth with '!'. Set 0 to always show exact depths."}
+			}},
+			{"no_flatten", {
+				{"type", "boolean"},
+				{"description", "Optional. When true, keep module hierarchy during Yosys abc9 synthesis (-noflatten, flattening only after mapping for JSON output) across verilog_compile, verilog_pnr_timing, and verilog_logic_depth. Speeds up large designs and avoids abc9 hangs (default: false)."}
 			}}
 		}},
 		{"required", nlohmann::json::array()}
@@ -227,13 +231,17 @@ bool verilog_project_settings_validator::validate_args_impl(const nlohmann::json
 	if (untrusted_args.contains("port_depth_goal") && untrusted_args["port_depth_goal"].is_number_integer()) {
 		args_.port_depth_goal = std::clamp(untrusted_args["port_depth_goal"].get<int>(), 0, 100);
 	}
+	if (untrusted_args.contains("no_flatten") && untrusted_args["no_flatten"].is_boolean()) {
+		args_.no_flatten = untrusted_args["no_flatten"].get<bool>();
+	}
 
 	const bool is_set_action = (args_.action == "set") ||
 	                           !args_.target.empty() || !args_.device.empty() || args_.package.has_value() ||
 	                           !args_.top_module.empty() || (args_.freq_mhz > 0.0) || args_.pcf_file.has_value() ||
 	                           args_.sv_path.has_value() || args_.yosys_synth_args.has_value() ||
 	                           args_.nextpnr_args.has_value() || args_.sby_path.has_value() ||
-	                           !args_.toggle_info.empty() || args_.port_depth_goal.has_value();
+	                           !args_.toggle_info.empty() || args_.port_depth_goal.has_value() ||
+	                           args_.no_flatten.has_value();
 	if (is_set_action) {
 		std::string safe_cfg;
 		if (!ctx.fs_security.validate_access("turbostar.json", agentlib::access_type::write, safe_cfg, out_error)) {

@@ -305,6 +305,10 @@ std::string verilog_pnr_timing_tool::execute_with_handle(agentlib::tool_context 
 		}
 	}
 
+	if (args_.no_flatten.has_value()) {
+		cfg.no_flatten = *args_.no_flatten;
+	}
+
 	handle.set_stage(std::format("Synthesizing & routing {}", cfg.top_module));
 	if (!analyzer.synthesize_and_route(
 	        cfg, sources, err, args_.timeout_sec,
