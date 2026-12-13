@@ -1582,7 +1582,23 @@ int main(int argc, char **argv)
 			}
 		}
 
-		if (!pnr_analyzer.synthesize_and_route(cfg, sources, err, 600, nullptr, seeds)) {
+		constexpr int kCliTimeoutSec = 86400;
+		const bool is_tty = (::isatty(STDERR_FILENO) != 0);
+		auto cli_progress = [is_tty](int64_t done, int64_t total, std::string_view stage) {
+			if (!is_tty) {
+				return;
+			}
+			if (total > 0) {
+				std::cerr << std::format("\r\033[K[pnr] {}/{} — {}", done, total, stage) << std::flush;
+			} else {
+				std::cerr << std::format("\r\033[K[pnr] {}", stage) << std::flush;
+			}
+		};
+		bool pnr_ok = pnr_analyzer.synthesize_and_route(cfg, sources, err, kCliTimeoutSec, nullptr, seeds, cli_progress);
+		if (is_tty) {
+			std::cerr << "\r\033[K" << std::flush;
+		}
+		if (!pnr_ok) {
 			std::cerr << std::format("On-demand synthesis and place-and-route failed: {}\n", err);
 			return 1;
 		}
@@ -1685,7 +1701,7 @@ int main(int argc, char **argv)
 			if (!safe_netlist.empty()) {
 				loaded = analyzer.load_from_file(safe_netlist, err, decl.module_name);
 			} else {
-				loaded = analyzer.synthesize_and_load(decl.module_name, sv_files, safe_target, err);
+				loaded = analyzer.synthesize_and_load(decl.module_name, sv_files, safe_target, err, 86400);
 			}
 
 			module_result res;
@@ -1789,7 +1805,7 @@ int main(int argc, char **argv)
 				}
 			}
 		}
-		if (!analyzer.synthesize_and_load(resolved_module, sv_files, safe_target, err)) {
+		if (!analyzer.synthesize_and_load(resolved_module, sv_files, safe_target, err, 86400)) {
 			std::cerr << std::format("Synthesis/analysis failed for module '{}': {}\n", resolved_module, err);
 			return 1;
 		}
