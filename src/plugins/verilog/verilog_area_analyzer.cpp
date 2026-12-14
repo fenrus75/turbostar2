@@ -649,9 +649,10 @@ void verilog_area_analyzer::analyze_pre_abc_smells(const nlohmann::json &pre_abc
 	// Aggregate $pmux cells sharing the same (instance, file, line) so bit-slices of a single
 	// case/mux statement appear as one summed entry rather than 10 duplicate rows.
 	std::map<std::tuple<std::string, std::string, int>, pmux_area_smell> pmux_agg;
-	// Also estimate pre-ABC combinational LUT4 weights per file:line as a fallback when Yosys abc9
-	// strips `src` attributes from mapped LUT4 cells.
-	std::map<std::pair<std::string, int>, double> pre_abc_lut_est;
+	// Also estimate pre-ABC combinational LUT4 weights per (instance, file, line) as a fallback when
+	// Yosys abc9 strips `src` attributes from mapped LUT4 cells; later normalized per instance to
+	// actual post-flatten mapped LUT4 totals so estimates never inflate past real hardware area.
+	std::map<std::string, std::map<std::pair<std::string, int>, double>> inst_pre_abc_lut_est;
 
 	auto estimate_pre_abc_cell_luts = [&](std::string_view ctype, const nlohmann::json &params) -> double {
 		if (ctype == "$pmux") {
@@ -746,11 +747,11 @@ void verilog_area_analyzer::analyze_pre_abc_smells(const nlohmann::json &pre_abc
 				}
 			}
 
-			// Accumulate pre-ABC combinational LUT4 estimate per file:line
+			// Accumulate pre-ABC combinational LUT4 estimate per (instance, file, line)
 			if (!src_file.empty() && src_line > 0) {
 				double est = estimate_pre_abc_cell_luts(ctype, params);
 				if (est > 0.0) {
-					pre_abc_lut_est[{src_file, src_line}] += est;
+					inst_pre_abc_lut_est[inst][{src_file, src_line}] += est;
 				}
 			}
 
@@ -915,20 +916,52 @@ void verilog_area_analyzer::analyze_pre_abc_smells(const nlohmann::json &pre_abc
 	          });
 
 	// If Yosys abc9 stripped `src` from almost all mapped LUT4 cells (< 5% of total LUTs attributed),
-	// merge pre-ABC RTLIL estimated LUT weights into Section 2 hotspots so combinational RTL lines
-	// rank accurately instead of showing ~LUTs = 0.
+	// normalize each instance's pre-ABC RTLIL estimated LUT weights to its actual post-flatten mapped
+	// LUT4 total (falling back to global totals.luts if unmatched) and merge into Section 2 hotspots.
 	double mapped_lut_sum = 0.0;
 	for (const auto &hs : io_report.hotspots) {
 		mapped_lut_sum += hs.weighted_luts;
 	}
-	if (!pre_abc_lut_est.empty() &&
+	if (!inst_pre_abc_lut_est.empty() &&
 	    (io_report.totals.luts == 0 || mapped_lut_sum < 0.05 * static_cast<double>(io_report.totals.luts))) {
 		io_report.hotspots_from_pre_abc = true;
+
+		std::unordered_map<std::string, size_t> mapped_inst_luts;
+		for (const auto &inst : io_report.instances) {
+			mapped_inst_luts[inst.instance_name] = inst.luts;
+		}
+		double global_est_sum = 0.0;
+		for (const auto &[iname, lmap] : inst_pre_abc_lut_est) {
+			for (const auto &[loc, est] : lmap) {
+				global_est_sum += est;
+			}
+		}
+
+		std::map<std::pair<std::string, int>, double> calibrated_lut_est;
+		for (const auto &[iname, lmap] : inst_pre_abc_lut_est) {
+			double inst_est_sum = 0.0;
+			for (const auto &[loc, est] : lmap) {
+				inst_est_sum += est;
+			}
+			if (inst_est_sum <= 0.0) {
+				continue;
+			}
+			double scale = 1.0;
+			if (auto mit = mapped_inst_luts.find(iname); mit != mapped_inst_luts.end()) {
+				scale = static_cast<double>(mit->second) / inst_est_sum;
+			} else if (io_report.totals.luts > 0 && global_est_sum > 0.0) {
+				scale = static_cast<double>(io_report.totals.luts) / global_est_sum;
+			}
+			for (const auto &[loc, est] : lmap) {
+				calibrated_lut_est[loc] += est * scale;
+			}
+		}
+
 		std::map<std::pair<std::string, int>, rtl_line_area_hotspot> merged;
 		for (auto &hs : io_report.hotspots) {
 			merged[{hs.file, hs.line}] = std::move(hs);
 		}
-		for (const auto &[loc, est] : pre_abc_lut_est) {
+		for (const auto &[loc, est] : calibrated_lut_est) {
 			auto &hs = merged[loc];
 			if (hs.file.empty()) {
 				hs.file = loc.first;

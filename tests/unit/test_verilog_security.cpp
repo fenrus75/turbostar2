@@ -1633,12 +1633,22 @@ void test_verilog_area_info(const fs::path &tmp_dir)
 	assert(crowded_md.find("Missed RAM Inference") != std::string::npos);
 
 	// Regression: when abc9 strips all src from mapped LUT4s, pre-ABC fallback populates ~LUTs (est.)
+	// AND normalizes per-instance weights to actual mapped LUT4 totals (never wildly inflated).
 	area_analysis_report stripped;
 	stripped.module_name = "top";
 	stripped.totals.luts = 500;
+	verilog::instance_area_stats lsq_inst;
+	lsq_inst.instance_name = "u_lsq";
+	lsq_inst.luts = 500;
+	stripped.instances.push_back(lsq_inst);
 	verilog_area_analyzer::analyze_pre_abc_smells(pre_abc_j, "top", area_dir.string(), stripped);
 	assert(stripped.hotspots_from_pre_abc);
-	assert(!stripped.hotspots.empty() && stripped.hotspots[0].weighted_luts >= 100.0);
+	assert(!stripped.hotspots.empty());
+	double norm_sum = 0.0;
+	for (const auto &h : stripped.hotspots) {
+		norm_sum += h.weighted_luts;
+	}
+	assert(norm_sum > 499.0 && norm_sum < 501.0);
 
 	// 5. Validator security & purity checks
 	tools::verilog_area_info_validator area_val;

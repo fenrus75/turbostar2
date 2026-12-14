@@ -376,8 +376,10 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 				        ? std::format("read_slang --single-unit --keep-hierarchy{} --top {}{}",
 				                      yosys_inc_flags, target_mod, yosys_file_args)
 				        : std::format("read_verilog -sv{}{}", yosys_inc_flags, yosys_file_args);
+				// Run opt_muxtree + opt_dff + opt_expr before dumping so `if (rst)` muxes absorb into
+				// FF reset pins and identity/dead decode branches collapse before line-weight estimation.
 				const std::string smell_script = std::format(
-				    "{}; hierarchy -check -top {}; proc; opt_expr; opt_clean; memory_dff; opt_clean; write_json {}",
+				    "{}; hierarchy -check -top {}; proc; opt_expr; opt_muxtree; opt_dff; opt_expr; opt_clean; memory_dff; opt_clean; write_json {}",
 				    read_cmd, target_mod, quoted_pre_abc);
 				const std::string smell_cmd = std::format(
 				    "{}{} -q -p {} 2>&1",
