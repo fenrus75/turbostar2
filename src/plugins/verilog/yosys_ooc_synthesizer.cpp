@@ -5,9 +5,12 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
+#include <condition_variable>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <queue>
@@ -15,6 +18,7 @@
 #include <sstream>
 #include <thread>
 #include <unistd.h>
+#include <unordered_map>
 
 namespace verilog {
 
@@ -108,6 +112,27 @@ std::string get_yosys_version_tag(std::string_view yosys_bin)
 	}
 	return tag;
 }
+
+// In-process single-flight registry keyed by canonical OOC cache path so concurrent tool calls
+// (e.g. verilog_area_info + verilog_pnr_timing on the same module) coalesce instead of duplicating
+// Yosys work or colliding on temporary output files.
+struct ooc_inflight_entry {
+	std::mutex mu;
+	std::condition_variable cv;
+	bool done{false};
+	bool ok{false};
+};
+
+struct ooc_inflight_registry {
+	std::mutex mu;
+	std::unordered_map<std::string, std::shared_ptr<ooc_inflight_entry>> inflight;
+
+	static ooc_inflight_registry &instance()
+	{
+		static ooc_inflight_registry reg;
+		return reg;
+	}
+};
 
 } // namespace
 
@@ -322,6 +347,7 @@ bool yosys_ooc_synthesizer::synthesize(const yosys_ooc_options &opts, yosys_ooc_
 	// Under systemd-run PrivateTmp=true, /tmp is isolated inside the sandbox, so avoid /tmp/*
 	// and fall back to <project_root>/.turbostar_tmp which is always mounted writable.
 	static std::atomic<uint64_t> run_seq{0};
+	const uint64_t run_id = run_seq.fetch_add(1, std::memory_order_relaxed);
 	std::error_code ec;
 	fs::path base_tmp = fs_utils::get_project_tmp_dir();
 	if (base_tmp.empty() || base_tmp.string().starts_with("/tmp/")) {
@@ -333,7 +359,7 @@ bool yosys_ooc_synthesizer::synthesize(const yosys_ooc_options &opts, yosys_ooc_
 	}
 	fs::path work_dir = base_tmp / std::format("turbostar_ooc_{}_{}",
 	                                           static_cast<long>(getpid()),
-	                                           run_seq.fetch_add(1, std::memory_order_relaxed));
+	                                           run_id);
 	fs::create_directories(work_dir, ec);
 	struct scoped_dir_cleanup {
 		fs::path dir;
@@ -550,6 +576,9 @@ bool yosys_ooc_synthesizer::synthesize(const yosys_ooc_options &opts, yosys_ooc_
 		}
 	}
 
+	std::atomic<size_t> actually_synthesized{0};
+	std::atomic<size_t> coalesced_hits{0};
+
 	if (!miss_indices.empty()) {
 		const size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency());
 		const size_t n_workers = std::min(miss_indices.size(), hw);
@@ -565,7 +594,9 @@ bool yosys_ooc_synthesizer::synthesize(const yosys_ooc_options &opts, yosys_ooc_
 
 		auto report_progress_locked = [&]() {
 			if (opts.on_progress) {
-				std::string msg = format_progress_message(done_count, jobs.size(), cache_hits, active_modules);
+				std::string msg = format_progress_message(
+				    done_count, jobs.size(), cache_hits + coalesced_hits.load(std::memory_order_relaxed),
+				    active_modules);
 				opts.on_progress(static_cast<int64_t>(done_count), static_cast<int64_t>(jobs.size()), msg);
 			}
 		};
@@ -587,60 +618,138 @@ bool yosys_ooc_synthesizer::synthesize(const yosys_ooc_options &opts, yosys_ooc_
 					report_progress_locked();
 				}
 
-				fs::path sub_tmp_out =
-				    cache_dir / std::format("{}.{}.{}.tmp", job.cache_path.filename().string(),
-				                            static_cast<long>(getpid()), mi);
+				// Single-flight deduplication: if a concurrent OOC run in this process is already
+				// synthesizing this exact cache key, wait for it instead of running duplicate Yosys.
+				const std::string cache_key = job.cache_path.string();
+				std::shared_ptr<ooc_inflight_entry> leader_entry;
+				bool served_from_shared = false;
 				std::string local_err;
 				bool local_ok = false;
 				std::string sub_out;
 
-				std::string q_out, q_err;
-				if (!fpga_project_settings::quote_yosys_path(sub_tmp_out.string(), q_out, q_err)) {
-					local_err = q_err;
-				} else {
-					const std::string sub_synth = fpga_project_settings::build_yosys_fpga_synth_script({
-					    .target = opts.target,
-					    .top_module = job.mod_name,
-					    .quoted_out_json = "",
-					    .safe_yosys_args = opts.safe_yosys_args,
-					    .no_flatten = false,
-					    .no_abc9 = opts.no_abc9,
-					    .run_check = false,
-					});
-					const std::string sub_script = std::format(
-					    "read_rtlil {}; {}; select -module {}; setattr -mod -unset top; write_rtlil -selected {}",
-					    quoted_elab_il, sub_synth, job.mod_name, q_out);
-					const std::string sub_cmd = std::format(
-					    "{} -q -p {}",
-					    fs_utils::escape_shell_arg(yosys_bin),
-					    fs_utils::escape_shell_arg(sub_script));
-
-					sub_out = fs_utils::execute_command_sync(
-					    sub_cmd, opts.timeout_sec, [&]() {
-						    return any_failed.load(std::memory_order_acquire) ||
-						           (opts.is_cancelled && opts.is_cancelled());
-					    });
-
-					std::error_code fec;
-					if (fs::exists(sub_tmp_out, fec) && fs::file_size(sub_tmp_out, fec) > 0 &&
-					    !yosys_output_has_error(sub_out)) {
-						fs::rename(sub_tmp_out, job.cache_path, fec);
-						if (!fec) {
+				while (!served_from_shared && !leader_entry) {
+					std::shared_ptr<ooc_inflight_entry> wait_entry;
+					{
+						auto &reg = ooc_inflight_registry::instance();
+						std::lock_guard<std::mutex> rlock(reg.mu);
+						std::error_code cec;
+						if (fs::exists(job.cache_path, cec) && fs::file_size(job.cache_path, cec) > 0) {
+							served_from_shared = true;
 							local_ok = true;
+						} else if (auto it = reg.inflight.find(cache_key); it != reg.inflight.end()) {
+							wait_entry = it->second;
 						} else {
-							// Another process may have populated the same hash concurrently
-							if (fs::exists(job.cache_path, fec) && fs::file_size(job.cache_path, fec) > 0) {
-								fs::remove(sub_tmp_out, fec);
+							leader_entry = std::make_shared<ooc_inflight_entry>();
+							reg.inflight[cache_key] = leader_entry;
+						}
+					}
+					if (wait_entry) {
+						std::unique_lock<std::mutex> wlock(wait_entry->mu);
+						while (!wait_entry->done) {
+							if (any_failed.load(std::memory_order_acquire) ||
+							    (opts.is_cancelled && opts.is_cancelled())) {
+								local_err = std::format("Cancelled while waiting for shared OOC module '{}'",
+								                        job.display_name);
+								break;
+							}
+							wait_entry->cv.wait_for(wlock, std::chrono::milliseconds(200));
+						}
+						if (!local_err.empty()) {
+							break;
+						}
+						if (wait_entry->ok) {
+							std::error_code cec;
+							if (fs::exists(job.cache_path, cec) && fs::file_size(job.cache_path, cec) > 0) {
+								served_from_shared = true;
 								local_ok = true;
-							} else {
-								local_err = std::format("Failed to commit OOC cache for {}: {}",
-								                        job.display_name, fec.message());
 							}
 						}
+						// If the leader failed, loop once to re-check/claim leadership ourselves.
+					}
+				}
+
+				if (served_from_shared) {
+					coalesced_hits.fetch_add(1, std::memory_order_relaxed);
+				} else if (leader_entry) {
+					// Ensure inflight entry is always released and waiters notified even on early exit
+					struct scoped_inflight_release {
+						std::string key;
+						std::shared_ptr<ooc_inflight_entry> entry;
+						bool *ok_ptr{nullptr};
+						~scoped_inflight_release()
+						{
+							if (entry) {
+								{
+									std::lock_guard<std::mutex> elock(entry->mu);
+									entry->ok = ok_ptr ? *ok_ptr : false;
+									entry->done = true;
+								}
+								{
+									auto &reg = ooc_inflight_registry::instance();
+									std::lock_guard<std::mutex> rlock(reg.mu);
+									auto it = reg.inflight.find(key);
+									if (it != reg.inflight.end() && it->second == entry) {
+										reg.inflight.erase(it);
+									}
+								}
+								entry->cv.notify_all();
+							}
+						}
+					} release_guard{cache_key, leader_entry, &local_ok};
+
+					fs::path sub_tmp_out =
+					    cache_dir / std::format("{}.{}.{}.{}.tmp", job.cache_path.filename().string(),
+					                            static_cast<long>(getpid()), run_id, mi);
+
+					std::string q_out, q_err;
+					if (!fpga_project_settings::quote_yosys_path(sub_tmp_out.string(), q_out, q_err)) {
+						local_err = q_err;
 					} else {
-						fs::remove(sub_tmp_out, fec);
-						local_err = std::format("OOC synthesis failed or timed out for module '{}'",
-						                        job.display_name);
+						const std::string sub_synth = fpga_project_settings::build_yosys_fpga_synth_script({
+						    .target = opts.target,
+						    .top_module = job.mod_name,
+						    .quoted_out_json = "",
+						    .safe_yosys_args = opts.safe_yosys_args,
+						    .no_flatten = false,
+						    .no_abc9 = opts.no_abc9,
+						    .run_check = false,
+						});
+						const std::string sub_script = std::format(
+						    "read_rtlil {}; {}; select -module {}; setattr -mod -unset top; write_rtlil -selected {}",
+						    quoted_elab_il, sub_synth, job.mod_name, q_out);
+						const std::string sub_cmd = std::format(
+						    "{} -q -p {}",
+						    fs_utils::escape_shell_arg(yosys_bin),
+						    fs_utils::escape_shell_arg(sub_script));
+
+						sub_out = fs_utils::execute_command_sync(
+						    sub_cmd, opts.timeout_sec, [&]() {
+							    return any_failed.load(std::memory_order_acquire) ||
+							           (opts.is_cancelled && opts.is_cancelled());
+						    });
+
+						std::error_code fec;
+						if (fs::exists(sub_tmp_out, fec) && fs::file_size(sub_tmp_out, fec) > 0 &&
+						    !yosys_output_has_error(sub_out)) {
+							fs::rename(sub_tmp_out, job.cache_path, fec);
+							if (!fec) {
+								local_ok = true;
+								actually_synthesized.fetch_add(1, std::memory_order_relaxed);
+							} else {
+								// Another process may have populated the same hash concurrently
+								if (fs::exists(job.cache_path, fec) && fs::file_size(job.cache_path, fec) > 0) {
+									fs::remove(sub_tmp_out, fec);
+									local_ok = true;
+								} else {
+									local_err = std::format("Failed to commit OOC cache for {}: {}",
+									                        job.display_name, fec.message());
+								}
+							}
+						} else {
+							fs::remove(sub_tmp_out, fec);
+							local_err = std::format("OOC synthesis failed or timed out for module '{}'",
+							                        job.display_name);
+						}
 					}
 				}
 
@@ -694,7 +803,8 @@ bool yosys_ooc_synthesizer::synthesize(const yosys_ooc_options &opts, yosys_ooc_
 		}
 	}
 
-	out_result.synthesized = miss_indices.size();
+	out_result.cache_hits = cache_hits + coalesced_hits.load(std::memory_order_relaxed);
+	out_result.synthesized = actually_synthesized.load(std::memory_order_relaxed);
 
 	// =========================================================================
 	// Stage 2: Synthesize top-level glue with OOC submodules blackboxed, then

@@ -1450,6 +1450,62 @@ void test_yosys_ooc_synthesizer()
 		assert(res2.total_submodules == 2);
 		assert(res2.cache_hits == 2);
 		assert(res2.synthesized == 0);
+
+		// Concurrent OOC runs on the same design & cold cache (e.g. verilog_area_info + verilog_pnr_timing)
+		// must coalesce cleanly via single-flight deduplication without colliding on temp files.
+		const fs::path conc_cache = ooc_dir / "conc_cache";
+		const fs::path out_c1 = ooc_dir / "out_c1.json";
+		const fs::path out_c2 = ooc_dir / "out_c2.json";
+		verilog::yosys_ooc_result rc1, rc2;
+		bool ok_c1 = false, ok_c2 = false;
+		std::thread t1([&]() {
+			ok_c1 = yosys_ooc_synthesizer::synthesize(
+			    verilog::yosys_ooc_options{
+			        .yosys_bin = sys_tools.yosys_path,
+			        .use_slang = use_slang,
+			        .yosys_inc_flags = "",
+			        .source_files = sources,
+			        .target = "ecp5",
+			        .top_module = "top",
+			        .out_json_path = out_c1.string(),
+			        .safe_yosys_args = "",
+			        .no_abc9 = false,
+			        .run_check = true,
+			        .timeout_sec = 60,
+			        .min_ooc_cells = 1,
+			        .cache_dir = conc_cache.string(),
+			        .is_cancelled = nullptr,
+			        .on_progress = nullptr,
+			    },
+			    rc1);
+		});
+		std::thread t2([&]() {
+			ok_c2 = yosys_ooc_synthesizer::synthesize(
+			    verilog::yosys_ooc_options{
+			        .yosys_bin = sys_tools.yosys_path,
+			        .use_slang = use_slang,
+			        .yosys_inc_flags = "",
+			        .source_files = sources,
+			        .target = "ecp5",
+			        .top_module = "top",
+			        .out_json_path = out_c2.string(),
+			        .safe_yosys_args = "",
+			        .no_abc9 = false,
+			        .run_check = true,
+			        .timeout_sec = 60,
+			        .min_ooc_cells = 1,
+			        .cache_dir = conc_cache.string(),
+			        .is_cancelled = nullptr,
+			        .on_progress = nullptr,
+			    },
+			    rc2);
+		});
+		t1.join();
+		t2.join();
+		assert(ok_c1 && rc1.ok && fs::exists(out_c1));
+		assert(ok_c2 && rc2.ok && fs::exists(out_c2));
+		// Total synthesized across both concurrent callers should not exceed 2 (shared via single-flight!)
+		assert(rc1.synthesized + rc2.synthesized == 2);
 	}
 }
 
