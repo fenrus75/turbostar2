@@ -1341,8 +1341,8 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 	auto last_live_emit = std::chrono::steady_clock::now() - std::chrono::seconds(1);
 
 	// Adaptive tail-latency guard for the alternate-router probe seed: once all primary seeds
-	// finish, cancel the probe if it runs > max(15s, 2x primary_max_sec) so a thrashing probe
-	// never delays the overall PnR result.
+	// finish, cancel the probe if it runs > max(5s, 1.10x primary_max_sec) (at most 10% extra
+	// wall time) so a thrashing probe never stalls the overall PnR result.
 	std::atomic<int> primary_done_count{0};
 	std::atomic<bool> all_primary_done{false};
 	std::atomic<double> probe_deadline_sec{3600.0};
@@ -1449,7 +1449,7 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 						best_seed_so_far = seed;
 					}
 					if (primary_done_count.fetch_add(1, std::memory_order_acq_rel) + 1 >= primary_wave1_end) {
-						probe_deadline_sec.store(std::max(15.0, 2.0 * primary_max_sec), std::memory_order_release);
+						probe_deadline_sec.store(std::max(5.0, 1.10 * primary_max_sec), std::memory_order_release);
 						all_primary_done.store(true, std::memory_order_release);
 					}
 				}
@@ -1704,7 +1704,7 @@ std::string nextpnr_timing_analyzer::generate_timing_markdown(bool reg_to_reg_on
 				md += std::format("*Alternate router probe (`{}`, seed 1): **{:.2f} MHz** in {:.1f}s*\n",
 				                  probe_router_, probe_fmax_mhz_, probe_duration_sec_);
 			} else if (probe_aborted_) {
-				md += std::format("*Alternate router probe (`{}`, seed 1): aborted after {:.1f}s (>2× slower / congested)*\n",
+				md += std::format("*Alternate router probe (`{}`, seed 1): aborted after {:.1f}s (>10% slower / congested)*\n",
 				                  probe_router_, probe_duration_sec_);
 			} else if (probe_failed_) {
 				md += std::format("*Alternate router probe (`{}`, seed 1): failed to route ({:.1f}s)*\n",
