@@ -1693,6 +1693,36 @@ void test_verilog_area_info(const fs::path &tmp_dir)
 	assert(nextpnr_timing_analyzer::parse_nextpnr_progress_line(
 	           "Info: Max frequency for clock 'clk': 50.82 MHz (PASS at 50.00 MHz)") == "est. Fmax 50.82 MHz");
 	assert(nextpnr_timing_analyzer::parse_nextpnr_progress_line("Info: random unrelated line").empty());
+
+	// 7. Automatic router1/router2 selection (>= 50% -> router2) + alternate probe seed allocation
+	{
+		// Explicit --router in nextpnr_args is honored unconditionally (no auto-switch, no probe)
+		auto p_exp = nextpnr_timing_analyzer::plan_router_strategy("ecp5", "'--router' 'router1'", 82.0, 5);
+		assert(p_exp.explicit_override && !p_exp.run_probe && p_exp.primary_seeds == 5 && p_exp.primary_router.empty());
+
+		// < 50% LUTs, asked < 4 -> primary=router1, adds +1 probe with router2
+		auto p_low = nextpnr_timing_analyzer::plan_router_strategy("ice40", "", 35.0, 3);
+		assert(!p_low.explicit_override && p_low.primary_router == "router1" && p_low.probe_router == "router2");
+		assert(p_low.primary_seeds == 3 && p_low.run_probe);
+
+		// >= 50% LUTs, asked == 1 (< 4) -> primary=router2, adds +1 probe with router1
+		auto p_hi1 = nextpnr_timing_analyzer::plan_router_strategy("ecp5", "", 50.0, 1);
+		assert(p_hi1.primary_router == "router2" && p_hi1.probe_router == "router1");
+		assert(p_hi1.primary_seeds == 1 && p_hi1.run_probe);
+
+		// >= 50% LUTs, asked == 4 (>= 4) -> absorbs probe into asked count (3 primary + 1 probe = 4)
+		auto p_hi4 = nextpnr_timing_analyzer::plan_router_strategy("ecp5", "", 78.5, 4);
+		assert(p_hi4.primary_router == "router2" && p_hi4.probe_router == "router1");
+		assert(p_hi4.primary_seeds == 3 && p_hi4.run_probe);
+
+		// >= 50% LUTs, asked == 8 (>= 4) -> 7 primary + 1 probe = 8
+		auto p_hi8 = nextpnr_timing_analyzer::plan_router_strategy("ecp5", "", 85.0, 8);
+		assert(p_hi8.primary_seeds == 7 && p_hi8.run_probe);
+
+		// Generic target -> no router override/probe
+		auto p_gen = nextpnr_timing_analyzer::plan_router_strategy("generic", "", 80.0, 4);
+		assert(!p_gen.run_probe && p_gen.primary_router.empty() && p_gen.primary_seeds == 4);
+	}
 }
 
 } // namespace

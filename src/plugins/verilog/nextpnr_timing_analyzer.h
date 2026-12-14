@@ -145,6 +145,27 @@ public:
 	// Returns empty string if the line is not a progress milestone.
 	[[nodiscard]] static std::string parse_nextpnr_progress_line(std::string_view line);
 
+	/**
+	 * @brief Planned router selection & alternate-router probe configuration for a PnR run.
+	 */
+	struct router_plan {
+		bool explicit_override{false}; // True when user configured --router in nextpnr_args
+		std::string primary_router;    // "router1", "router2", or "" (explicit/unsupported)
+		std::string probe_router;      // Alternate router ("router2" or "router1"), or ""
+		int primary_seeds{1};          // Number of primary-router seeds
+		bool run_probe{false};         // Whether to run 1 alternate-router probe seed
+		double estimated_lut_pct{0.0}; // Post-Yosys LUT % of target device
+	};
+
+	// Plan automatic router1/router2 selection and alternate-router probe seed allocation:
+	// - If safe_extra_pnr_args already specifies --router, honors it unconditionally (no probe).
+	// - Otherwise on ecp5/ice40: >= 50% device LUTs -> primary=router2, < 50% -> primary=router1,
+	//   always running 1 alternate-router probe (added on top when asked_seeds < 4, absorbed when >= 4).
+	[[nodiscard]] static router_plan plan_router_strategy(std::string_view target,
+	                                                      std::string_view safe_extra_pnr_args,
+	                                                      double estimated_lut_pct,
+	                                                      int asked_seeds);
+
 	// Synthesize RTL with Yosys and run nextpnr on demand
 	// requested_seeds == 0: adaptive multi-seed (up to 5 seeds within 10s budget); >= 1: run exact seed count
 	// Optional on_progress(done, total, stage) reports live seed completion and best Fmax so far.
@@ -198,6 +219,14 @@ private:
 	std::vector<timing_endpoint_summary> detailed_endpoints_;
 	std::vector<std::pair<int, double>> seed_fmax_results_; // (seed_id, primary_fmax_mhz) in seed order
 	int median_seed_{0};
+	std::string primary_router_;
+	double router_lut_pct_{0.0};
+	bool probe_ran_{false};
+	std::string probe_router_;
+	double probe_fmax_mhz_{0.0};
+	double probe_duration_sec_{0.0};
+	bool probe_aborted_{false};
+	bool probe_failed_{false};
 
 	// Netlist cache for correlation
 	struct cell_info {

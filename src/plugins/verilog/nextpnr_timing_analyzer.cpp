@@ -1,4 +1,5 @@
 #include "plugins/verilog/nextpnr_timing_analyzer.h"
+#include "plugins/verilog/verilog_area_analyzer.h"
 #include "plugins/verilog/verilog_module_scanner.h"
 #include "plugins/verilog/verilog_sim_build_cache.h"
 #include "plugins/verilog/yosys_netlist_reader.h"
@@ -968,6 +969,37 @@ std::string nextpnr_timing_analyzer::parse_nextpnr_progress_line(std::string_vie
 	return "";
 }
 
+nextpnr_timing_analyzer::router_plan nextpnr_timing_analyzer::plan_router_strategy(
+    std::string_view target,
+    std::string_view safe_extra_pnr_args,
+    double estimated_lut_pct,
+    int asked_seeds)
+{
+	router_plan plan;
+	plan.primary_seeds = std::max(1, asked_seeds);
+	plan.estimated_lut_pct = estimated_lut_pct;
+
+	// Rule 0: Honor explicit --router in user nextpnr_args unconditionally.
+	if (safe_extra_pnr_args.find("--router") != std::string_view::npos) {
+		plan.explicit_override = true;
+		return plan;
+	}
+	if (target != "ecp5" && target != "ice40") {
+		return plan;
+	}
+
+	plan.primary_router = (estimated_lut_pct >= 50.0) ? "router2" : "router1";
+	plan.probe_router = (plan.primary_router == "router2") ? "router1" : "router2";
+	plan.run_probe = true;
+
+	// Always run 1 alternate-router probe: add 1 extra seed when asked < 4,
+	// absorb into the asked count when asked >= 4.
+	if (plan.primary_seeds >= 4) {
+		plan.primary_seeds -= 1;
+	}
+	return plan;
+}
+
 bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg, std::span<const std::string> sources,
                                                    std::string &out_error, int timeout_sec,
                                                    std::function<bool()> is_cancelled, int requested_seeds,
@@ -1261,39 +1293,104 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 
 	struct seed_exec_result {
 		int seed{1};
+		bool is_probe{false};
+		std::string router_name;
 		fs::path timing_path;
 		std::string raw_output;
 		bool timing_exists{false};
 		bool parsed{false};
+		bool aborted{false};
+		double duration_sec{0.0};
 		seed_run run;
 	};
 
+	// Estimate post-Yosys LUT utilization % against the target FPGA device so we can auto-select
+	// router2 at >= 50% utilization (unless user explicitly configured --router in nextpnr_args).
+	double estimated_lut_pct = 0.0;
+	if ((cfg.target == "ecp5" || cfg.target == "ice40") &&
+	    safe_extra_pnr.find("--router") == std::string::npos) {
+		const auto cap = verilog_area_analyzer::lookup_device_capacity(cfg.target, cfg.device);
+		if (cap.valid()) {
+			area_analysis_report quick_area;
+			std::string area_err;
+			if (verilog_area_analyzer::analyze_mapped_netlist_file(
+			        synth_json.string(), top_mod, proj_root, quick_area, area_err)) {
+				estimated_lut_pct =
+				    100.0 * static_cast<double>(quick_area.totals.luts) / static_cast<double>(cap.luts);
+			}
+		}
+	}
+
+	// Determine planned seed count & router plan before launching nextpnr
+	const bool explicit_seeds = (requested_seeds > 0);
+	const int adaptive_wave1 = std::clamp<int>(
+	    std::max<int>(3, static_cast<int>(host_workers / 3)),
+	    1, std::min<int>(10, static_cast<int>(host_workers)));
+	const int max_seeds = explicit_seeds ? std::clamp(requested_seeds, 1, 20) : std::max<int>(5, adaptive_wave1);
+	const int asked_wave1 = explicit_seeds ? max_seeds : adaptive_wave1;
+
+	const router_plan rplan = plan_router_strategy(cfg.target, safe_extra_pnr, estimated_lut_pct, asked_wave1);
+	const int primary_wave1_end = rplan.primary_seeds;
+	const int total_wave1_jobs = primary_wave1_end + (rplan.run_probe ? 1 : 0);
+
 	std::mutex progress_mu;
 	int64_t completed_seeds = 0;
-	int64_t planned_total_seeds = 1;
+	int64_t planned_total_seeds = total_wave1_jobs;
 	double best_fmax_so_far = 0.0;
 	int best_seed_so_far = 0;
 	auto last_live_emit = std::chrono::steady_clock::now() - std::chrono::seconds(1);
 
-	auto run_one_seed = [&](int seed) -> seed_exec_result {
+	// Adaptive tail-latency guard for the alternate-router probe seed: once all primary seeds
+	// finish, cancel the probe if it runs > max(15s, 2x primary_max_sec) so a thrashing probe
+	// never delays the overall PnR result.
+	std::atomic<int> primary_done_count{0};
+	std::atomic<bool> all_primary_done{false};
+	std::atomic<double> probe_deadline_sec{3600.0};
+	double primary_max_sec = 0.0;
+
+	auto run_one_job = [&](int seed, bool is_probe, std::string_view router_override) -> seed_exec_result {
 		seed_exec_result r;
 		r.seed = seed;
-		r.timing_path = run_tmp_dir / std::format("pnr_timing_seed{}.json", seed);
+		r.is_probe = is_probe;
+		r.router_name = std::string(router_override);
+		r.timing_path = is_probe ? (run_tmp_dir / std::format("pnr_timing_probe_{}.json", router_override))
+		                         : (run_tmp_dir / std::format("pnr_timing_seed{}.json", seed));
 		std::error_code lec;
 		fs::remove(r.timing_path, lec);
 
 		std::string per_seed_out_flag;
+		const std::string tag = is_probe ? std::format("probe_{}", router_override) : std::format("seed{}", seed);
 		if (cfg.target == "ice40") {
-			fs::path seed_asc = run_tmp_dir / std::format("pnr_out_seed{}.asc", seed);
+			fs::path seed_asc = run_tmp_dir / std::format("pnr_out_{}.asc", tag);
 			per_seed_out_flag = " --asc " + fs_utils::escape_shell_arg(seed_asc.string());
 		} else if (cfg.target == "ecp5") {
-			fs::path seed_cfg = run_tmp_dir / std::format("pnr_out_seed{}.config", seed);
+			fs::path seed_cfg = run_tmp_dir / std::format("pnr_out_{}.config", tag);
 			per_seed_out_flag = " --textcfg " + fs_utils::escape_shell_arg(seed_cfg.string());
 		}
 
-		std::string seed_cmd = std::format("{} {}{} --seed {} --report {}",
-		                                   escaped_pnr_tool, pnr_args, per_seed_out_flag, seed,
+		std::string router_flag =
+		    router_override.empty() ? "" : std::format(" --router {}", fs_utils::escape_shell_arg(router_override));
+		std::string seed_cmd = std::format("{} {}{}{} --seed {} --report {}",
+		                                   escaped_pnr_tool, pnr_args, router_flag, per_seed_out_flag, seed,
 		                                   fs_utils::escape_shell_arg(r.timing_path.string()));
+
+		const auto t_job_start = std::chrono::steady_clock::now();
+		std::atomic<bool> local_probe_aborted{false};
+		auto job_cancelled = [&]() -> bool {
+			if (is_cancelled && is_cancelled()) {
+				return true;
+			}
+			if (is_probe && all_primary_done.load(std::memory_order_acquire)) {
+				const double elapsed =
+				    std::chrono::duration<double>(std::chrono::steady_clock::now() - t_job_start).count();
+				if (elapsed > probe_deadline_sec.load(std::memory_order_acquire)) {
+					local_probe_aborted.store(true, std::memory_order_release);
+					return true;
+				}
+			}
+			return false;
+		};
+
 		std::function<void(std::string_view)> line_cb;
 		if (on_progress) {
 			line_cb = [&](std::string_view line) {
@@ -1317,22 +1414,27 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 					best_now = best_fmax_so_far;
 					best_seed_now = best_seed_so_far;
 				}
+				std::string who = is_probe ? std::format("probe({})", router_override)
+				                           : (router_override.empty() ? std::format("seed {}", seed)
+				                                                      : std::format("seed {} ({})", seed, router_override));
 				std::string stage = (best_now > 0.0)
-				                        ? std::format("PnR best {:.2f} MHz (seed {}) | seed {}: {}",
-				                                      best_now, best_seed_now, seed, status)
-				                        : std::format("PnR seed {}: {}", seed, status);
+				                        ? std::format("PnR best {:.2f} MHz (seed {}) | {}: {}",
+				                                      best_now, best_seed_now, who, status)
+				                        : std::format("PnR {}: {}", who, status);
 				on_progress(done_now, total_now, stage);
 			};
 		}
 		{
 			verilog_sim_build_cache::scoped_eda_permit permit(verilog_sim_build_cache::get_instance());
-			r.raw_output = fs_utils::execute_command_sync(seed_cmd, timeout_sec, is_cancelled, std::move(line_cb));
+			r.raw_output = fs_utils::execute_command_sync(seed_cmd, timeout_sec, job_cancelled, std::move(line_cb));
 		}
+		r.duration_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_job_start).count();
+		r.aborted = local_probe_aborted.load(std::memory_order_acquire);
 		r.timing_exists = fs::exists(r.timing_path, lec);
 		if (r.timing_exists) {
 			r.parsed = parse_seed_fmax(seed, r.timing_path, r.run);
 		}
-		if (on_progress) {
+		{
 			int64_t done_now = 0;
 			int64_t total_now = 0;
 			double best_now = 0.0;
@@ -1340,25 +1442,39 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 			{
 				std::lock_guard<std::mutex> lock(progress_mu);
 				++completed_seeds;
-				if (r.parsed && r.run.primary_fmax > best_fmax_so_far) {
-					best_fmax_so_far = r.run.primary_fmax;
-					best_seed_so_far = seed;
+				if (!is_probe) {
+					primary_max_sec = std::max(primary_max_sec, r.duration_sec);
+					if (r.parsed && r.run.primary_fmax > best_fmax_so_far) {
+						best_fmax_so_far = r.run.primary_fmax;
+						best_seed_so_far = seed;
+					}
+					if (primary_done_count.fetch_add(1, std::memory_order_acq_rel) + 1 >= primary_wave1_end) {
+						probe_deadline_sec.store(std::max(15.0, 2.0 * primary_max_sec), std::memory_order_release);
+						all_primary_done.store(true, std::memory_order_release);
+					}
 				}
 				done_now = completed_seeds;
 				total_now = planned_total_seeds;
 				best_now = best_fmax_so_far;
 				best_seed_now = best_seed_so_far;
 			}
-			std::string stage = (best_now > 0.0)
-			                        ? std::format("PnR best {:.2f} MHz (seed {})", best_now, best_seed_now)
-			                        : std::string("PnR routing");
-			on_progress(done_now, total_now, stage);
+			if (on_progress) {
+				std::string stage = (best_now > 0.0)
+				                        ? std::format("PnR best {:.2f} MHz (seed {})", best_now, best_seed_now)
+				                        : std::string("PnR routing");
+				on_progress(done_now, total_now, stage);
+			}
 		}
 		return r;
 	};
 
-	auto run_seed_wave = [&](int first_seed, int last_seed, size_t max_workers) -> std::vector<seed_exec_result> {
-		const size_t count = (last_seed >= first_seed) ? static_cast<size_t>(last_seed - first_seed + 1) : 0;
+	struct job_spec {
+		int seed{1};
+		bool is_probe{false};
+		std::string router;
+	};
+	auto run_job_wave = [&](const std::vector<job_spec> &specs, size_t max_workers) -> std::vector<seed_exec_result> {
+		const size_t count = specs.size();
 		std::vector<seed_exec_result> wave(count);
 		if (count == 0) {
 			return wave;
@@ -1369,7 +1485,7 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 				if (is_cancelled && is_cancelled()) {
 					break;
 				}
-				wave[i] = run_one_seed(first_seed + static_cast<int>(i));
+				wave[i] = run_one_job(specs[i].seed, specs[i].is_probe, specs[i].router);
 			}
 			return wave;
 		}
@@ -1383,7 +1499,7 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 					if (i >= count) {
 						break;
 					}
-					wave[i] = run_one_seed(first_seed + static_cast<int>(i));
+					wave[i] = run_one_job(specs[i].seed, specs[i].is_probe, specs[i].router);
 				}
 			});
 		}
@@ -1395,49 +1511,81 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 		return wave;
 	};
 
-	// Run nextpnr seeds in parallel across available host cores (each nextpnr process is single-threaded):
-	// - When requested_seeds > 0: run seeds 1..max_seeds in parallel (up to 20).
-	// - When requested_seeds <= 0: scale the initial parallel wave to `clamp(max(3, host_workers / 3), 1, min(10, host_workers))`
-	//   so high-core machines (e.g. 24 cores -> 8 seeds) get denoised multi-seed medians in 1x wall time
-	//   without starving sibling formal/sim tasks; on smaller machines, if wave 1 finishes within 5s and
-	//   ran fewer than 5 seeds, launch a second wave up to 5 seeds.
-	const bool explicit_seeds = (requested_seeds > 0);
-	const int adaptive_wave1 = std::clamp<int>(
-	    std::max<int>(3, static_cast<int>(host_workers / 3)),
-	    1, std::min<int>(10, static_cast<int>(host_workers)));
-	const int max_seeds = explicit_seeds ? std::clamp(requested_seeds, 1, 20) : std::max<int>(5, adaptive_wave1);
+	std::vector<job_spec> wave1_specs;
+	wave1_specs.reserve(static_cast<size_t>(total_wave1_jobs));
+	for (int s = 1; s <= primary_wave1_end; ++s) {
+		wave1_specs.push_back(job_spec{.seed = s, .is_probe = false, .router = rplan.primary_router});
+	}
+	if (rplan.run_probe) {
+		wave1_specs.push_back(job_spec{.seed = 1, .is_probe = true, .router = rplan.probe_router});
+	}
 
 	auto t_wave1_start = std::chrono::steady_clock::now();
-	const int wave1_end = explicit_seeds ? max_seeds : adaptive_wave1;
-	{
-		std::lock_guard<std::mutex> lock(progress_mu);
-		planned_total_seeds = wave1_end;
-	}
 	if (on_progress) {
-		on_progress(0, wave1_end, std::format("PnR routing ({} seed{})", wave1_end, wave1_end == 1 ? "" : "s"));
+		std::string router_note =
+		    rplan.run_probe
+		        ? std::format("PnR routing ({} {} + 1 {} probe)", primary_wave1_end, rplan.primary_router, rplan.probe_router)
+		        : std::format("PnR routing ({} seed{})", total_wave1_jobs, total_wave1_jobs == 1 ? "" : "s");
+		on_progress(0, total_wave1_jobs, router_note);
 	}
-	auto wave1 = run_seed_wave(1, wave1_end, host_workers);
+	auto wave1 = run_job_wave(wave1_specs, host_workers);
 	const double wave1_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_wave1_start).count();
 
-	if (wave1.empty() || !wave1[0].timing_exists) {
-		out_error = std::format("nextpnr place-and-route failed to generate timing report:\n{}",
-		                        wave1.empty() ? std::string("no seeds executed") : wave1[0].raw_output);
-		return false;
-	}
+	// Separate primary seed results from the alternate-router probe result
+	primary_router_ = rplan.primary_router;
+	router_lut_pct_ = rplan.estimated_lut_pct;
+	probe_ran_ = false;
+	probe_router_.clear();
+	probe_fmax_mhz_ = 0.0;
+	probe_duration_sec_ = 0.0;
+	probe_aborted_ = false;
+	probe_failed_ = false;
 
-	fs::path seed1_timing = wave1[0].timing_path;
+	fs::path first_valid_primary_timing;
+	std::string first_primary_raw;
 	for (auto &r : wave1) {
+		if (r.is_probe) {
+			probe_ran_ = true;
+			probe_router_ = r.router_name;
+			probe_duration_sec_ = r.duration_sec;
+			probe_aborted_ = r.aborted;
+			if (r.parsed) {
+				probe_fmax_mhz_ = r.run.primary_fmax;
+			} else if (!r.aborted) {
+				probe_failed_ = true;
+			}
+			continue;
+		}
+		if (first_primary_raw.empty()) {
+			first_primary_raw = r.raw_output;
+		}
+		if (r.timing_exists && first_valid_primary_timing.empty()) {
+			first_valid_primary_timing = r.timing_path;
+		}
 		if (r.parsed) {
 			seed_runs.push_back(std::move(r.run));
 		}
 	}
 
-	if (!explicit_seeds && wave1_end < max_seeds && wave1_sec < 5.0 && !(is_cancelled && is_cancelled())) {
+	if (first_valid_primary_timing.empty()) {
+		out_error = std::format("nextpnr place-and-route failed to generate timing report:\n{}",
+		                        first_primary_raw.empty() ? std::string("no seeds executed") : first_primary_raw);
+		return false;
+	}
+
+	fs::path seed1_timing = first_valid_primary_timing;
+	const int wave2_primary_target = rplan.run_probe && max_seeds >= 4 ? (max_seeds - 1) : max_seeds;
+	if (!explicit_seeds && primary_wave1_end < wave2_primary_target && wave1_sec < 5.0 &&
+	    !(is_cancelled && is_cancelled())) {
+		std::vector<job_spec> wave2_specs;
+		for (int s = primary_wave1_end + 1; s <= wave2_primary_target; ++s) {
+			wave2_specs.push_back(job_spec{.seed = s, .is_probe = false, .router = rplan.primary_router});
+		}
 		{
 			std::lock_guard<std::mutex> lock(progress_mu);
-			planned_total_seeds = max_seeds;
+			planned_total_seeds = total_wave1_jobs + static_cast<int64_t>(wave2_specs.size());
 		}
-		auto wave2 = run_seed_wave(wave1_end + 1, max_seeds, host_workers);
+		auto wave2 = run_job_wave(wave2_specs, host_workers);
 		for (auto &r : wave2) {
 			if (r.parsed) {
 				seed_runs.push_back(std::move(r.run));
@@ -1521,7 +1669,24 @@ std::string nextpnr_timing_analyzer::generate_timing_markdown(bool reg_to_reg_on
 			md += std::format("| `{}` | {:.2f} MHz | {} | {} | {} |\n",
 			                  cd.domain_name, cd.constraint_mhz, fmax_str, slack_str, status);
 		}
-		if (seed_fmax_results_.size() > 1) {
+		if (!primary_router_.empty()) {
+			std::string util_note =
+			    router_lut_pct_ > 0.0 ? std::format("auto: {:.1f}% LUTs", router_lut_pct_) : std::string("auto");
+			md += std::format("\n*Router: `{}` ({})", primary_router_, util_note);
+			if (seed_fmax_results_.size() > 1) {
+				md += std::format(" | Per-seed Fmax ({} seeds): ", seed_fmax_results_.size());
+				for (size_t i = 0; i < seed_fmax_results_.size(); ++i) {
+					if (i > 0) md += ", ";
+					const auto &[sid, fmax] = seed_fmax_results_[i];
+					if (sid == median_seed_) {
+						md += std::format("seed {} = **{:.2f} MHz** (median)", sid, fmax);
+					} else {
+						md += std::format("seed {} = {:.2f} MHz", sid, fmax);
+					}
+				}
+			}
+			md += "*\n";
+		} else if (seed_fmax_results_.size() > 1) {
 			md += std::format("\n*Per-seed Fmax ({} seeds): ", seed_fmax_results_.size());
 			for (size_t i = 0; i < seed_fmax_results_.size(); ++i) {
 				if (i > 0) md += ", ";
@@ -1533,6 +1698,18 @@ std::string nextpnr_timing_analyzer::generate_timing_markdown(bool reg_to_reg_on
 				}
 			}
 			md += "*\n";
+		}
+		if (probe_ran_ && !probe_router_.empty()) {
+			if (probe_fmax_mhz_ > 0.0) {
+				md += std::format("*Alternate router probe (`{}`, seed 1): **{:.2f} MHz** in {:.1f}s*\n",
+				                  probe_router_, probe_fmax_mhz_, probe_duration_sec_);
+			} else if (probe_aborted_) {
+				md += std::format("*Alternate router probe (`{}`, seed 1): aborted after {:.1f}s (>2× slower / congested)*\n",
+				                  probe_router_, probe_duration_sec_);
+			} else if (probe_failed_) {
+				md += std::format("*Alternate router probe (`{}`, seed 1): failed to route ({:.1f}s)*\n",
+				                  probe_router_, probe_duration_sec_);
+			}
 		}
 		md += "\n";
 	}
