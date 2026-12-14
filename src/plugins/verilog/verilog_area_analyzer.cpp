@@ -47,6 +47,7 @@ enum class cell_category {
 	carry,
 	mux,
 	bram,
+	lutram,
 	dsp,
 	other,
 	ignore // $scopeinfo, $buf, VCC, GND, etc.
@@ -77,9 +78,15 @@ cell_category classify_cell_type(std::string_view type) noexcept
 	    type.starts_with("MUX2_LUT")) {
 		return cell_category::mux;
 	}
-	if (type == "DP16KD" || type.starts_with("SB_RAM40") || type == "RAMB18E1" || type == "RAMB36E1" ||
-	    type == "TRELLIS_DPR16X4" || type == "TRELLIS_RAM16X2" ||
-	    type == "RAM32M" || type == "RAM64M" || type == "DPX9B" || type == "SP" || type == "SDP") {
+	// Distributed LUTRAM (must NOT count against hard Block RAM capacity!)
+	if (type == "TRELLIS_DPR16X4" || type == "TRELLIS_RAM16X2" ||
+	    type == "RAM32M" || type == "RAM64M" || type.starts_with("RAM32X1") ||
+	    type.starts_with("RAM64X1") || type.starts_with("RAM128X1")) {
+		return cell_category::lutram;
+	}
+	// Hard Block RAM primitives
+	if (type == "DP16KD" || type == "PDPW16KD" || type.starts_with("SB_RAM40") ||
+	    type == "RAMB18E1" || type == "RAMB36E1" || type == "DPX9B" || type == "SP" || type == "SDP") {
 		return cell_category::bram;
 	}
 	if (type == "MULT18X18D" || type == "SB_MAC16" || type == "DSP48E1" || type.starts_with("MULT")) {
@@ -423,20 +430,29 @@ bool verilog_area_analyzer::analyze_mapped_netlist(const nlohmann::json &netlist
 	out_report.module_name = target_mod;
 	const auto &mod = modules[target_mod];
 
-	// Build net_id -> top-level instance prefix map from `netnames` as a fallback for anonymous $abc$ LUTs
+	// Build net_id -> top-level instance prefix AND net_id -> src attribute maps from `netnames`.
+	// Yosys abc9 often drops `src` on mapped LUT4 cells while preserving it on the driven wire.
 	std::unordered_map<int, std::string> net_to_inst;
+	std::unordered_map<int, std::string> net_to_src;
 	if (mod.contains("netnames") && mod["netnames"].is_object()) {
 		for (const auto &[nname, nobj] : mod["netnames"].items()) {
 			if (!nobj.is_object() || !nobj.contains("bits") || !nobj["bits"].is_array()) {
 				continue;
 			}
 			std::string pref = extract_instance_prefix(nname);
-			if (pref.empty()) {
+			std::string nsrc;
+			if (nobj.contains("attributes") && nobj["attributes"].is_object() &&
+			    nobj["attributes"].contains("src") && nobj["attributes"]["src"].is_string()) {
+				nsrc = nobj["attributes"]["src"].get<std::string>();
+			}
+			if (pref.empty() && nsrc.empty()) {
 				continue;
 			}
 			for (const auto &b : nobj["bits"]) {
 				if (b.is_number_integer()) {
-					net_to_inst.try_emplace(b.get<int>(), pref);
+					int nid = b.get<int>();
+					if (!pref.empty()) net_to_inst.try_emplace(nid, pref);
+					if (!nsrc.empty()) net_to_src.try_emplace(nid, nsrc);
 				}
 			}
 		}
@@ -490,6 +506,7 @@ bool verilog_area_analyzer::analyze_mapped_netlist(const nlohmann::json &netlist
 				case cell_category::carry: ++s.carries; break;
 				case cell_category::mux: ++s.muxes; break;
 				case cell_category::bram: ++s.brams; break;
+				case cell_category::lutram: ++s.lutrams; break;
 				case cell_category::dsp: ++s.dsps; break;
 				case cell_category::other: ++s.other_cells; break;
 				case cell_category::ignore: break;
@@ -509,10 +526,23 @@ bool verilog_area_analyzer::analyze_mapped_netlist(const nlohmann::json &netlist
 				total_ctrl_sets.insert(cs);
 			}
 
-			// Per-line RTL attribution from cell `src` attribute
+			// Per-line RTL attribution: prefer cell `src`, fall back to driven output net's `src`
+			// (Yosys abc9 frequently drops `src` on LUT4 cells while keeping it on the driven wire).
+			std::string src_str;
 			if (cobj.contains("attributes") && cobj["attributes"].is_object() &&
 			    cobj["attributes"].contains("src") && cobj["attributes"]["src"].is_string()) {
-				auto locs = parse_src_locations(cobj["attributes"]["src"].get<std::string>(), project_root);
+				src_str = cobj["attributes"]["src"].get<std::string>();
+			}
+			if (src_str.empty() && cobj.contains("connections") && cobj["connections"].is_object()) {
+				const int out_net = get_pin_net_id(cobj["connections"], {"Z", "O", "Y", "Q", "S0", "S1", "COUT"});
+				if (out_net >= 0) {
+					if (auto sit = net_to_src.find(out_net); sit != net_to_src.end()) {
+						src_str = sit->second;
+					}
+				}
+			}
+			if (!src_str.empty()) {
+				auto locs = parse_src_locations(src_str, project_root);
 				if (!locs.empty()) {
 					const double weight = 1.0 / static_cast<double>(locs.size());
 					for (const auto &loc : locs) {
@@ -616,6 +646,52 @@ void verilog_area_analyzer::analyze_pre_abc_smells(const nlohmann::json &pre_abc
 	const auto &modules = pre_abc_json["modules"];
 	snippet_loader loader(project_root);
 
+	// Aggregate $pmux cells sharing the same (instance, file, line) so bit-slices of a single
+	// case/mux statement appear as one summed entry rather than 10 duplicate rows.
+	std::map<std::tuple<std::string, std::string, int>, pmux_area_smell> pmux_agg;
+	// Also estimate pre-ABC combinational LUT4 weights per file:line as a fallback when Yosys abc9
+	// strips `src` attributes from mapped LUT4 cells.
+	std::map<std::pair<std::string, int>, double> pre_abc_lut_est;
+
+	auto estimate_pre_abc_cell_luts = [&](std::string_view ctype, const nlohmann::json &params) -> double {
+		if (ctype == "$pmux") {
+			size_t w = parse_yosys_param_uint(params, "WIDTH", 0);
+			size_t s = parse_yosys_param_uint(params, "S_WIDTH", 0);
+			return static_cast<double>(w * ((s + 2) / 3));
+		}
+		if (ctype == "$mux") {
+			return static_cast<double>(parse_yosys_param_uint(params, "WIDTH", 1));
+		}
+		if (ctype == "$add" || ctype == "$sub") {
+			return static_cast<double>(parse_yosys_param_uint(params, "Y_WIDTH", 1));
+		}
+		if (ctype == "$eq" || ctype == "$ne" || ctype == "$eqx" || ctype == "$nex") {
+			size_t w = std::max(parse_yosys_param_uint(params, "A_WIDTH", 1),
+			                    parse_yosys_param_uint(params, "B_WIDTH", 1));
+			return static_cast<double>((w + 1) / 2);
+		}
+		if (ctype == "$lt" || ctype == "$le" || ctype == "$gt" || ctype == "$ge") {
+			size_t w = std::max(parse_yosys_param_uint(params, "A_WIDTH", 1),
+			                    parse_yosys_param_uint(params, "B_WIDTH", 1));
+			return static_cast<double>(w);
+		}
+		if (ctype == "$and" || ctype == "$or" || ctype == "$xor" || ctype == "$xnor") {
+			return 0.5 * static_cast<double>(parse_yosys_param_uint(params, "Y_WIDTH", 1));
+		}
+		if (ctype == "$shl" || ctype == "$shr" || ctype == "$sshl" || ctype == "$sshr" || ctype == "$shift" ||
+		    ctype == "$shiftx") {
+			size_t w = parse_yosys_param_uint(params, "Y_WIDTH", 1);
+			size_t sw = parse_yosys_param_uint(params, "B_WIDTH", 1);
+			return static_cast<double>(w * std::min<size_t>(sw, 6));
+		}
+		if (ctype == "$mul") {
+			size_t aw = parse_yosys_param_uint(params, "A_WIDTH", 1);
+			size_t bw = parse_yosys_param_uint(params, "B_WIDTH", 1);
+			return 0.5 * static_cast<double>(aw * bw);
+		}
+		return 0.0;
+	};
+
 	for (const auto &[mname, mobj] : modules.items()) {
 		if (!mobj.is_object() || !mobj.contains("cells") || !mobj["cells"].is_object()) {
 			continue;
@@ -670,22 +746,40 @@ void verilog_area_analyzer::analyze_pre_abc_smells(const nlohmann::json &pre_abc
 				}
 			}
 
-			// 1. Giant $pmux / crossbar mux trees (width * choices >= 128)
+			// Accumulate pre-ABC combinational LUT4 estimate per file:line
+			if (!src_file.empty() && src_line > 0) {
+				double est = estimate_pre_abc_cell_luts(ctype, params);
+				if (est > 0.0) {
+					pre_abc_lut_est[{src_file, src_line}] += est;
+				}
+			}
+
+			// 1. Giant $pmux / crossbar mux trees (width * choices >= 128), aggregated per (instance, file, line)
 			if (ctype == "$pmux") {
 				const size_t width = parse_yosys_param_uint(params, "WIDTH", 0);
 				const size_t choices = parse_yosys_param_uint(params, "S_WIDTH", 0);
-				if (width > 0 && choices >= 4 && width * choices >= 128) {
+				if (width > 0 && choices >= 4 && width * choices >= 64) {
 					const size_t est_luts = width * ((choices + 2) / 3);
-					io_report.pmux_smells.push_back(pmux_area_smell{
-					    .instance = inst,
-					    .cell_name = cname,
-					    .width = width,
-					    .choices = choices,
-					    .est_luts = est_luts,
-					    .file = src_file,
-					    .line = src_line,
-					    .snippet = loader.get_line(src_file, src_line),
-					});
+					auto key = std::make_tuple(inst, src_file, src_line);
+					auto it = pmux_agg.find(key);
+					if (it == pmux_agg.end()) {
+						pmux_agg.emplace(std::move(key), pmux_area_smell{
+						                                     .instance = inst,
+						                                     .cell_name = cname,
+						                                     .count = 1,
+						                                     .width = width,
+						                                     .choices = choices,
+						                                     .est_luts = est_luts,
+						                                     .file = src_file,
+						                                     .line = src_line,
+						                                     .snippet = loader.get_line(src_file, src_line),
+						                                 });
+					} else {
+						++it->second.count;
+						it->second.width += width;
+						it->second.choices = std::max(it->second.choices, choices);
+						it->second.est_luts += est_luts;
+					}
 				}
 			}
 
@@ -799,8 +893,15 @@ void verilog_area_analyzer::analyze_pre_abc_smells(const nlohmann::json &pre_abc
 		}
 	}
 
+	for (auto &[k, pm] : pmux_agg) {
+		if (pm.width * pm.choices >= 128) {
+			io_report.pmux_smells.push_back(std::move(pm));
+		}
+	}
+
 	std::sort(io_report.pmux_smells.begin(), io_report.pmux_smells.end(),
 	          [](const pmux_area_smell &a, const pmux_area_smell &b) {
+		          if (a.est_luts != b.est_luts) return a.est_luts > b.est_luts;
 		          const size_t wa = a.width * a.choices;
 		          const size_t wb = b.width * b.choices;
 		          if (wa != wb) return wa > wb;
@@ -812,6 +913,52 @@ void verilog_area_analyzer::analyze_pre_abc_smells(const nlohmann::json &pre_abc
 		          if (a.total_bits != b.total_bits) return a.total_bits > b.total_bits;
 		          return a.instance < b.instance;
 	          });
+
+	// If Yosys abc9 stripped `src` from almost all mapped LUT4 cells (< 5% of total LUTs attributed),
+	// merge pre-ABC RTLIL estimated LUT weights into Section 2 hotspots so combinational RTL lines
+	// rank accurately instead of showing ~LUTs = 0.
+	double mapped_lut_sum = 0.0;
+	for (const auto &hs : io_report.hotspots) {
+		mapped_lut_sum += hs.weighted_luts;
+	}
+	if (!pre_abc_lut_est.empty() &&
+	    (io_report.totals.luts == 0 || mapped_lut_sum < 0.05 * static_cast<double>(io_report.totals.luts))) {
+		io_report.hotspots_from_pre_abc = true;
+		std::map<std::pair<std::string, int>, rtl_line_area_hotspot> merged;
+		for (auto &hs : io_report.hotspots) {
+			merged[{hs.file, hs.line}] = std::move(hs);
+		}
+		for (const auto &[loc, est] : pre_abc_lut_est) {
+			auto &hs = merged[loc];
+			if (hs.file.empty()) {
+				hs.file = loc.first;
+				hs.line = loc.second;
+			}
+			hs.weighted_luts = std::max(hs.weighted_luts, est);
+		}
+		io_report.hotspots.clear();
+		io_report.hotspots.reserve(merged.size());
+		for (auto &[loc, hs] : merged) {
+			if (hs.weighted_luts >= 1.0 || hs.ffs > 0 || hs.carries > 0) {
+				io_report.hotspots.push_back(std::move(hs));
+			}
+		}
+		std::sort(io_report.hotspots.begin(), io_report.hotspots.end(),
+		          [](const rtl_line_area_hotspot &a, const rtl_line_area_hotspot &b) {
+			          if (std::abs(a.weighted_luts - b.weighted_luts) > 0.01) {
+				          return a.weighted_luts > b.weighted_luts;
+			          }
+			          if (a.ffs != b.ffs) return a.ffs > b.ffs;
+			          if (a.file != b.file) return a.file < b.file;
+			          return a.line < b.line;
+		          });
+		const size_t snip_limit = std::min<size_t>(io_report.hotspots.size(), 60);
+		for (size_t i = 0; i < snip_limit; ++i) {
+			if (io_report.hotspots[i].snippet.empty()) {
+				io_report.hotspots[i].snippet = loader.get_line(io_report.hotspots[i].file, io_report.hotspots[i].line);
+			}
+		}
+	}
 }
 
 bool verilog_area_analyzer::analyze_pre_abc_smells_file(std::string_view json_path,
@@ -910,7 +1057,8 @@ std::string render_report_markdown(const area_analysis_report &report,
                                    size_t max_instances,
                                    size_t max_lines,
                                    size_t max_smells,
-                                   std::string_view vfs_report_path)
+                                   std::string_view vfs_report_path,
+                                   std::string_view vfs_per_module_path)
 {
 	std::ostringstream md;
 	const auto &t = report.totals;
@@ -942,19 +1090,25 @@ std::string render_report_markdown(const area_analysis_report &report,
 	md << std::format("- **Carry**: `{}` | **Mux (PFUMX/L6MUX)**: `{}` | **BRAM**: `{}`",
 	                  t.carries, t.muxes, t.brams);
 	if (cap.brams > 0) md << std::format(" / {} ({})", cap.brams, format_pct(t.brams, cap.brams));
+	if (t.lutrams > 0) md << std::format(" | **LUTRAM**: `{}`", t.lutrams);
 	md << std::format(" | **DSP**: `{}`", t.dsps);
 	if (cap.dsps > 0) md << std::format(" / {} ({})", cap.dsps, format_pct(t.dsps, cap.dsps));
 	md << "\n\n";
 
 	// 1. Per-Instance Hierarchical Table (Post-Flatten)
+	const bool show_lutram = (t.lutrams > 0);
 	if (!report.instances.empty()) {
 		md << "### 1. Per-Instance Area Breakdown (Post-Flatten Net Cost)\n\n";
 		md << "| Instance | LUTs | Δ LUTs | % Total";
 		if (cap.luts > 0) md << " | % Dev";
-		md << " | FFs | Δ FFs | Carry | Mux | BRAM | DSP | LUT/FF | CtrlSets |\n";
+		md << " | FFs | Δ FFs | Carry | Mux | BRAM";
+		if (show_lutram) md << " | LUTRAM";
+		md << " | DSP | LUT/FF | CtrlSets |\n";
 		md << "|---|---:|---:|---:";
 		if (cap.luts > 0) md << "|---:";
-		md << "|---:|---:|---:|---:|---:|---:|---:|---:|\n";
+		md << "|---:|---:|---:|---:|---:";
+		if (show_lutram) md << "|---:";
+		md << "|---:|---:|---:|\n";
 
 		const size_t shown = std::min(report.instances.size(), max_instances);
 		for (size_t i = 0; i < shown; ++i) {
@@ -966,10 +1120,14 @@ std::string render_report_markdown(const area_analysis_report &report,
 			if (cap.luts > 0) {
 				md << std::format(" | {}", format_pct(inst.luts, cap.luts));
 			}
-			md << std::format(" | {} | {} | {} | {} | {} | {} | {:.1f} | {} |\n",
+			md << std::format(" | {} | {} | {} | {} | {}",
 			                  inst.ffs, format_delta_cell(inst.delta_ffs, inst.is_new),
-			                  inst.carries, inst.muxes, inst.brams, inst.dsps,
-			                  inst.lut_ff_ratio(), inst.control_sets);
+			                  inst.carries, inst.muxes, inst.brams);
+			if (show_lutram) {
+				md << std::format(" | {}", inst.lutrams);
+			}
+			md << std::format(" | {} | {:.1f} | {} |\n",
+			                  inst.dsps, inst.lut_ff_ratio(), inst.control_sets);
 		}
 		if (report.instances.size() > shown) {
 			md << std::format("\n*({} additional smaller instances omitted — see full report in `{}`)*\n",
@@ -980,8 +1138,13 @@ std::string render_report_markdown(const area_analysis_report &report,
 
 	// 2. Per-Line RTL Hotspots
 	if (!report.hotspots.empty()) {
-		md << "### 2. Heaviest RTL Lines (Mapped Cell Attribution)\n\n";
-		md << "| Location | ~LUTs | FFs | Carry | RTL Snippet |\n";
+		if (report.hotspots_from_pre_abc) {
+			md << "### 2. Heaviest RTL Lines (Pre-ABC Estimated LUT Weight + Mapped FFs/Carry)\n\n";
+			md << "| Location | ~LUTs (est.) | FFs | Carry | RTL Snippet |\n";
+		} else {
+			md << "### 2. Heaviest RTL Lines (Mapped Cell Attribution)\n\n";
+			md << "| Location | ~LUTs | FFs | Carry | RTL Snippet |\n";
+		}
 		md << "|---|---:|---:|---:|---|\n";
 		const size_t shown = std::min(report.hotspots.size(), max_lines);
 		for (size_t i = 0; i < shown; ++i) {
@@ -993,35 +1156,28 @@ std::string render_report_markdown(const area_analysis_report &report,
 		md << "\n";
 	}
 
-	// 3. Area Smells (Giant $pmux, Missed RAMs, High LUT/FF & Control-Set Fragmentation)
+	// 3. Area Smells — reserve dedicated slots per category so module-level control-set warnings
+	// never crowd out high-value $pmux crossbars or missed RAM inference hints.
+	const bool full_mode = (max_smells >= 20);
+	const size_t pmux_cap = full_mode ? max_smells : std::min<size_t>(max_smells, 4);
+	const size_t ram_cap = full_mode ? max_smells : std::min<size_t>(max_smells, 3);
+	const size_t mod_cap = full_mode ? max_smells : std::min<size_t>(max_smells, 3);
+
 	std::vector<std::string> smell_bullets;
 
-	// High LUT/FF ratio callouts (>= 8.0 with >= 500 LUTs)
-	for (const auto &inst : report.instances) {
-		if (inst.luts >= 500 && inst.ffs > 0 && inst.lut_ff_ratio() >= 8.0) {
-			smell_bullets.push_back(std::format(
-			    "**Mux/Crossbar-Heavy Module**: `{}` has **{:.1f} LUT/FF** ({} LUTs / {} FFs) — inspect wide muxes or decode crossbars.",
-			    inst.instance_name, inst.lut_ff_ratio(), inst.luts, inst.ffs));
-		}
-		if (inst.control_sets >= 16) {
-			smell_bullets.push_back(std::format(
-			    "**Control-Set Fragmentation**: `{}` has **{} unique `(clk, rst, ce)` control sets** — consolidating reset/enable signals improves slice packing.",
-			    inst.instance_name, inst.control_sets));
-		}
-	}
-
-	// Giant $pmux crossbars
-	for (size_t i = 0; i < std::min(report.pmux_smells.size(), max_smells); ++i) {
+	// 3a. Giant $pmux crossbars (highest priority)
+	for (size_t i = 0; i < std::min(report.pmux_smells.size(), pmux_cap); ++i) {
 		const auto &pm = report.pmux_smells[i];
 		std::string loc = pm.file.empty() ? "" : std::format(" at `{}:{}`", pm.file, pm.line);
 		std::string snip = pm.snippet.empty() ? "" : std::format(" — `{}`", pm.snippet);
+		std::string mult = pm.count > 1 ? std::format("{}× `$pmux`, ", pm.count) : "";
 		smell_bullets.push_back(std::format(
-		    "**Giant `$pmux` Crossbar**: `{}` ({}-bit × {}-way, ~{} LUTs){}{}",
-		    pm.instance, pm.width, pm.choices, pm.est_luts, loc, snip));
+		    "**Giant `$pmux` Crossbar**: `{}` ({}{}-bit × {}-way, ~{} est. LUTs){}{}",
+		    pm.instance, mult, pm.width, pm.choices, pm.est_luts, loc, snip));
 	}
 
-	// Missed RAM inference hints
-	for (size_t i = 0; i < std::min(report.ram_smells.size(), max_smells); ++i) {
+	// 3b. Missed RAM inference hints
+	for (size_t i = 0; i < std::min(report.ram_smells.size(), ram_cap); ++i) {
 		const auto &rm = report.ram_smells[i];
 		std::string loc = rm.file.empty() ? "" : std::format(" at `{}:{}`", rm.file, rm.line);
 		std::string dim = rm.depth > 1 ? std::format("{}×{} ({} bits)", rm.depth, rm.width, rm.total_bits)
@@ -1031,18 +1187,43 @@ std::string render_report_markdown(const area_analysis_report &report,
 		    rm.instance, rm.name, dim, loc, rm.reason));
 	}
 
+	// 3c. Module-level Mux/Crossbar-Heavy & Control-Set Fragmentation
+	size_t mod_added = 0;
+	for (const auto &inst : report.instances) {
+		if (mod_added >= mod_cap) break;
+		if (inst.luts >= 500 && inst.ffs > 0 && inst.lut_ff_ratio() >= 8.0) {
+			smell_bullets.push_back(std::format(
+			    "**Mux/Crossbar-Heavy Module**: `{}` has **{:.1f} LUT/FF** ({} LUTs / {} FFs) — inspect wide muxes or decode crossbars.",
+			    inst.instance_name, inst.lut_ff_ratio(), inst.luts, inst.ffs));
+			++mod_added;
+		}
+		if (mod_added >= mod_cap) break;
+		if (inst.control_sets >= 16) {
+			smell_bullets.push_back(std::format(
+			    "**Control-Set Fragmentation**: `{}` has **{} unique `(clk, rst, ce)` control sets** — consolidating reset/enable signals improves slice packing.",
+			    inst.instance_name, inst.control_sets));
+			++mod_added;
+		}
+	}
+
 	if (!smell_bullets.empty()) {
 		md << "### 3. Area Smell Detectors\n\n";
-		const size_t lim = std::min(smell_bullets.size(), max_smells * 2);
-		for (size_t i = 0; i < lim; ++i) {
-			md << "- " << smell_bullets[i] << "\n";
+		for (const auto &b : smell_bullets) {
+			md << "- " << b << "\n";
 		}
 		md << "\n";
 	}
 
 	if (!vfs_report_path.empty()) {
-		md << std::format("> [!TIP] Full hierarchical & per-line area report saved to `{}` (read with `fs_read_lines`).\n",
-		                  vfs_report_path);
+		if (!vfs_per_module_path.empty()) {
+			md << std::format(
+			    "> [!TIP] Full hierarchical & per-line area report saved to `{}` (and `{}`) — read with `fs_read_lines`.\n",
+			    vfs_report_path, vfs_per_module_path);
+		} else {
+			md << std::format(
+			    "> [!TIP] Full hierarchical & per-line area report saved to `{}` (read with `fs_read_lines`).\n",
+			    vfs_report_path);
+		}
 	}
 
 	return md.str();
@@ -1054,9 +1235,10 @@ std::string verilog_area_analyzer::format_summary_markdown(const area_analysis_r
                                                            size_t max_instances,
                                                            size_t max_lines,
                                                            size_t max_smells,
-                                                           std::string_view vfs_report_path)
+                                                           std::string_view vfs_report_path,
+                                                           std::string_view vfs_per_module_path)
 {
-	return render_report_markdown(report, max_instances, max_lines, max_smells, vfs_report_path);
+	return render_report_markdown(report, max_instances, max_lines, max_smells, vfs_report_path, vfs_per_module_path);
 }
 
 std::string verilog_area_analyzer::format_full_markdown(const area_analysis_report &report)
@@ -1065,7 +1247,8 @@ std::string verilog_area_analyzer::format_full_markdown(const area_analysis_repo
 	                              /*max_instances=*/report.instances.size(),
 	                              /*max_lines=*/50,
 	                              /*max_smells=*/25,
-	                              /*vfs_report_path=*/"");
+	                              /*vfs_report_path=*/"",
+	                              /*vfs_per_module_path=*/"");
 }
 
 } // namespace verilog

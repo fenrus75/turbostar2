@@ -405,7 +405,7 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 
 	// Write full report to system://verilog/area.md and per-module sidecar
 	const std::string full_md = verilog::verilog_area_analyzer::format_full_markdown(report);
-	std::string vfs_hint = "system://verilog/area.md";
+	std::string vfs_per_mod;
 	if (!proj_tmp.empty()) {
 		std::ofstream out(proj_tmp / "verilog_area.md", std::ios::trunc);
 		if (out.is_open()) {
@@ -416,7 +416,7 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 		verilog::verilog_design_vfs::write_sidecar(project_root, primary_src_file, "area.md", full_md);
 		std::string stem = verilog::verilog_design_vfs::relative_design_stem(project_root, primary_src_file);
 		if (!stem.empty()) {
-			vfs_hint = std::format("system://verilog/area.md` (and `system://verilog/design/{}.area.md", stem);
+			vfs_per_mod = std::format("system://verilog/design/{}.area.md", stem);
 		}
 	}
 
@@ -424,7 +424,7 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 	out_summary = std::format("Area info {}: {} LUTs, {} FFs",
 	                          report.module_name, report.totals.luts, report.totals.ffs);
 	return verilog::verilog_area_analyzer::format_summary_markdown(
-	    report, args_.top_instances, args_.top_lines, /*max_smells=*/5, vfs_hint);
+	    report, args_.top_instances, args_.top_lines, /*max_smells=*/5, "system://verilog/area.md", vfs_per_mod);
 }
 
 } // namespace tools

@@ -37,7 +37,8 @@ struct instance_area_stats {
 	size_t ffs{0};
 	size_t carries{0};
 	size_t muxes{0};
-	size_t brams{0};
+	size_t brams{0};   // True block RAMs (DP16KD, PDPW16KD, SB_RAM40, RAMB18/36, etc.)
+	size_t lutrams{0}; // Distributed LUTRAMs (TRELLIS_DPR16X4, TRELLIS_RAM16X2, RAM32M/64M)
 	size_t dsps{0};
 	size_t other_cells{0};
 	size_t control_sets{0}; // Unique (clk, rst, ce) tuples among FFs in this instance
@@ -72,7 +73,8 @@ struct rtl_line_area_hotspot {
 struct pmux_area_smell {
 	std::string instance;
 	std::string cell_name;
-	size_t width{0};
+	size_t count{1}; // Aggregated count of $pmux cells sharing the same (instance, file, line)
+	size_t width{0}; // Summed output width across aggregated $pmux cells
 	size_t choices{0};
 	size_t est_luts{0};
 	std::string file;
@@ -112,6 +114,7 @@ struct area_analysis_report {
 
 	bool has_previous{false};
 	bool ran_smell_pass{false};
+	bool hotspots_from_pre_abc{false}; // True when LUT4 cell/net src was stripped by abc9 and Section 2 uses pre-ABC RTLIL LUT estimates
 };
 
 /**
@@ -161,7 +164,8 @@ public:
 	                                                         size_t max_instances = 15,
 	                                                         size_t max_lines = 10,
 	                                                         size_t max_smells = 5,
-	                                                         std::string_view vfs_report_path = "system://verilog/area.md");
+	                                                         std::string_view vfs_report_path = "system://verilog/area.md",
+	                                                         std::string_view vfs_per_module_path = "");
 
 	// Format full Markdown report (all instances, up to 50 RTL lines, all detected smells) for VFS.
 	[[nodiscard]] static std::string format_full_markdown(const area_analysis_report &report);

@@ -1507,6 +1507,10 @@ void test_verilog_area_info(const fs::path &tmp_dir)
 	                    {"type", "DP16KD"},
 	                    {"connections", {}}
 	                }},
+	                {"u_fetch.dpr0", {
+	                    {"type", "TRELLIS_DPR16X4"},
+	                    {"connections", {}}
+	                }},
 	                {"top_mux0", {
 	                    {"type", "PFUMX"},
 	                    {"connections", {}}
@@ -1516,6 +1520,10 @@ void test_verilog_area_info(const fs::path &tmp_dir)
 	    }}
 	};
 
+	// Regression: anonymous LUT4 without cell src gets attributed via driven net's src in netnames
+	mapped_j["modules"]["top"]["netnames"]["u_alu.y"]["attributes"] = {{"src", src_file.string() + ":2.3-2.20"}};
+	mapped_j["modules"]["top"]["cells"]["$abc$2$anon_lut"].erase("attributes");
+
 	area_analysis_report rep;
 	rep.target = "ecp5";
 	rep.device = "85k";
@@ -1524,7 +1532,8 @@ void test_verilog_area_info(const fs::path &tmp_dir)
 	assert(verilog_area_analyzer::analyze_mapped_netlist(mapped_j, "top", area_dir.string(), rep, err));
 	assert(rep.totals.luts == 2);
 	assert(rep.totals.ffs == 2);
-	assert(rep.totals.brams == 1);
+	assert(rep.totals.brams == 1);   // Only DP16KD counts as BRAM, NOT TRELLIS_DPR16X4
+	assert(rep.totals.lutrams == 1); // TRELLIS_DPR16X4 counted separately as LUTRAM
 	assert(rep.totals.muxes == 1);
 	assert(rep.totals.control_sets == 2); // Two distinct LSR nets (2 vs 4)
 
@@ -1551,6 +1560,11 @@ void test_verilog_area_info(const fs::path &tmp_dir)
 	                    {"parameters", {{"WIDTH", 32}, {"S_WIDTH", 16}}},
 	                    {"attributes", {{"src", src_file.string() + ":2.3-2.20"}}}
 	                }},
+	                {"$procmux$100", {
+	                    {"type", "$pmux"},
+	                    {"parameters", {{"WIDTH", 32}, {"S_WIDTH", 16}}},
+	                    {"attributes", {{"src", src_file.string() + ":2.3-2.20"}}}
+	                }},
 	                {"$mem$rf", {
 	                    {"type", "$mem_v2"},
 	                    {"parameters", {{"MEMID", "\\regfile"}, {"WIDTH", 32}, {"SIZE", 64},
@@ -1568,9 +1582,11 @@ void test_verilog_area_info(const fs::path &tmp_dir)
 	};
 	verilog_area_analyzer::analyze_pre_abc_smells(pre_abc_j, "top", area_dir.string(), rep);
 	assert(rep.ran_smell_pass);
+	// Two $pmux cells at the same file:line should be aggregated into 1 entry with count == 2
 	assert(rep.pmux_smells.size() == 1);
 	assert(rep.pmux_smells[0].instance == "u_lsq");
-	assert(rep.pmux_smells[0].width == 32 && rep.pmux_smells[0].choices == 16);
+	assert(rep.pmux_smells[0].count == 2);
+	assert(rep.pmux_smells[0].width == 64 && rep.pmux_smells[0].choices == 16);
 	assert(rep.ram_smells.size() == 2);
 	assert(rep.ram_smells[0].total_bits == 2048);
 	assert(rep.ram_smells[0].reason.find("async read") != std::string::npos);
@@ -1591,13 +1607,38 @@ void test_verilog_area_info(const fs::path &tmp_dir)
 	assert(rep.totals.delta_luts.has_value() && *rep.totals.delta_luts == -1);
 	assert(rep.instances[0].delta_luts.has_value() && *rep.instances[0].delta_luts == -1);
 
-	std::string summary = verilog_area_analyzer::format_summary_markdown(rep);
+	std::string summary = verilog_area_analyzer::format_summary_markdown(
+	    rep, 15, 10, 5, "system://verilog/area.md", "system://verilog/design/top.area.md");
 	assert(summary.find("ECP5-85F") != std::string::npos);
+	assert(summary.find("LUTRAM") != std::string::npos);
 	assert(summary.find("u_alu") != std::string::npos);
 	assert(summary.find("-1") != std::string::npos);
+	assert(summary.find("2× `$pmux`") != std::string::npos);
 	assert(summary.find("Giant `$pmux` Crossbar") != std::string::npos);
 	assert(summary.find("Missed RAM Inference") != std::string::npos);
-	assert(summary.find("system://verilog/area.md") != std::string::npos);
+	assert(summary.find("(and `system://verilog/design/top.area.md`)") != std::string::npos);
+
+	// Regression: even with 12 noisy module-level control-set smells, reserved slots keep $pmux & Missed RAM visible
+	area_analysis_report crowded = rep;
+	for (int i = 0; i < 12; ++i) {
+		verilog::instance_area_stats noisy;
+		noisy.instance_name = std::format("u_noisy_{}", i);
+		noisy.luts = 1000;
+		noisy.ffs = 50;
+		noisy.control_sets = 24;
+		crowded.instances.push_back(noisy);
+	}
+	std::string crowded_md = verilog_area_analyzer::format_summary_markdown(crowded);
+	assert(crowded_md.find("Giant `$pmux` Crossbar") != std::string::npos);
+	assert(crowded_md.find("Missed RAM Inference") != std::string::npos);
+
+	// Regression: when abc9 strips all src from mapped LUT4s, pre-ABC fallback populates ~LUTs (est.)
+	area_analysis_report stripped;
+	stripped.module_name = "top";
+	stripped.totals.luts = 500;
+	verilog_area_analyzer::analyze_pre_abc_smells(pre_abc_j, "top", area_dir.string(), stripped);
+	assert(stripped.hotspots_from_pre_abc);
+	assert(!stripped.hotspots.empty() && stripped.hotspots[0].weighted_luts >= 100.0);
 
 	// 5. Validator security & purity checks
 	tools::verilog_area_info_validator area_val;
