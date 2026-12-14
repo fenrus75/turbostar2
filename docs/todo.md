@@ -20,10 +20,6 @@ remember to describe features in terms of the benefit to the user or the agent, 
 
 # short term fixes -- not in priority order, agents can add and remove items as they come up (do not delete this header line)
 
-- **Kill leaked `systemd-run` child processes on timeout / cancellation (`src/command_runner.cpp`)**:
-	- When `command_runner::execute()` times out or is cancelled, `kill(-pid, SIGKILL)` only kills the `systemd-run --user` client wrapper; the actual transient systemd service cgroup (`turbostar-project-<hash>-<rand>.service`, e.g. `nextpnr-ecp5` / `yosys` / `sby`) keeps running in `systemd --user` potentially for hours.
-	- Fix (2 layers): (1) store the generated `unit_name` on `command_runner` and run `systemctl --user kill --kill-who=all --signal=SIGKILL <unit_name>.service` (via `fork`/`execvp`) on cancel/timeout alongside `kill(-pid, SIGKILL)`; (2) pass `--property=RuntimeMaxSec=<timeout+5>s --property=KillMode=control-group --property=TimeoutStopSec=5s` to `systemd-run` when `timeout_seconds_ > 0` as a kernel-level safety net. Add a reproducer test in `tests/unit/test_command_runner.cpp` first.
-
 - Verilog / FPGA MCP ideas:
 	- Cocotb support: allow `verilog_simulate` to detect and run Python `cocotb` testbenches alongside SystemVerilog testbenches.
 	- Hardware-in-the-loop board bring-up & Xilinx support: bitstream assembly (`icepack`/`ecppack`/`fpga-as`), flashing via `openFPGALoader` (`program_device`), UART output capture (`capture_serial`), and optional `openXC7` (`nextpnr-xilinx`) target.
@@ -271,6 +267,8 @@ remember to describe features in terms of the benefit to the user or the agent, 
 
 
 # Done
+## 13-12-2026
+- Kill leaked `systemd-run` child processes on timeout / cancellation (`src/command_runner.{h,cpp}`): stored generated `last_unit_name_`, added `--collect -p KillMode=control-group -p TimeoutStopSec=5s` and `-p RuntimeMaxSec=<timeout+5>s` to `systemd-run --user`, and invoked `systemctl --user kill --kill-whom=all --signal=SIGKILL <unit>.service` via `fork`/`execvp` on cancel/timeout alongside `kill(-pid, SIGKILL)`. Verified with a leak reproducer test in `tests/unit/test_command_runner.cpp`. (Completed)
 ## 04-12-2026
 - Git-backed sequential equivalence checking (`verilog_formal` `mode="git_equiv"`, aliases `gitequiv`/`equiv`, optional `git_ref` defaulting to `HEAD`, CLI `turbostar-verilog formal git_equiv [--git-ref <ref>]`): extracts golden RTL from `<git_ref>` via `git archive` without touching the working tree, runs a pre-flight port-signature check, and proves cycle-for-cycle bit-exact equivalence via flattened Yosys miter + SymbiYosys `prove` (basecase + k-induction) with zero `*_props.sv` required, saving counterexample VCDs on divergence. (Completed)
 - Optional style & alternative linter support in `verilog_compile` (`style=true`, `verible-verilog-lint`, `svlint`, and `iverilog -tnull` fallback): added `style` boolean option to `verilog_compile` gated behind a clean Stage 1 syntax/semantic lint (`verilator --lint-only`, falling back to `iverilog -g2012 -tnull` if Verilator is absent) so syntax errors never trigger cascading style noise; honors `.rules.verible_lint` and `.svlint.toml` when present and caps inline findings with full logs persisted to `synthesis.log`. (Completed)

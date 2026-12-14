@@ -202,6 +202,31 @@ int main()
 		assert(duration < 5); // Should have timed out in ~1s instead of waiting 10s
 	}
 
+	// Test 6: Sandboxed timeout/cancel MUST kill the transient systemd-run cgroup (no leaked child processes)
+	{
+		test_command_runner runner;
+		runner.set_project_dir(fs::current_path().string());
+		runner.set_timeout(1);
+		std::string built = runner.test_build_command("echo hi");
+		if (built.find("systemd-run") != std::string::npos) {
+			assert_contains(built, "--collect");
+			assert_contains(built, "KillMode=control-group");
+			assert_contains(built, "RuntimeMaxSec=");
+
+			const std::string marker = "turbostar_leak_probe_" + std::to_string(static_cast<long>(getpid()));
+			std::string cmd = "python3 -c 'import time,sys; time.sleep(30)' " + marker;
+			runner.execute(cmd);
+			assert(runner.has_timed_out());
+
+			std::this_thread::sleep_for(std::chrono::milliseconds(200));
+			// Use bracketed first char so `pgrep -f` does not match its own `/bin/sh -c` command line
+			std::string check_cmd = "pgrep -f '[t]" + marker.substr(1) + "' >/dev/null 2>&1";
+			int pgrep_rc = system(check_cmd.c_str());
+			// pgrep exits 1 when no matching process exists (0 means a leaked child is still alive!)
+			assert(pgrep_rc != 0);
+		}
+	}
+
 	std::cout << "test_command_runner passed!\n";
 	return 0;
 }

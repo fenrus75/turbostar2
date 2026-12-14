@@ -134,6 +134,7 @@ private:
     std::string perf_dir_;
     std::string run_id_{"editor"};
     std::string last_crashdumps_report_;
+    mutable std::string last_unit_name_; // Transient systemd-run unit name for cgroup kill on cancel/timeout
 };
 
 class sync_command_runner : public command_runner {

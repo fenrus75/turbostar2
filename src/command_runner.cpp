@@ -258,6 +258,7 @@ std::string command_runner::inject_unsandboxed_environment(const std::string &ra
 
 std::string command_runner::build_command(const std::string &raw_command) const
 {
+	last_unit_name_.clear();
 	if (bypass_sandbox_ && !config_manager::get_instance().is_paranoid_mode()) {
 		return inject_unsandboxed_environment(raw_command);
 	}
@@ -280,6 +281,7 @@ std::string command_runner::build_command(const std::string &raw_command) const
 	auto now = std::chrono::steady_clock::now().time_since_epoch().count();
 	std::string random_suffix = std::to_string(now) + "-" + std::to_string(unit_counter++);
 	std::string unit_name = "turbostar-project-" + project_hash_ + "-" + random_suffix;
+	last_unit_name_ = unit_name;
 
 	std::string cmd = "systemd-run --user ";
 	if (use_pty_) {
@@ -287,8 +289,14 @@ std::string command_runner::build_command(const std::string &raw_command) const
 	} else {
 		cmd += "--pipe ";
 	}
-	cmd += "--wait --quiet ";
+	cmd += "--wait --quiet --collect ";
 	cmd += "--unit=" + fs_utils::escape_shell_arg(unit_name) + " ";
+	cmd += "-p KillMode=control-group -p TimeoutStopSec=5s ";
+	if (timeout_seconds_ > 0) {
+		// Kernel-level safety net: even if TurboStar itself exits abruptly, systemd will terminate
+		// the entire transient cgroup shortly after the configured timeout.
+		cmd += std::format("-p RuntimeMaxSec={}s ", timeout_seconds_ + 5);
+	}
 	// The kernel-hardening pair (ProtectKernelTunables + ProtectKernelModules) is a runtime
 	// capability: on some hosts (e.g. Ubuntu) it can fail with a security violation (218) when
 	// combined with the full hardening set. Gate it on a one-time runtime probe (which itself
@@ -593,7 +601,30 @@ int command_runner::execute(const std::string &command)
 	}
 
 	if (canceled) {
-		// Kill child process group using negative pid
+		// When running under systemd-run --user, the actual workload runs inside a transient
+		// systemd service cgroup outside `pid`'s process group. Kill the entire cgroup first so
+		// long-running EDA tools (nextpnr, yosys, sby) do not leak as orphans after cancel/timeout.
+		if (!last_unit_name_.empty()) {
+			const std::string service_unit = last_unit_name_ + ".service";
+			pid_t kpid = fork();
+			if (kpid == 0) {
+				int devnull = open("/dev/null", O_WRONLY);
+				if (devnull >= 0) {
+					dup2(devnull, STDOUT_FILENO);
+					dup2(devnull, STDERR_FILENO);
+					close(devnull);
+				}
+				const char *argv[] = {
+				    "systemctl", "--user", "kill", "--kill-whom=all", "--signal=SIGKILL",
+				    service_unit.c_str(), nullptr};
+				execvp("systemctl", const_cast<char *const *>(argv));
+				_exit(127);
+			} else if (kpid > 0) {
+				int kstatus = 0;
+				waitpid(kpid, &kstatus, 0);
+			}
+		}
+		// Kill local child process group using negative pid
 		kill(-pid, SIGKILL);
 	}
 
