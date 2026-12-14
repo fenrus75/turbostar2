@@ -601,7 +601,7 @@ bool yosys_ooc_synthesizer::synthesize(const yosys_ooc_options &opts, yosys_ooc_
 					    .run_check = false,
 					});
 					const std::string sub_script = std::format(
-					    "read_rtlil {}; {}; select -module {}; write_rtlil -selected {}",
+					    "read_rtlil {}; {}; select -module {}; setattr -mod -unset top; write_rtlil -selected {}",
 					    quoted_elab_il, sub_synth, job.mod_name, q_out);
 					const std::string sub_cmd = std::format(
 					    "{} -q -p {}",
@@ -726,11 +726,12 @@ bool yosys_ooc_synthesizer::synthesize(const yosys_ooc_options &opts, yosys_ooc_
 	});
 
 	const std::string link_script = std::format(
-	    "read_rtlil {}; {}{}; {}flatten; opt_clean; {}write_json {}",
+	    "read_rtlil {}; {}{}; {}hierarchy -top {}; flatten; opt_clean; {}write_json {}",
 	    quoted_elab_il,
 	    bb_cmds,
 	    top_synth,
 	    rd_cmds,
+	    opts.top_module,
 	    opts.run_check ? "check; stat; " : "",
 	    quoted_out_json);
 
