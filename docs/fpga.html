@@ -138,6 +138,12 @@
               <td>RTL fanout-weighted culprit ranking (<code>Hot Bits</code>) + post-synth hot-line attribution</td>
               <td>Comb-vs-FF breakdown catches fake &ldquo;RTL wins&rdquo; that actually increase gate switching</td>
             </tr>
+            <tr>
+              <td><strong><a href="#area-optimization">FPGA Area</a></strong></td>
+              <td>Post-flatten LUTs, FFs, BRAM, LUTRAM, DSP, % of target FPGA &amp; &Delta; vs. previous run</td>
+              <td>Per-instance net cost table, heaviest <code>file:line</code> RTL hotspots, <code>$pmux</code> &amp; missed-RAM smells</td>
+              <td>Parallel OOC caching + automatic &Delta; tracking turn multi-hour area refactors into tight sub-minute loops</td>
+            </tr>
           </tbody>
         </table>
       </div>
@@ -425,8 +431,48 @@ Max Internal Reg -&gt; Reg Depth: 25
       </div>
     </section>
 
+    <!-- Feature 5c: Deep FPGA Area Analysis & Parallel OOC Synthesis -->
+    <section class="detail-split" id="area-optimization">
+      <div class="detail-info">
+        <h2 class="detail-subtitle">Deep FPGA Area Analysis &amp; Parallel OOC Synthesis</h2>
+        <p class="detail-text">
+          Shrinking a complex CPU to fit a target FPGA requires knowing the <em>true post-flatten net cost</em> of every submodule, not just a single chip-wide cell count. <code>verilog_area_info</code> (and <code>turbostar-verilog area</code>) combines parallel cached Out-of-Context (OOC) synthesis with post-flatten cell attribution, automatic &Delta; tracking, per-line RTL hotspots, and targeted area-smell detectors.
+        </p>
+        <p class="detail-text">
+          <strong>Measure:</strong> Post-flatten LUTs, FFs, Carry, Mux, hard BRAM vs. distributed LUTRAM, DSPs, % of target FPGA capacity, and automatic &Delta; LUTs/&Delta; FFs vs. previous run. <strong>Breadcrumbs:</strong> Per-instance net breakdown, heaviest <code>file.sv:line</code> RTL snippets, aggregated giant <code>$pmux</code> crossbars, missed BRAM inference hints, and <code>(clk, rst, ce)</code> control-set fragmentation.
+        </p>
+        <ul class="detail-list">
+          <li><strong>Parallel Cached OOC Synthesis (<code>no_flatten=true</code>):</strong> Elaborates all <code>#(...)</code> parameter specializations via <code>read_slang --keep-hierarchy</code>, synthesizes submodules in parallel across CPU cores with persistent content-addressed caching, and links + flattens cleanly&mdash;cutting large ECP5 CPU synthesis from hours to under a minute on cold cache and seconds on warm cache.</li>
+          <li><strong>True Post-Flatten Net Cost &amp; Automatic &Delta;:</strong> Attributes post-<code>opt_clean</code> cells back to hierarchical instances (<code>u_alu</code>, <code>u_regfile</code>, <code>u_fetch</code>, &hellip;), separates distributed <code>LUTRAM</code> (<code>TRELLIS_DPR16X4</code>) from hard <code>BRAM</code> (<code>DP16KD</code>), and automatically tracks &Delta; LUTs and &Delta; FFs across iterations.</li>
+          <li><strong>RTL Hotspots &amp; Area Smells (<code>system://verilog/area.md</code>):</strong> Surfaces the heaviest combinational/sequential RTL lines with inline snippets, rolls multi-slice <code>$pmux</code> crossbars into single summed callouts, and flags &ge;256-bit FF arrays that missed BRAM inference (sync reset, async read, &gt;2 read ports).</li>
+        </ul>
+      </div>
+      <div class="detail-visual">
+        <pre><code><span class="comment"># Tool call: verilog_area_info(module="cpu")   # or: turbostar-verilog area -m cpu</span>
+<span class="keyword">## FPGA Area Analysis: `cpu`</span> (ice40 / iCE40-8K)
+- <span class="keyword">LUTs</span>: <span class="literal">3590 / 7680 (46.7%)</span> | <span class="keyword">FFs</span>: 788 / 7680 (10.3%) | <span class="keyword">LUT/FF</span>: `4.6` | <span class="keyword">Control Sets</span>: `73`
+- <span class="keyword">Carry</span>: `323` | <span class="keyword">BRAM</span>: `0 / 32 (0.0%)` | <span class="keyword">DSP</span>: `0`
+
+| Instance    | LUTs | % Total | % Dev | FFs | Carry | LUT/FF | CtrlSets |
+| :---        | ---: | ---:    | ---:  | --: | ---:  | ---:   | ---:     |
+| `u_alu`     | <span class="literal">1135</span> | 31.6%   | 14.8% | 158 | 99    | 7.2    | 28       |
+| `u_regfile` | 686  | 19.1%   | 8.9%  | 256 | 85    | 2.7    | 18       |
+| `u_fetch`   | 619  | 17.2%   | 8.1%  | 113 | 52    | 5.5    | 14       |
+| `u_decode`  | 422  | 11.8%   | 5.5%  | 125 | 0     | 3.4    | 1        |
+| `u_agi`     | 283  | 7.9%    | 3.7%  | 44  | 32    | 6.4    | 1        |
+| `u_lsu`     | 271  | 7.5%    | 3.5%  | 32  | 25    | <span class="type">8.5</span>    | 3        |
+
+<span class="keyword">### Area Smell Detectors</span>
+- <span class="type">Giant `$pmux` Crossbar</span>: `u_alu` (16-bit x 13-way, ~80 est. LUTs) at `src/alu_mod.sv:426`
+- <span class="type">Giant `$pmux` Crossbar</span>: `u_alu.u_div` (2x `$pmux`, 32-bit x 6-way) at `src/div_mod.sv:291`
+- <span class="type">Control-Set Fragmentation</span>: `u_alu` has 28 unique `(clk, rst, ce)` control sets
+
+<span class="comment"># Full report: fs_read_lines(path="system://verilog/area.md")</span></code></pre>
+      </div>
+    </section>
+
     <!-- Feature 6: Standalone Unified Human CLI (turbostar-verilog) -->
-    <section class="detail-split" id="standalone-cli">
+    <section class="detail-split reverse" id="standalone-cli">
       <div class="detail-info">
         <h2 class="detail-subtitle">Standalone Unified CLI for Human Engineers</h2>
         <p class="detail-text">
@@ -594,6 +640,7 @@ Max Internal Reg -&gt; Reg Depth: 25
           <p class="card-desc">Instant combinational LUT cone analysis and module resource tracking.</p>
           <ul class="detail-list" style="margin-bottom: 1rem;">
             <li><code>verilog_logic_depth</code>: Per-module critical path hop traces, sink grouping, carry chain analysis, and LUT/FF area summaries.</li>
+            <li><code>verilog_area_info</code>: Post-flatten per-instance area breakdown (LUTs, FFs, BRAM, LUTRAM, DSP, device %, &Delta; vs. previous run), per-line RTL hotspots, and <code>$pmux</code> / missed-RAM smell detectors.</li>
             <li><code>verilog_update_timing</code>: Batch updater writing aligned <code>// [timing: ...]</code> port annotations directly in <code>.sv</code> module interfaces.</li>
           </ul>
         </article>
@@ -605,7 +652,7 @@ Max Internal Reg -&gt; Reg Depth: 25
           <p class="card-desc">Post-routing timing closure with physical chip coordinates and routing delay breakdowns.</p>
           <ul class="detail-list" style="margin-bottom: 1rem;">
             <li><code>verilog_pnr_timing</code>: Full Yosys + <code>nextpnr</code> physical timing analysis reporting Fmax, slack, logic vs. wire delay, fanout, and tile span.</li>
-            <li><code>turbostar-verilog</code>: Unified standalone CLI for project config (<code>config</code>), logic depth, physical PnR (<code>--pnr</code>), batch in-place port annotations (<code>-u</code>), compile/sim, and <code>vcd-*</code> waveform tools with UTF-8 framed terminal tables.</li>
+            <li><code>turbostar-verilog</code>: Unified standalone CLI for project config (<code>config</code>), logic depth, physical PnR (<code>--pnr</code>), deep area analysis (<code>area</code>), batch in-place port annotations (<code>-u</code>), compile/sim, and <code>vcd-*</code> waveform tools with UTF-8 framed terminal tables.</li>
           </ul>
           <a href="turbostar-verilog.html" class="card-link" id="link-card-cli-guide">Getting Started Guide &rarr;</a>
         </article>
@@ -616,17 +663,17 @@ Max Internal Reg -&gt; Reg Depth: 25
     <section class="features-section" id="verilog-mcp">
       <div class="section-header">
         <h2 class="section-title">Standalone FPGA MCP Server (<code>turbostar-verilog mcp</code>)</h2>
-        <p>Drop all 16 Verilog, Formal &amp; VCD tools straight into Antigravity, Claude Code, Gemini CLI, or Cursor&mdash;single lightweight binary, zero editor overhead.</p>
+        <p>Drop all 17 Verilog, Formal, Area &amp; VCD tools straight into Antigravity, Claude Code, Gemini CLI, or Cursor&mdash;single lightweight binary, zero editor overhead.</p>
       </div>
 
       <div class="detail-split">
         <div class="detail-info">
           <h3 class="detail-subtitle">Built for External AI Agents</h3>
           <p class="detail-text">
-            Already using an external AI coding agent and just want Turbostar&rsquo;s hardware engineering engine? Run <code>turbostar-verilog mcp</code> as a dedicated stdio JSON-RPC 2.0 MCP server. All 16 Verilog/VCD tools are statically linked and active immediately&mdash;no <code>activate_tool_family</code> step and no <code>.so</code> plugins required.
+            Already using an external AI coding agent and just want Turbostar&rsquo;s hardware engineering engine? Run <code>turbostar-verilog mcp</code> as a dedicated stdio JSON-RPC 2.0 MCP server. All 17 Verilog/VCD tools are statically linked and active immediately&mdash;no <code>activate_tool_family</code> step and no <code>.so</code> plugins required.
           </p>
           <ul class="detail-list">
-            <li><strong>Focused 21-Tool Surface:</strong> Exposes all 16 Verilog, Formal, Timing &amp; VCD tools plus 5 minimal companion tools (<code>manage_task</code>, <code>fs_read_lines</code>, <code>fs_batch_read</code>, <code>fs_list_dir</code>, <code>fs_grep_files</code>) so it never clutters or conflicts with your host agent&rsquo;s native file/git/shell tools.</li>
+            <li><strong>Focused 23-Tool Surface:</strong> Exposes all 17 Verilog, Formal, Timing, Area &amp; VCD tools plus 6 minimal companion tools (<code>manage_task</code>, <code>fs_read_lines</code>, <code>fs_batch_read</code>, <code>fs_list_dir</code>, <code>fs_grep_files</code>, <code>fs_replace_lines</code>) so it never clutters or conflicts with your host agent&rsquo;s native git/shell tools.</li>
             <li><strong>Zero-Friction Onboarding:</strong> Automatically delivers the Verilog/FPGA workflow guide in MCP <code>initialize.instructions</code> and serves <code>system://</code> guides, formal property templates, and <code>system://tasks/index.md</code> over MCP Resources (<code>resources/list</code> &amp; <code>resources/read</code>).</li>
             <li><strong>Parallel Async Execution:</strong> Long simulations, formal proofs, and multi-seed PnR runs auto-background cleanly (or launch immediately with <code>wait_sec=0</code>) and can be tracked or awaited with <code>manage_task(action=&quot;wait_any&quot;)</code>.</li>
             <li><strong>Host-Aware Schemas &amp; Lean Footprint:</strong> Auto-detects <code>antigravity</code> (<code>PascalCase</code>), <code>copilot</code> (<code>camelCase</code>), or <code>turbostar</code> (<code>snake_case</code>) parameter naming from <code>clientInfo</code> (or <code>--identity</code>), with zero networking, TLS, SQLite, or YAML runtime dependencies.</li>
