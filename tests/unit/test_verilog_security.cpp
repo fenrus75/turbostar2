@@ -1634,18 +1634,28 @@ void test_verilog_area_info(const fs::path &tmp_dir)
 
 	// Regression: when abc9 strips all src from mapped LUT4s, pre-ABC fallback populates ~LUTs (est.)
 	// AND normalizes per-instance weights to actual mapped LUT4 totals (never wildly inflated).
+	// Also: $mul cells in an instance with hard DSPs (MULT18X18D) contribute 0 est. LUTs.
+	nlohmann::json pre_abc_dsp_j = pre_abc_j;
+	pre_abc_dsp_j["modules"]["lsq_8$top.u_lsq"]["cells"]["$mul$dsp0"] = {
+	    {"type", "$mul"},
+	    {"parameters", {{"A_WIDTH", 18}, {"B_WIDTH", 18}}},
+	    {"attributes", {{"src", src_file.string() + ":1.1-1.10"}}}
+	};
 	area_analysis_report stripped;
 	stripped.module_name = "top";
 	stripped.totals.luts = 500;
+	stripped.totals.dsps = 1;
 	verilog::instance_area_stats lsq_inst;
 	lsq_inst.instance_name = "u_lsq";
 	lsq_inst.luts = 500;
+	lsq_inst.dsps = 1;
 	stripped.instances.push_back(lsq_inst);
-	verilog_area_analyzer::analyze_pre_abc_smells(pre_abc_j, "top", area_dir.string(), stripped);
+	verilog_area_analyzer::analyze_pre_abc_smells(pre_abc_dsp_j, "top", area_dir.string(), stripped);
 	assert(stripped.hotspots_from_pre_abc);
 	assert(!stripped.hotspots.empty());
 	double norm_sum = 0.0;
 	for (const auto &h : stripped.hotspots) {
+		assert(h.line != 1); // $mul on line 1 mapped to hard DSP, must not appear as LUT hotspot
 		norm_sum += h.weighted_luts;
 	}
 	assert(norm_sum > 499.0 && norm_sum < 501.0);

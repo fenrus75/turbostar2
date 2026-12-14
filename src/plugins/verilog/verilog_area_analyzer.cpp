@@ -654,7 +654,15 @@ void verilog_area_analyzer::analyze_pre_abc_smells(const nlohmann::json &pre_abc
 	// actual post-flatten mapped LUT4 totals so estimates never inflate past real hardware area.
 	std::map<std::string, std::map<std::pair<std::string, int>, double>> inst_pre_abc_lut_est;
 
-	auto estimate_pre_abc_cell_luts = [&](std::string_view ctype, const nlohmann::json &params) -> double {
+	// Track which instances (and whether the design overall) mapped hard DSP blocks so `$mul`
+	// cells that map to MULT18X18D/DSP48E1/SB_MAC16 do not get falsely billed as LUT4s.
+	std::unordered_map<std::string, size_t> mapped_inst_dsps;
+	for (const auto &inst : io_report.instances) {
+		mapped_inst_dsps[inst.instance_name] = inst.dsps;
+	}
+
+	auto estimate_pre_abc_cell_luts = [&](std::string_view ctype, const nlohmann::json &params,
+	                                      const std::string &inst) -> double {
 		if (ctype == "$pmux") {
 			size_t w = parse_yosys_param_uint(params, "WIDTH", 0);
 			size_t s = parse_yosys_param_uint(params, "S_WIDTH", 0);
@@ -686,6 +694,11 @@ void verilog_area_analyzer::analyze_pre_abc_smells(const nlohmann::json &pre_abc
 			return static_cast<double>(w * std::min<size_t>(sw, 6));
 		}
 		if (ctype == "$mul") {
+			auto dit = mapped_inst_dsps.find(inst);
+			const bool has_hard_dsp = (dit != mapped_inst_dsps.end()) ? (dit->second > 0) : (io_report.totals.dsps > 0);
+			if (has_hard_dsp) {
+				return 0.0;
+			}
 			size_t aw = parse_yosys_param_uint(params, "A_WIDTH", 1);
 			size_t bw = parse_yosys_param_uint(params, "B_WIDTH", 1);
 			return 0.5 * static_cast<double>(aw * bw);
@@ -749,7 +762,7 @@ void verilog_area_analyzer::analyze_pre_abc_smells(const nlohmann::json &pre_abc
 
 			// Accumulate pre-ABC combinational LUT4 estimate per (instance, file, line)
 			if (!src_file.empty() && src_line > 0) {
-				double est = estimate_pre_abc_cell_luts(ctype, params);
+				double est = estimate_pre_abc_cell_luts(ctype, params, inst);
 				if (est > 0.0) {
 					inst_pre_abc_lut_est[inst][{src_file, src_line}] += est;
 				}
