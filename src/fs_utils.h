@@ -79,7 +79,8 @@ std::string get_compile_command_for_file(std::string_view filepath, std::string_
  * It also parses the output lines using gcc_log_parser and populates build_error_manager.
  */
 std::string execute_command_sync(std::string_view cmd, int timeout_seconds = 600,
-                                 std::function<bool()> is_cancelled = nullptr);
+                                 std::function<bool()> is_cancelled = nullptr,
+                                 std::function<void(std::string_view)> on_line = nullptr);
 
 /**
  * @brief Returns the global Turbostar cache directory (~/.cache/turbostar).

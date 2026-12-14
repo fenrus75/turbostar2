@@ -7,6 +7,7 @@
 #include "mapped_file.h"
 
 #include <atomic>
+#include <ctre.hpp>
 #include <filesystem>
 #include <fstream>
 #include <format>
@@ -930,6 +931,43 @@ std::vector<timing_endpoint_summary> nextpnr_timing_analyzer::get_top_endpoint_t
 	return result;
 }
 
+std::string nextpnr_timing_analyzer::parse_nextpnr_progress_line(std::string_view line)
+{
+	if (line.empty()) {
+		return "";
+	}
+	// HeAP analytical placer: "Info:     at iteration #15, type ALL: wirelen solved = ..., legal = 21765; time = 0.07s"
+	if (auto m = ctre::search<R"(at iteration #([0-9]+),\s*type\s+[^:]+:.*?legal\s*=\s*([0-9]+))">(line)) {
+		return std::format("HeAP iter {} (wirelen {})", m.get<1>().to_view(), m.get<2>().to_view());
+	}
+	if (auto m = ctre::search<R"(at iteration #([0-9]+),\s*type\s+)">(line)) {
+		return std::format("HeAP iter {}", m.get<1>().to_view());
+	}
+	// SA placement refinement: "Info:   at iteration #20: temp = 0.000000, timing cost = 508, wirelen = 17714"
+	if (auto m = ctre::search<R"(at iteration #([0-9]+):\s*temp\s*=.*?wirelen\s*=\s*([0-9]+))">(line)) {
+		return std::format("SA iter {} (wirelen {})", m.get<1>().to_view(), m.get<2>().to_view());
+	}
+	// Router2 congestion/convergence: "Info:   Iteration 42: 310/12400 failed nets" / "310 overused wires"
+	if (auto m = ctre::search<R"([Ii]teration\s+#?([0-9]+)\b.*?([0-9]+)(?:/[0-9]+)?\s+(failed\s+nets|overused\s+wires|overused\s+pips|overused\s+nodes|overused|nets\s+failed))">(line)) {
+		return std::format("Router2 iter {}, {} {}", m.get<1>().to_view(), m.get<2>().to_view(), m.get<3>().to_view());
+	}
+	// Router1 arc progress: "Info:   12000/14485 routed" or "Info: Routing 14485 arcs."
+	if (auto m = ctre::search<R"(Info:\s+([0-9]+)/([0-9]+)\s+routed)">(line)) {
+		return std::format("Routing {}/{}", m.get<1>().to_view(), m.get<2>().to_view());
+	}
+	if (auto m = ctre::search<R"(Routing\s+([0-9]+)\s+arcs)">(line)) {
+		return std::format("Routing {} arcs", m.get<1>().to_view());
+	}
+	// Post-placement / post-route frequency estimate
+	if (auto m = ctre::search<R"(Max frequency for clock '[^']+':\s*([0-9.]+)\s*MHz)">(line)) {
+		return std::format("est. Fmax {} MHz", m.get<1>().to_view());
+	}
+	if (line.find("Packing constants") != std::string_view::npos) {
+		return "Packing";
+	}
+	return "";
+}
+
 bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg, std::span<const std::string> sources,
                                                    std::string &out_error, int timeout_sec,
                                                    std::function<bool()> is_cancelled, int requested_seeds,
@@ -1235,6 +1273,7 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 	int64_t planned_total_seeds = 1;
 	double best_fmax_so_far = 0.0;
 	int best_seed_so_far = 0;
+	auto last_live_emit = std::chrono::steady_clock::now() - std::chrono::seconds(1);
 
 	auto run_one_seed = [&](int seed) -> seed_exec_result {
 		seed_exec_result r;
@@ -1255,9 +1294,39 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 		std::string seed_cmd = std::format("{} {}{} --seed {} --report {}",
 		                                   escaped_pnr_tool, pnr_args, per_seed_out_flag, seed,
 		                                   fs_utils::escape_shell_arg(r.timing_path.string()));
+		std::function<void(std::string_view)> line_cb;
+		if (on_progress) {
+			line_cb = [&](std::string_view line) {
+				std::string status = parse_nextpnr_progress_line(line);
+				if (status.empty()) {
+					return;
+				}
+				int64_t done_now = 0;
+				int64_t total_now = 0;
+				double best_now = 0.0;
+				int best_seed_now = 0;
+				{
+					std::lock_guard<std::mutex> lock(progress_mu);
+					auto now = std::chrono::steady_clock::now();
+					if (now - last_live_emit < std::chrono::milliseconds(250)) {
+						return;
+					}
+					last_live_emit = now;
+					done_now = completed_seeds;
+					total_now = planned_total_seeds;
+					best_now = best_fmax_so_far;
+					best_seed_now = best_seed_so_far;
+				}
+				std::string stage = (best_now > 0.0)
+				                        ? std::format("PnR best {:.2f} MHz (seed {}) | seed {}: {}",
+				                                      best_now, best_seed_now, seed, status)
+				                        : std::format("PnR seed {}: {}", seed, status);
+				on_progress(done_now, total_now, stage);
+			};
+		}
 		{
 			verilog_sim_build_cache::scoped_eda_permit permit(verilog_sim_build_cache::get_instance());
-			r.raw_output = fs_utils::execute_command_sync(seed_cmd, timeout_sec, is_cancelled);
+			r.raw_output = fs_utils::execute_command_sync(seed_cmd, timeout_sec, is_cancelled, std::move(line_cb));
 		}
 		r.timing_exists = fs::exists(r.timing_path, lec);
 		if (r.timing_exists) {

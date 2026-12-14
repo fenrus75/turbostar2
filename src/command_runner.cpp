@@ -698,6 +698,7 @@ class sync_compile_runner : public command_runner
 	gcc_log_parser parser;
 	int output_line_num;
 	std::function<bool()> is_cancelled;
+	std::function<void(std::string_view)> on_line_cb;
 
       protected:
 	bool should_continue() const override
@@ -724,6 +725,9 @@ class sync_compile_runner : public command_runner
 	void on_output_line(const std::string &line) override
 	{
 		full_output += line + "\n";
+		if (on_line_cb) {
+			on_line_cb(line);
+		}
 		std::vector<build_error> errs;
 		parser.parse_line(line, output_line_num++, errs);
 		for (const auto &e : errs) {
@@ -743,7 +747,9 @@ class sync_compile_runner : public command_runner
 	}
 };
 
-std::string execute_command_sync(std::string_view cmd, int timeout_seconds, std::function<bool()> is_cancelled)
+std::string execute_command_sync(std::string_view cmd, int timeout_seconds,
+                                 std::function<bool()> is_cancelled,
+                                 std::function<void(std::string_view)> on_line)
 {
 	build_error_manager::get_instance().clear();
 	sync_compile_runner runner;
@@ -751,6 +757,7 @@ std::string execute_command_sync(std::string_view cmd, int timeout_seconds, std:
 	runner.set_bypass_crashdump_check(true);
 	runner.set_timeout(timeout_seconds);
 	runner.is_cancelled = std::move(is_cancelled);
+	runner.on_line_cb = std::move(on_line);
 	int exit_code = runner.execute(std::string(cmd) + " 2>&1");
 	runner.flush();
 	if (runner.is_cancelled && runner.is_cancelled()) {

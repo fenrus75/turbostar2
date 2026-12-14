@@ -1674,6 +1674,25 @@ void test_verilog_area_info(const fs::path &tmp_dir)
 	assert(!area_val.validate_args(nlohmann::json{{"module", "lsq_8"}, {"parameters", nlohmann::json{{"NUM_SLOTS", "8; !id"}}}}, ctx, err));
 	assert(area_val.validate_args(nlohmann::json{{"module", "lsq_8"}, {"target", "ecp5"}, {"smells", true},
 	                                             {"parameters", nlohmann::json{{"NUM_SLOTS", "8"}, {"RING_LINES", 8}}}}, ctx, err));
+
+	// 6. Live nextpnr progress line parsing (HeAP, SA, Router2 congestion, Routing arcs, Fmax)
+	using verilog::nextpnr_timing_analyzer;
+	assert(nextpnr_timing_analyzer::parse_nextpnr_progress_line(
+	           "Info:     at iteration #15, type ALL: wirelen solved = 11915, spread = 19774, legal = 21765; time = 0.07s") ==
+	       "HeAP iter 15 (wirelen 21765)");
+	assert(nextpnr_timing_analyzer::parse_nextpnr_progress_line(
+	           "Info:   at iteration #20: temp = 0.000000, timing cost = 508, wirelen = 17714") ==
+	       "SA iter 20 (wirelen 17714)");
+	assert(nextpnr_timing_analyzer::parse_nextpnr_progress_line(
+	           "Info:   Iteration 42: 310/12400 failed nets, total wirelen = 98210") ==
+	       "Router2 iter 42, 310 failed nets");
+	assert(nextpnr_timing_analyzer::parse_nextpnr_progress_line(
+	           "Info:   iteration 12: 45 overused wires") ==
+	       "Router2 iter 12, 45 overused wires");
+	assert(nextpnr_timing_analyzer::parse_nextpnr_progress_line("Info: Routing 14485 arcs.") == "Routing 14485 arcs");
+	assert(nextpnr_timing_analyzer::parse_nextpnr_progress_line(
+	           "Info: Max frequency for clock 'clk': 50.82 MHz (PASS at 50.00 MHz)") == "est. Fmax 50.82 MHz");
+	assert(nextpnr_timing_analyzer::parse_nextpnr_progress_line("Info: random unrelated line").empty());
 }
 
 } // namespace

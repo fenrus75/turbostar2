@@ -16,6 +16,7 @@
 #include "fs_utils.h"
 #include "mapped_file.h"
 #include "plugins/verilog/fpga_project_settings.h"
+#include "plugins/verilog/nextpnr_timing_analyzer.h"
 #include "plugins/verilog/verilog_design_vfs.h"
 #include "plugins/verilog/verilog_module_scanner.h"
 #include "plugins/verilog/yosys_netlist_reader.h"
@@ -1635,7 +1636,23 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 				std::string full_pnr_cmd = std::format("{} {} --seed 1 --report {}",
 				                                       fs_utils::escape_shell_arg(pnr_bin), pnr_args,
 				                                       fs_utils::escape_shell_arg(timing_json.string()));
-				std::string p_out = fs_utils::execute_command_sync(full_pnr_cmd, args_.timeout_sec, [&handle]() { return handle.is_cancelled(); });
+				auto last_pnr_emit = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+				std::string p_out = fs_utils::execute_command_sync(
+				    full_pnr_cmd,
+				    args_.timeout_sec,
+				    [&handle]() { return handle.is_cancelled(); },
+				    [&handle, &last_pnr_emit](std::string_view line) {
+					    std::string status = verilog::nextpnr_timing_analyzer::parse_nextpnr_progress_line(line);
+					    if (status.empty()) {
+						    return;
+					    }
+					    auto now = std::chrono::steady_clock::now();
+					    if (now - last_pnr_emit < std::chrono::milliseconds(250)) {
+						    return;
+					    }
+					    last_pnr_emit = now;
+					    handle.set_progress(0, 1, std::format("PnR: {}", status));
+				    });
 
 				combined_raw_log += "================================================================================\n";
 				combined_raw_log += "=== Stage 3: nextpnr Place-and-Route (" + target_mod + ")\n";

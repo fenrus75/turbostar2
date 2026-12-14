@@ -140,6 +140,11 @@ public:
 	                            /* untrusted */ std::string_view netlist_json_content,
 	                            std::string &out_error);
 
+	// Parse a live stdout/stderr line from nextpnr into a concise progress label
+	// (e.g. "HeAP iter 15 (wirelen 21765)", "SA iter 20 (wirelen 17714)", "Router2 iter 42, 310 failed nets").
+	// Returns empty string if the line is not a progress milestone.
+	[[nodiscard]] static std::string parse_nextpnr_progress_line(std::string_view line);
+
 	// Synthesize RTL with Yosys and run nextpnr on demand
 	// requested_seeds == 0: adaptive multi-seed (up to 5 seeds within 10s budget); >= 1: run exact seed count
 	// Optional on_progress(done, total, stage) reports live seed completion and best Fmax so far.
