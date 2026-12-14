@@ -5,6 +5,7 @@
 #include "plugins/verilog/fpga_project_settings.h"
 
 #include <algorithm>
+#include <ctre.hpp>
 
 namespace tools {
 
@@ -37,6 +38,10 @@ nlohmann::json verilog_area_info_validator::get_parameters_schema() const
 			{"target", {
 				{"type", "string"},
 				{"description", "Optional FPGA target override ('ecp5', 'ice40', 'xc7', 'artix7', 'gowin', 'generic'). Defaults to turbostar.json target."}
+			}},
+			{"parameters", {
+				{"type", "object"},
+				{"description", "Optional Verilog parameter overrides for the target module (e.g. {\"NUM_SLOTS\": \"8\", \"RING_LINES\": 8}). Passed via read_slang -G / Yosys chparam."}
 			}},
 			{"top_instances", {
 				{"type", "integer"},
@@ -79,6 +84,8 @@ std::unordered_map<std::string, std::string> verilog_area_info_validator::get_cu
 		{"top", "module"},
 		{"top_k", "top_instances"},
 		{"limit", "top_instances"},
+		{"Parameters", "parameters"},
+		{"chparam", "parameters"},
 	};
 }
 
@@ -162,6 +169,33 @@ bool verilog_area_info_validator::validate_args_impl(const nlohmann::json &untru
 	}
 	if (untrusted_args.contains("no_abc9") && untrusted_args["no_abc9"].is_boolean()) {
 		args_.no_abc9 = untrusted_args["no_abc9"].get<bool>();
+	}
+
+	if (untrusted_args.contains("parameters")) {
+		if (!untrusted_args["parameters"].is_object()) {
+			out_error = "Parameter 'parameters' must be a JSON object mapping parameter names to values";
+			return false;
+		}
+		for (const auto &[untrusted_k, untrusted_v] : untrusted_args["parameters"].items()) {
+			if (!ctre::match<R"([a-zA-Z_][a-zA-Z_0-9]*)">(untrusted_k)) {
+				out_error = "Invalid Verilog parameter name in 'parameters'";
+				return false;
+			}
+			std::string untrusted_val;
+			if (untrusted_v.is_string()) {
+				untrusted_val = untrusted_v.get<std::string>();
+			} else if (untrusted_v.is_number_integer()) {
+				untrusted_val = std::to_string(untrusted_v.get<long long>());
+			} else {
+				out_error = "Parameter values in 'parameters' must be integers or strings";
+				return false;
+			}
+			if (untrusted_val.empty() || !ctre::match<R"([0-9a-zA-Z_'+\-]+)">(untrusted_val)) {
+				out_error = "Invalid Verilog parameter literal in 'parameters'";
+				return false;
+			}
+			args_.parameters[untrusted_k] = untrusted_val;
+		}
 	}
 
 	args_.timeout_sec = ctx.default_tool_timeout_sec();

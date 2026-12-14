@@ -4,6 +4,7 @@
 #include "agentlib/llm_tool_action.h"
 
 #include <cstddef>
+#include <map>
 #include <optional>
 #include <string>
 
@@ -15,7 +16,8 @@ struct verilog_area_info_args {
 	std::string safe_file;
 	std::string requested_netlist;
 	std::string safe_netlist;
-	std::string target_override;       // Optional override ("ecp5", "ice40", "xc7", "gowin", "generic")
+	std::string target_override;                   // Optional override ("ecp5", "ice40", "xc7", "gowin", "generic")
+	std::map<std::string, std::string> parameters; // Optional Verilog parameter overrides (e.g. NUM_SLOTS=8)
 	size_t top_instances{15};
 	size_t top_lines{10};
 	bool smells{true};                 // Run fast pre-ABC $pmux & missed-RAM smell detector pass

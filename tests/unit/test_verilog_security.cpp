@@ -1660,7 +1660,10 @@ void test_verilog_area_info(const fs::path &tmp_dir)
 	ctx.fs_security = sec;
 	assert(!area_val.validate_args(nlohmann::json{{"module", "top; !id"}}, ctx, err));
 	assert(!area_val.validate_args(nlohmann::json{{"target", "bad_fpga"}}, ctx, err));
-	assert(area_val.validate_args(nlohmann::json{{"module", "lsq_8"}, {"target", "ecp5"}, {"smells", true}}, ctx, err));
+	assert(!area_val.validate_args(nlohmann::json{{"module", "lsq_8"}, {"parameters", nlohmann::json{{"BAD;KEY", "8"}}}}, ctx, err));
+	assert(!area_val.validate_args(nlohmann::json{{"module", "lsq_8"}, {"parameters", nlohmann::json{{"NUM_SLOTS", "8; !id"}}}}, ctx, err));
+	assert(area_val.validate_args(nlohmann::json{{"module", "lsq_8"}, {"target", "ecp5"}, {"smells", true},
+	                                             {"parameters", nlohmann::json{{"NUM_SLOTS", "8"}, {"RING_LINES", 8}}}}, ctx, err));
 }
 
 } // namespace

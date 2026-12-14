@@ -33,6 +33,7 @@ struct yosys_ooc_options {
 	std::string_view top_module;      // Validated top module identifier
 	std::string_view out_json_path;   // Output flat JSON netlist path
 	std::string_view safe_yosys_args; // Already validated extra Yosys synth args
+	std::map<std::string, std::string> parameters{}; // Optional validated Verilog parameter overrides (-G / chparam)
 	bool no_abc9{false};              // Split around map_luts to use classic abc -lut {4,6}
 	bool run_check{false};            // Run Yosys `check` + `stat` on final linked netlist
 	int timeout_sec{600};

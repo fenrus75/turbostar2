@@ -276,6 +276,13 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 			yosys_file_args += " " + qsrc;
 		}
 
+		std::string slang_param_flags;
+		std::string chparam_cmds;
+		for (const auto &[pk, pv] : args_.parameters) {
+			slang_param_flags += std::format(" -G {}={}", pk, pv);
+			chparam_cmds += std::format("; chparam -set {} {} {}", pk, pv, target_mod);
+		}
+
 		// Step 1: Mapped FPGA synthesis (OOC parallel + cached when effective_no_flatten=true)
 		handle.set_stage(std::format("Area synthesis ({})", target_mod));
 		bool ran_ooc = false;
@@ -291,6 +298,7 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 			        .top_module = target_mod,
 			        .out_json_path = mapped_json.string(),
 			        .safe_yosys_args = safe_yosys_args,
+			        .parameters = args_.parameters,
 			        .no_abc9 = effective_no_abc9,
 			        .run_check = false,
 			        .timeout_sec = args_.timeout_sec,
@@ -332,10 +340,10 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 			}
 			const std::string read_cmd =
 			    use_slang
-			        ? std::format("read_slang --single-unit{}{} --top {}{}",
+			        ? std::format("read_slang --single-unit{}{}{} --top {}{}",
 			                      effective_no_flatten ? " --keep-hierarchy" : "", yosys_inc_flags,
-			                      target_mod, yosys_file_args)
-			        : std::format("read_verilog -sv{}{}", yosys_inc_flags, yosys_file_args);
+			                      slang_param_flags, target_mod, yosys_file_args)
+			        : std::format("read_verilog -sv{}{}{}", yosys_inc_flags, yosys_file_args, chparam_cmds);
 			const std::string cmd = std::format(
 			    "{}{} -q -p {} 2>&1",
 			    fs_utils::escape_shell_arg(yosys_bin),
@@ -373,9 +381,9 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 			if (verilog::fpga_project_settings::quote_yosys_path(pre_abc_json.string(), quoted_pre_abc, qerr)) {
 				const std::string read_cmd =
 				    use_slang
-				        ? std::format("read_slang --single-unit --keep-hierarchy{} --top {}{}",
-				                      yosys_inc_flags, target_mod, yosys_file_args)
-				        : std::format("read_verilog -sv{}{}", yosys_inc_flags, yosys_file_args);
+				        ? std::format("read_slang --single-unit --keep-hierarchy{}{} --top {}{}",
+				                      yosys_inc_flags, slang_param_flags, target_mod, yosys_file_args)
+				        : std::format("read_verilog -sv{}{}{}", yosys_inc_flags, yosys_file_args, chparam_cmds);
 				// Run opt_muxtree + opt_dff + opt_expr before dumping so `if (rst)` muxes absorb into
 				// FF reset pins and identity/dead decode branches collapse before line-weight estimation.
 				const std::string smell_script = std::format(
@@ -395,13 +403,26 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 		}
 	}
 
+	// Annotate display module name with active parameter overrides (e.g. "mem_subsystem #(NUM_SLOTS=8)")
+	// and isolate per-parameter-set delta snapshots so NUM_SLOTS=8 doesn't skew deltas against NUM_SLOTS=4.
+	std::string snap_tag = sanitize_tag(report.module_name);
+	if (!args_.parameters.empty()) {
+		std::string p_list;
+		for (const auto &[pk, pv] : args_.parameters) {
+			if (!p_list.empty()) p_list += ", ";
+			p_list += std::format("{}={}", pk, pv);
+		}
+		report.module_name = std::format("{} #({})", report.module_name, p_list);
+		snap_tag += "_" + verilog::yosys_ooc_synthesizer::hash_cache_key(p_list).substr(0, 8);
+	}
+
 	// Apply & update previous run snapshot for automatic Δ LUT4 / Δ FF reporting
 	const fs::path proj_tmp = fs::path(fs_utils::get_project_tmp_dir());
 	std::error_code ec;
 	if (!proj_tmp.empty()) {
 		fs::create_directories(proj_tmp, ec);
 		const fs::path snap_path =
-		    proj_tmp / std::format("area_prev_{}.json", sanitize_tag(report.module_name));
+		    proj_tmp / std::format("area_prev_{}.json", snap_tag);
 		verilog::verilog_area_analyzer::apply_and_update_previous_snapshot(snap_path.string(), report);
 	}
 

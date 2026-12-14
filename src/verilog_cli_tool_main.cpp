@@ -651,6 +651,7 @@ int main(int argc, char **argv)
 	auto *sub_area = app.add_subcommand("area", "Deep post-synthesis FPGA area breakdown, RTL hotspots, and area smells");
 	sub_area->fallthrough();
 	std::string area_module, area_target, area_netlist;
+	std::vector<std::string> area_params;
 	int area_top_instances = 15;
 	int area_top_lines = 10;
 	bool area_no_smells = false;
@@ -659,6 +660,7 @@ int main(int argc, char **argv)
 	sub_area->add_option("module,-m,--module", area_module, "Target RTL module name (default: top_module)");
 	sub_area->add_option("-t,--target", area_target, "Optional FPGA target override (ecp5, ice40, xc7, gowin, generic)");
 	sub_area->add_option("-n,--netlist", area_netlist, "Inspect an existing Yosys JSON netlist without re-synthesizing");
+	sub_area->add_option("-P,--param", area_params, "Verilog parameter override KEY=VAL (repeatable)");
 	sub_area->add_option("--top-instances", area_top_instances, "Max instances in inline summary table (default: 15)");
 	sub_area->add_option("--top-lines", area_top_lines, "Max RTL lines in inline summary table (default: 10)");
 	sub_area->add_flag("--no-smells", area_no_smells, "Skip pre-ABC $pmux and missed-RAM smell pass");
@@ -1223,6 +1225,15 @@ int main(int argc, char **argv)
 		if (area_no_smells) j["smells"] = false;
 		if (area_flat) j["no_flatten"] = false;
 		if (area_no_abc9) j["no_abc9"] = true;
+		if (!area_params.empty()) {
+			nlohmann::json po = nlohmann::json::object();
+			std::string perr;
+			if (!parse_kv_pairs(area_params, po, perr)) {
+				std::cerr << std::format("Error: {}\n", perr);
+				return 1;
+			}
+			j["parameters"] = std::move(po);
+		}
 		return run_validator_tool<tools::verilog_area_info_validator>(j, cwd_str, framed_tables);
 	}
 
