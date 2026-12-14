@@ -8,6 +8,7 @@
 #include "plugins/verilog/gridcad_scene_exporter.h"
 #include "plugins/verilog/verilog_configure_testbench_validator.h"
 #include "plugins/verilog/verilog_compile_validator.h"
+#include "plugins/verilog/verilog_area_info_validator.h"
 #include "plugins/verilog/verilog_simulate_validator.h"
 #include "plugins/verilog/verilog_formal_validator.h"
 #include "plugins/verilog/vcd_file_info_validator.h"
@@ -646,6 +647,24 @@ int main(int argc, char **argv)
 	sub_compile->add_flag("-s,--synth-only", cmp_synth_only, "Run Verilator lint + Yosys synthesis without nextpnr");
 	sub_compile->add_option("-o,--output", cmp_output, "Path to write full raw compilation log");
 
+	// Subcommand: area (verilog_area_info)
+	auto *sub_area = app.add_subcommand("area", "Deep post-synthesis FPGA area breakdown, RTL hotspots, and area smells");
+	sub_area->fallthrough();
+	std::string area_module, area_target, area_netlist;
+	int area_top_instances = 15;
+	int area_top_lines = 10;
+	bool area_no_smells = false;
+	bool area_flat = false;
+	bool area_no_abc9 = false;
+	sub_area->add_option("module,-m,--module", area_module, "Target RTL module name (default: top_module)");
+	sub_area->add_option("-t,--target", area_target, "Optional FPGA target override (ecp5, ice40, xc7, gowin, generic)");
+	sub_area->add_option("-n,--netlist", area_netlist, "Inspect an existing Yosys JSON netlist without re-synthesizing");
+	sub_area->add_option("--top-instances", area_top_instances, "Max instances in inline summary table (default: 15)");
+	sub_area->add_option("--top-lines", area_top_lines, "Max RTL lines in inline summary table (default: 10)");
+	sub_area->add_flag("--no-smells", area_no_smells, "Skip pre-ABC $pmux and missed-RAM smell pass");
+	sub_area->add_flag("--flat", area_flat, "Force flat synthesis instead of default OOC no_flatten=true");
+	sub_area->add_flag("--no-abc9", area_no_abc9, "Use classic abc -lut instead of abc9");
+
 	// Subcommand: sim (verilog_simulate)
 	auto *sub_sim = app.add_subcommand("sim", "Compile and run SystemVerilog/Verilog testbenches");
 	sub_sim->alias("simulate");
@@ -1192,6 +1211,19 @@ int main(int argc, char **argv)
 		if (cmp_synth_only) j["synth_only"] = true;
 		if (!cmp_output.empty()) j["output_file"] = cmp_output;
 		return run_validator_tool<tools::verilog_compile_validator>(j, cwd_str, framed_tables);
+	}
+
+	if (*sub_area) {
+		nlohmann::json j = nlohmann::json::object();
+		if (!area_module.empty()) j["module"] = area_module;
+		if (!area_target.empty()) j["target"] = area_target;
+		if (!area_netlist.empty()) j["netlist"] = area_netlist;
+		j["top_instances"] = area_top_instances;
+		j["top_lines"] = area_top_lines;
+		if (area_no_smells) j["smells"] = false;
+		if (area_flat) j["no_flatten"] = false;
+		if (area_no_abc9) j["no_abc9"] = true;
+		return run_validator_tool<tools::verilog_area_info_validator>(j, cwd_str, framed_tables);
 	}
 
 	if (*sub_sim) {

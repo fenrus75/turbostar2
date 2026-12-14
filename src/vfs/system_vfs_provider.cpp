@@ -622,6 +622,7 @@ system_vfs_provider::system_vfs_provider()
 	register_description("verilog/coverage.md", "Read for detailed per-module uncovered RTL line ranges, source snippets, and untoggled ports from the last verilog_simulate(coverage=true) run (supports ?search=<module>).");
 	register_description("verilog/toggles.md", "Read for detailed per-module and per-signal RTL switching-activity / toggle-rate reports (power action proxy with RTL snippets and cached synth.json fanout weights).");
 	register_description("verilog/gate_toggles.md", "Read for detailed post-synthesis gate-level LUT4/DFF switching-activity reports (power judgment score with hot RTL lines and snippets).");
+	register_description("verilog/area.md", "Read for detailed post-synthesis FPGA area breakdowns (per-instance LUT/FF/BRAM/DSP with device % and Δ, per-line RTL hotspots, and $pmux/missed-RAM area smells) from verilog_area_info.");
 	register_description("verilog/synthesis.log", "Read for the full raw Verilator lint, Yosys synthesis, and nextpnr place-and-route output log from the last verilog_compile run.");
 
 	// 9. Dynamic Generator: system://project/build_output.log
@@ -675,6 +676,18 @@ system_vfs_provider::system_vfs_provider()
 		std::ifstream in(gtog_path, std::ios::binary);
 		if (!in.is_open()) {
 			return "(No Verilog gate-level toggle report recorded yet. Run verilog_simulate with gate_toggles=true.)\n";
+		}
+		std::ostringstream ss;
+		ss << in.rdbuf();
+		return ss.str();
+	});
+
+	// Dynamic Generator: system://verilog/area.md
+	register_generator("verilog/area.md", [](const std::string &) -> std::string {
+		std::filesystem::path area_path = std::filesystem::path(fs_utils::get_project_tmp_dir()) / "verilog_area.md";
+		std::ifstream in(area_path, std::ios::binary);
+		if (!in.is_open()) {
+			return "(No Verilog area report recorded yet. Run verilog_area_info.)\n";
 		}
 		std::ostringstream ss;
 		ss << in.rdbuf();

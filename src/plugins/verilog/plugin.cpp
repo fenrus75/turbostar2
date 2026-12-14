@@ -62,6 +62,7 @@ void plugin_unload(void)
 	unregister_verilog_configure_testbench();
 	unregister_verilog_compile();
 	unregister_verilog_formal();
+	unregister_verilog_area_info();
 
 	agentlib::tool_registry::get_instance().unregister_tool_family("verilog");
 }

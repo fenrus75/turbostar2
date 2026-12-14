@@ -21,6 +21,8 @@
 #include "plugins/verilog/verilog_project_settings_validator.h"
 #include "plugins/verilog/verilog_simulate_validator.h"
 #include "plugins/verilog/verilog_update_timing_validator.h"
+#include "plugins/verilog/verilog_area_analyzer.h"
+#include "plugins/verilog/verilog_area_info_validator.h"
 #include "plugins/verilog/yosys_netlist_reader.h"
 #include "plugins/verilog/yosys_ooc_synthesizer.h"
 #include "test_watchdog.h"
@@ -1451,6 +1453,165 @@ void test_yosys_ooc_synthesizer()
 	}
 }
 
+void test_verilog_area_info(const fs::path &tmp_dir)
+{
+	using verilog::area_analysis_report;
+	using verilog::verilog_area_analyzer;
+
+	// 1. Device capacity lookup
+	auto cap85 = verilog_area_analyzer::lookup_device_capacity("ecp5", "--85k");
+	assert(cap85.valid() && cap85.luts == 83640 && cap85.brams == 208 && cap85.dsps == 156);
+	auto cap_ice = verilog_area_analyzer::lookup_device_capacity("ice40", "hx8k");
+	assert(cap_ice.valid() && cap_ice.luts == 7680);
+	auto cap_xc7 = verilog_area_analyzer::lookup_device_capacity("xc7", "xc7a100t");
+	assert(cap_xc7.valid() && cap_xc7.luts == 63400);
+
+	// 2. Mapped netlist analysis (post-flatten per-instance, netnames fallback, control sets, split src)
+	const fs::path area_dir = tmp_dir / "area_unit";
+	const fs::path src_file = area_dir / "src" / "alu.sv";
+	write_text_file(src_file,
+	                "module alu;\n"
+	                "  assign y = a ^ b;\n"
+	                "  assign z = a + b;\n"
+	                "endmodule\n");
+
+	nlohmann::json mapped_j = {
+	    {"modules", {
+	        {"top", {
+	            {"attributes", {{"top", "00000000000000000000000000000001"}}},
+	            {"netnames", {
+	                {"u_alu.y", {{"bits", {10}}}},
+	            }},
+	            {"cells", {
+	                {"u_alu.$abc$1$lut0", {
+	                    {"type", "LUT4"},
+	                    {"attributes", {{"src", src_file.string() + ":2.3-2.20|" + src_file.string() + ":3.3-3.20"}}},
+	                    {"connections", {{"Z", {11}}}}
+	                }},
+	                {"$abc$2$anon_lut", {
+	                    {"type", "LUT4"},
+	                    {"attributes", {{"src", src_file.string() + ":2.3-2.20"}}},
+	                    {"connections", {{"Z", {10}}}}
+	                }},
+	                {"u_alu.r0", {
+	                    {"type", "TRELLIS_FF"},
+	                    {"attributes", {{"src", src_file.string() + ":3.3-3.20"}}},
+	                    {"connections", {{"CLK", {1}}, {"LSR", {2}}, {"CE", {3}}}}
+	                }},
+	                {"u_alu.r1", {
+	                    {"type", "TRELLIS_FF"},
+	                    {"attributes", {{"src", src_file.string() + ":3.3-3.20"}}},
+	                    {"connections", {{"CLK", {1}}, {"LSR", {4}}, {"CE", {3}}}}
+	                }},
+	                {"u_mem.bram0", {
+	                    {"type", "DP16KD"},
+	                    {"connections", {}}
+	                }},
+	                {"top_mux0", {
+	                    {"type", "PFUMX"},
+	                    {"connections", {}}
+	                }},
+	            }}
+	        }}
+	    }}
+	};
+
+	area_analysis_report rep;
+	rep.target = "ecp5";
+	rep.device = "85k";
+	rep.capacity = cap85;
+	std::string err;
+	assert(verilog_area_analyzer::analyze_mapped_netlist(mapped_j, "top", area_dir.string(), rep, err));
+	assert(rep.totals.luts == 2);
+	assert(rep.totals.ffs == 2);
+	assert(rep.totals.brams == 1);
+	assert(rep.totals.muxes == 1);
+	assert(rep.totals.control_sets == 2); // Two distinct LSR nets (2 vs 4)
+
+	// u_alu gets both its prefixed LUT and the anonymous $abc$ LUT via netnames fallback
+	assert(!rep.instances.empty());
+	assert(rep.instances[0].instance_name == "u_alu");
+	assert(rep.instances[0].luts == 2);
+	assert(rep.instances[0].ffs == 2);
+	assert(rep.instances[0].control_sets == 2);
+
+	// Line 2 got 0.5 + 1.0 = 1.5 weighted LUTs and loaded the RTL snippet
+	assert(!rep.hotspots.empty());
+	assert(rep.hotspots[0].line == 2);
+	assert(rep.hotspots[0].weighted_luts > 1.4 && rep.hotspots[0].weighted_luts < 1.6);
+	assert(rep.hotspots[0].snippet.find("assign y = a ^ b;") != std::string::npos);
+
+	// 3. Pre-ABC smell detection ($pmux crossbar + missed RAM hints)
+	nlohmann::json pre_abc_j = {
+	    {"modules", {
+	        {"lsq_8$top.u_lsq", {
+	            {"cells", {
+	                {"$procmux$99", {
+	                    {"type", "$pmux"},
+	                    {"parameters", {{"WIDTH", 32}, {"S_WIDTH", 16}}},
+	                    {"attributes", {{"src", src_file.string() + ":2.3-2.20"}}}
+	                }},
+	                {"$mem$rf", {
+	                    {"type", "$mem_v2"},
+	                    {"parameters", {{"MEMID", "\\regfile"}, {"WIDTH", 32}, {"SIZE", 64},
+	                                    {"RD_PORTS", 3}, {"WR_PORTS", 1}, {"RD_CLK_ENABLE", 0}}},
+	                    {"attributes", {{"src", src_file.string() + ":3.3-3.20"}}}
+	                }},
+	                {"$sdff$big", {
+	                    {"type", "$sdff"},
+	                    {"parameters", {{"WIDTH", 512}}},
+	                    {"attributes", {{"src", src_file.string() + ":3.3-3.20"}}}
+	                }},
+	            }}
+	        }}
+	    }}
+	};
+	verilog_area_analyzer::analyze_pre_abc_smells(pre_abc_j, "top", area_dir.string(), rep);
+	assert(rep.ran_smell_pass);
+	assert(rep.pmux_smells.size() == 1);
+	assert(rep.pmux_smells[0].instance == "u_lsq");
+	assert(rep.pmux_smells[0].width == 32 && rep.pmux_smells[0].choices == 16);
+	assert(rep.ram_smells.size() == 2);
+	assert(rep.ram_smells[0].total_bits == 2048);
+	assert(rep.ram_smells[0].reason.find("async read") != std::string::npos);
+	assert(rep.ram_smells[0].reason.find(">2 blocks dual-port BRAM") != std::string::npos);
+	assert(rep.ram_smells[1].total_bits == 512);
+	assert(rep.ram_smells[1].reason.find("sync reset") != std::string::npos);
+
+	// 4. Snapshot delta tracking
+	const fs::path snap_path = area_dir / "area_prev_top.json";
+	verilog_area_analyzer::apply_and_update_previous_snapshot(snap_path.string(), rep);
+	assert(!rep.has_previous);
+
+	// Simulate shrinking u_alu by 1 LUT
+	rep.totals.luts = 1;
+	rep.instances[0].luts = 1;
+	verilog_area_analyzer::apply_and_update_previous_snapshot(snap_path.string(), rep);
+	assert(rep.has_previous);
+	assert(rep.totals.delta_luts.has_value() && *rep.totals.delta_luts == -1);
+	assert(rep.instances[0].delta_luts.has_value() && *rep.instances[0].delta_luts == -1);
+
+	std::string summary = verilog_area_analyzer::format_summary_markdown(rep);
+	assert(summary.find("ECP5-85F") != std::string::npos);
+	assert(summary.find("u_alu") != std::string::npos);
+	assert(summary.find("-1") != std::string::npos);
+	assert(summary.find("Giant `$pmux` Crossbar") != std::string::npos);
+	assert(summary.find("Missed RAM Inference") != std::string::npos);
+	assert(summary.find("system://verilog/area.md") != std::string::npos);
+
+	// 5. Validator security & purity checks
+	tools::verilog_area_info_validator area_val;
+	assert(area_val.is_pure());
+	agentlib::file_security_manager sec;
+	sec.set_working_directory(area_dir.string());
+	sec.add_allowed_root(area_dir, agentlib::access_type::read);
+	agentlib::tool_context ctx;
+	ctx.fs_security = sec;
+	assert(!area_val.validate_args(nlohmann::json{{"module", "top; !id"}}, ctx, err));
+	assert(!area_val.validate_args(nlohmann::json{{"target", "bad_fpga"}}, ctx, err));
+	assert(area_val.validate_args(nlohmann::json{{"module", "lsq_8"}, {"target", "ecp5"}, {"smells", true}}, ctx, err));
+}
+
 } // namespace
 
 int main()
@@ -1482,6 +1643,7 @@ int main()
 	test_vcd_search_condition_and_scope(tmp_dir);
 	test_verilog_simulate_plusargs_validation(tmp_dir);
 	test_yosys_ooc_synthesizer();
+	test_verilog_area_info(tmp_dir);
 
 	fs::remove_all(tmp_dir, ec);
 	std::cout << "All test_verilog_security tests passed!\n";

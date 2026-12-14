@@ -38,6 +38,8 @@ void register_verilog_compile(void);
 void unregister_verilog_compile(void);
 void register_verilog_formal(void);
 void unregister_verilog_formal(void);
+void register_verilog_area_info(void);
+void unregister_verilog_area_info(void);
 }
 
 namespace verilog
@@ -88,6 +90,8 @@ Timing closure works best when combining the structural view with the post-routi
   Measures LUT levels between flip-flops (`In->Reg`, `Reg->Reg`, `Reg->Out`, `In->Out`) to reveal the underlying architectural cause of long combinational chains (`verilog_logic_depth(module="alu", top_k=3)`).
 - **Physical Place-and-Route Timing (`verilog_pnr_timing`)**:
   Runs multi-seed `nextpnr` to report post-routing $F_{\max}$, critical paths decomposed into logic vs. routing wire delay, and net fan-out (`verilog_pnr_timing(top_k=3)`).
+- **Deep FPGA Area Breakdown (`verilog_area_info`)**:
+  Runs post-flatten per-instance area attribution (LUTs, FFs, Carry, Mux, BRAM, DSP, % of target FPGA, automatic Δ vs. previous run, LUT/FF ratio, control-set diversity), per-line RTL LUT hotspots with inline snippets, and pre-ABC area smells (giant `$pmux` crossbars, missed RAM inference hints). Full report is persisted to `system://verilog/area.md` and `system://verilog/design/<dir>/<module>.area.md`.
 
 #### 4. Async Background Execution, Progress & Virtual Filesystem (`manage_task`, `system://`, `tmp://`)
 - **Bounded-Wait Auto-Backgrounding (`wait_sec`)**:
@@ -122,6 +126,7 @@ inline void register_all_verilog_tools()
 	register_verilog_configure_testbench();
 	register_verilog_compile();
 	register_verilog_formal();
+	register_verilog_area_info();
 	verilog_design_vfs::register_vfs_subtree();
 
 	if (!fs_utils::find_executable("yosys").empty()) {

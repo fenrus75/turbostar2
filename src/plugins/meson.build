@@ -250,7 +250,10 @@ libverilog_core = static_library('verilog_core',
    'verilog/verilog_configure_testbench_tool.cpp',
    'verilog/verilog_configure_testbench_validator.cpp',
    'verilog/verilog_compile_tool.cpp',
-   'verilog/verilog_compile_validator.cpp'],
+   'verilog/verilog_compile_validator.cpp',
+   'verilog/verilog_area_analyzer.cpp',
+   'verilog/verilog_area_info_tool.cpp',
+   'verilog/verilog_area_info_validator.cpp'],
   dependencies: [nlohmann_json_dep, ctre_dep],
   include_directories: inc
 )
