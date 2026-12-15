@@ -8,3 +8,5 @@
 ## Lessons Learned
 - Stripping single-line and block comments before regex module extraction prevents false positives from commented-out code or architectural notes.
 - Writing timing contracts directly on `.sv` port lines (`// [timing: ...]`) rather than separate `.timing.md` sidecar files ensures coding agents see input/output logic depths immediately whenever reading a module interface.
+- **Two-Phase Parallel Synthesis + Sequential Annotation**: Running `netlist_graph_analyzer::synthesize_and_load()` in parallel across host cores (bounded by `scoped_eda_permit`) and deferring all in-place `update_verilog_file_annotations()` file rewrites to a sequential Phase 2 pass avoids write races on multi-module `.sv` files and prevents rewriting a file while another Yosys worker is reading it.
+- Forwarding `cfg.no_flatten` and `cfg.no_abc9` at all hierarchy levels lets mid-level and top-level modules share the content-addressed OOC `.il` cache (while leaf modules automatically fall through to direct synthesis) and prevents flat `abc9` hangs on large subsystems.

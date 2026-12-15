@@ -1800,6 +1800,98 @@ void test_verilog_area_info(const fs::path &tmp_dir)
 	}
 }
 
+void test_parallel_update_timing(const fs::path & /*tmp_dir*/)
+{
+	if (verilog::fpga_project_settings::detect_system_tools("", false).yosys_path.empty() &&
+	    fs_utils::find_executable("yosys").empty()) {
+		return;
+	}
+
+	// Place project under cwd rather than /tmp so systemd-run (PrivateTmp=true) can read the .sv files.
+	const fs::path proj = fs::current_path() / std::format(".turbostar_ut_parallel_timing_{}", static_cast<long>(getpid()));
+	std::error_code ec;
+	fs::remove_all(proj, ec);
+	fs::create_directories(proj / "src", ec);
+	struct scoped_cleanup {
+		fs::path p;
+		~scoped_cleanup()
+		{
+			std::error_code rm_ec;
+			fs::remove_all(p, rm_ec);
+		}
+	} cleanup{proj};
+
+	// Two modules in the SAME .sv file (verifies sequential Phase 2 annotation has no write race)
+	write_text_file(proj / "src" / "multi_mod.sv",
+	                "module mod_a (\n"
+	                "    input  logic       clk,\n"
+	                "    input  logic [3:0] a,\n"
+	                "    output logic [3:0] y\n"
+	                ");\n"
+	                "    always_ff @(posedge clk) y <= a + 4'd1;\n"
+	                "endmodule\n\n"
+	                "module mod_b (\n"
+	                "    input  logic       clk,\n"
+	                "    input  logic [3:0] b,\n"
+	                "    output logic [3:0] z\n"
+	                ");\n"
+	                "    always_ff @(posedge clk) z <= b ^ 4'h5;\n"
+	                "endmodule\n");
+
+	write_text_file(proj / "src" / "mod_c.sv",
+	                "module mod_c (\n"
+	                "    input  logic       clk,\n"
+	                "    input  logic [3:0] x,\n"
+	                "    output logic [3:0] q\n"
+	                ");\n"
+	                "    always_ff @(posedge clk) q <= ~x;\n"
+	                "endmodule\n");
+
+	write_text_file(proj / "src" / "mod_d.sv",
+	                "module mod_d (\n"
+	                "    input  logic       clk,\n"
+	                "    input  logic [3:0] d,\n"
+	                "    output logic [3:0] p\n"
+	                ");\n"
+	                "    always_ff @(posedge clk) p <= d + 4'd3;\n"
+	                "endmodule\n");
+
+	agentlib::tool_context ctx;
+	ctx.fs_security.set_working_directory(proj.string());
+	ctx.fs_security.add_allowed_root(proj, agentlib::access_type::write);
+
+	tools::verilog_update_timing_validator validator;
+	nlohmann::json args = {
+	    {"path", (proj / "src").string()},
+	    {"target", "Generic LUT4"},
+	    {"wait_sec", 60},
+	};
+	std::string err;
+	assert(validator.validate_args(args, ctx, err));
+	auto tool = validator.create_tool(args);
+	assert(tool != nullptr);
+
+	std::string out = tool->execute(ctx);
+	assert(out.find("(4/4 modules)") != std::string::npos);
+	assert(out.find("`mod_a`") != std::string::npos);
+	assert(out.find("`mod_b`") != std::string::npos);
+	assert(out.find("`mod_c`") != std::string::npos);
+	assert(out.find("`mod_d`") != std::string::npos);
+
+	auto read_all = [](const fs::path &p) {
+		std::ifstream ifs(p);
+		return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+	};
+	const std::string multi_src = read_all(proj / "src" / "multi_mod.sv");
+	// Both mod_a and mod_b in multi_mod.sv must be annotated without clobbering each other.
+	const size_t pos_b = multi_src.find("module mod_b");
+	assert(pos_b != std::string::npos);
+	assert(multi_src.substr(0, pos_b).find("// [timing:") != std::string::npos);
+	assert(multi_src.substr(pos_b).find("// [timing:") != std::string::npos);
+	assert(read_all(proj / "src" / "mod_c.sv").find("// [timing:") != std::string::npos);
+	assert(read_all(proj / "src" / "mod_d.sv").find("// [timing:") != std::string::npos);
+}
+
 } // namespace
 
 int main()
@@ -1832,6 +1924,7 @@ int main()
 	test_verilog_simulate_plusargs_validation(tmp_dir);
 	test_yosys_ooc_synthesizer();
 	test_verilog_area_info(tmp_dir);
+	test_parallel_update_timing(tmp_dir);
 
 	fs::remove_all(tmp_dir, ec);
 	std::cout << "All test_verilog_security tests passed!\n";

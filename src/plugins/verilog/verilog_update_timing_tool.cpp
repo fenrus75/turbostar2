@@ -4,9 +4,15 @@
 #include "plugins/verilog/fpga_project_settings.h"
 #include "fs_utils.h"
 
+#include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <format>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <thread>
 #include <vector>
 
 namespace tools
@@ -124,63 +130,147 @@ std::string verilog_update_timing_tool::execute_with_handle(agentlib::tool_conte
 		std::string err;
 	};
 
-	std::vector<update_stat> stats;
-	std::vector<verilog::port_timing_change> notable_changes;
-	bool cancelled = false;
+	struct synth_job_result {
+		std::unique_ptr<verilog::netlist_graph_analyzer> analyzer;
+		update_stat stat;
+		bool loaded{false};
+		bool ran{false};
+	};
 
-	for (size_t mi = 0; mi < declared_modules.size(); ++mi) {
-		if (handle.is_cancelled()) {
-			cancelled = true;
-			break;
-		}
-		const auto &decl = declared_modules[mi];
-		handle.set_progress(static_cast<int64_t>(mi), static_cast<int64_t>(declared_modules.size()),
-		                    std::format("Synthesizing {}", decl.module_name));
-		verilog::netlist_graph_analyzer analyzer;
-		std::string err;
-		bool loaded = false;
+	const size_t total_modules = declared_modules.size();
+	std::vector<synth_job_result> job_results(total_modules);
+	std::atomic<size_t> next_idx{0};
+	std::atomic<size_t> completed_count{0};
+	std::atomic<bool> any_cancelled{false};
+	std::mutex progress_mu;
+	std::set<std::string> active_modules;
 
-		if (!args_.safe_netlist.empty()) {
-			loaded = analyzer.load_from_file(args_.safe_netlist, err, decl.module_name);
-		} else {
-			loaded = analyzer.synthesize_and_load(decl.module_name, sv_files, target_mode, err,
-			                                      args_.timeout_sec, [&handle]() { return handle.is_cancelled(); });
-		}
+	// Phase 1: Synthesize and analyze all modules in parallel across host cores.
+	// Synthesis only reads .sv files (no in-place writes yet), and each Yosys invocation
+	// is bounded by verilog_sim_build_cache::scoped_eda_permit inside synthesize_and_load().
+	// Forward cfg.no_flatten / cfg.no_abc9 to all levels so hierarchical submodules share
+	// the content-addressed OOC cache and avoid flat abc9 hangs on large subsystems.
+	const size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency());
+	const size_t num_workers = std::min(total_modules, hw);
 
-		update_stat st;
-		st.module_name = decl.module_name;
-		st.source_file = decl.source_file;
+	auto worker_fn = [&]() {
+		while (true) {
+			if (handle.is_cancelled()) {
+				any_cancelled.store(true, std::memory_order_release);
+				break;
+			}
+			const size_t mi = next_idx.fetch_add(1, std::memory_order_relaxed);
+			if (mi >= total_modules) {
+				break;
+			}
+			const auto &decl = declared_modules[mi];
+			{
+				std::lock_guard<std::mutex> lock(progress_mu);
+				active_modules.insert(decl.module_name);
+				const int64_t done_now = static_cast<int64_t>(completed_count.load(std::memory_order_acquire));
+				std::string stage = (active_modules.size() == 1)
+				                        ? std::format("Synthesizing {} (waiting on: {})", decl.module_name,
+				                                      *active_modules.begin())
+				                        : std::format("Synthesizing {} ({} active)", decl.module_name,
+				                                      active_modules.size());
+				handle.set_progress(done_now, static_cast<int64_t>(total_modules), stage);
+			}
 
-		if (!loaded) {
-			st.success = false;
-			st.err = err;
-		} else {
-			st.reg_depth = analyzer.get_max_reg_to_reg_depth();
-			const auto &area = analyzer.get_area_summary();
-			st.luts = (target_mode == "Generic Gates") ? (area.other_comb_count + area.lut_count) : area.lut_count;
-			st.ffs = area.ff_count;
-			st.inputs = analyzer.get_input_ports().size();
-			st.outputs = analyzer.get_output_ports().size();
+			auto analyzer = std::make_unique<verilog::netlist_graph_analyzer>();
+			std::string err;
+			bool loaded = false;
 
-			std::string safe_out_path;
-			std::string sec_err;
-			if (ctx.fs_security.validate_access(st.source_file, agentlib::access_type::write, safe_out_path, sec_err)) {
-				std::string up_err;
-				if (analyzer.update_verilog_file_annotations(safe_out_path, st.annotated_ports, up_err,
-				                                             cfg.port_depth_goal, &notable_changes)) {
-					st.success = true;
-				} else {
-					st.err = up_err;
-				}
+			if (!args_.safe_netlist.empty()) {
+				loaded = analyzer->load_from_file(args_.safe_netlist, err, decl.module_name);
 			} else {
+				loaded = analyzer->synthesize_and_load(decl.module_name, sv_files, target_mode, err,
+				                                       args_.timeout_sec, [&handle]() { return handle.is_cancelled(); },
+				                                       cfg.no_flatten, cfg.no_abc9);
+			}
+
+			update_stat st;
+			st.module_name = decl.module_name;
+			st.source_file = decl.source_file;
+			if (!loaded) {
 				st.success = false;
-				st.err = sec_err;
+				st.err = err;
+			} else {
+				st.reg_depth = analyzer->get_max_reg_to_reg_depth();
+				const auto &area = analyzer->get_area_summary();
+				st.luts = (target_mode == "Generic Gates") ? (area.other_comb_count + area.lut_count) : area.lut_count;
+				st.ffs = area.ff_count;
+				st.inputs = analyzer->get_input_ports().size();
+				st.outputs = analyzer->get_output_ports().size();
+			}
+
+			job_results[mi].analyzer = std::move(analyzer);
+			job_results[mi].stat = std::move(st);
+			job_results[mi].loaded = loaded;
+			job_results[mi].ran = true;
+
+			const size_t done_after = completed_count.fetch_add(1, std::memory_order_acq_rel) + 1;
+			{
+				std::lock_guard<std::mutex> lock(progress_mu);
+				active_modules.erase(decl.module_name);
+				std::string stage;
+				if (active_modules.size() == 1) {
+					stage = std::format("Analyzed {} (waiting on: {})", decl.module_name, *active_modules.begin());
+				} else if (!active_modules.empty()) {
+					stage = std::format("Analyzed {} ({} active)", decl.module_name, active_modules.size());
+				} else {
+					stage = std::format("Analyzed {}", decl.module_name);
+				}
+				handle.set_progress(static_cast<int64_t>(done_after), static_cast<int64_t>(total_modules), stage);
 			}
 		}
+	};
 
-		stats.push_back(std::move(st));
-		handle.set_progress(static_cast<int64_t>(mi + 1), static_cast<int64_t>(declared_modules.size()),
-		                    std::format("Annotated {}", decl.module_name));
+	if (num_workers <= 1) {
+		worker_fn();
+	} else {
+		std::vector<std::thread> workers;
+		workers.reserve(num_workers);
+		for (size_t w = 0; w < num_workers; ++w) {
+			workers.emplace_back(worker_fn);
+		}
+		for (auto &th : workers) {
+			if (th.joinable()) {
+				th.join();
+			}
+		}
+	}
+
+	// Phase 2: Sequentially write in-place `// [timing: ...]` annotations in deterministic
+	// module order. Running this after all parallel Yosys jobs finish prevents concurrent
+	// writes to files declaring multiple modules and avoids rewriting a file while Yosys reads it.
+	std::vector<update_stat> stats;
+	stats.reserve(total_modules);
+	std::vector<verilog::port_timing_change> notable_changes;
+	bool cancelled = any_cancelled.load(std::memory_order_acquire) || handle.is_cancelled();
+
+	for (size_t mi = 0; mi < total_modules; ++mi) {
+		auto &jr = job_results[mi];
+		if (!jr.ran) {
+			continue;
+		}
+		if (jr.loaded && jr.analyzer) {
+			std::string safe_out_path;
+			std::string sec_err;
+			if (ctx.fs_security.validate_access(jr.stat.source_file, agentlib::access_type::write, safe_out_path,
+			                                    sec_err)) {
+				std::string up_err;
+				if (jr.analyzer->update_verilog_file_annotations(safe_out_path, jr.stat.annotated_ports, up_err,
+				                                                 cfg.port_depth_goal, &notable_changes)) {
+					jr.stat.success = true;
+				} else {
+					jr.stat.err = up_err;
+				}
+			} else {
+				jr.stat.success = false;
+				jr.stat.err = sec_err;
+			}
+		}
+		stats.push_back(std::move(jr.stat));
 	}
 
 	size_t success_count = 0;

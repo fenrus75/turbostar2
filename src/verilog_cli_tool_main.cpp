@@ -31,16 +31,20 @@
 #include "project_template_manager.h"
 
 #include <CLI11.hpp>
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <format>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
 #include <sys/ioctl.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -1728,57 +1732,108 @@ int main(int argc, char **argv)
 			std::string err;
 		};
 
-		std::vector<module_result> results;
-		size_t current_idx = 0;
-
-		for (const auto &decl : declared_modules) {
-			++current_idx;
-			if (!quiet) {
-				std::cout << std::format("[{}/{}] Analyzing module '{}'...\n", current_idx, declared_modules.size(), decl.module_name);
-			}
-
-			verilog::netlist_graph_analyzer analyzer;
-			std::string err;
-			bool loaded = false;
-
-			if (!safe_netlist.empty()) {
-				loaded = analyzer.load_from_file(safe_netlist, err, decl.module_name);
-			} else {
-				loaded = analyzer.synthesize_and_load(decl.module_name, sv_files, safe_target, err, 86400,
-				                                      nullptr, cfg.no_flatten, cfg.no_abc9);
-			}
-
+		struct cli_synth_job {
+			std::unique_ptr<verilog::netlist_graph_analyzer> analyzer;
 			module_result res;
-			res.module_name = decl.module_name;
-			res.source_file = decl.source_file;
+			bool loaded{false};
+		};
 
-			if (!loaded) {
-				res.success = false;
-				res.err = err;
-				if (verbose) {
-					std::cerr << std::format("  Failed to synthesize module '{}': {}\n", decl.module_name, err);
+		const size_t total_modules = declared_modules.size();
+		std::vector<cli_synth_job> jobs(total_modules);
+		std::atomic<size_t> next_idx{0};
+		std::atomic<size_t> done_count{0};
+		std::mutex io_mu;
+
+		// Phase 1: Synthesize all modules in parallel across host cores.
+		const size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency());
+		const size_t num_workers = std::min(total_modules, hw);
+
+		auto worker_fn = [&]() {
+			while (true) {
+				const size_t mi = next_idx.fetch_add(1, std::memory_order_relaxed);
+				if (mi >= total_modules) {
+					break;
 				}
-			} else {
-				res.reg_depth = analyzer.get_max_reg_to_reg_depth();
-				const auto &area = analyzer.get_area_summary();
-				res.luts = (safe_target == "Generic Gates") ? (area.other_comb_count + area.lut_count) : area.lut_count;
-				res.ffs = area.ff_count;
-				res.inputs = analyzer.get_input_ports().size();
-				res.outputs = analyzer.get_output_ports().size();
+				const auto &decl = declared_modules[mi];
+				auto analyzer = std::make_unique<verilog::netlist_graph_analyzer>();
+				std::string err;
+				bool loaded = false;
 
-				if (dry_run) {
-					res.success = true;
+				if (!safe_netlist.empty()) {
+					loaded = analyzer->load_from_file(safe_netlist, err, decl.module_name);
 				} else {
-					std::string up_err;
-					if (analyzer.update_verilog_file_annotations(res.source_file, res.annotated_ports, up_err, cfg.port_depth_goal)) {
-						res.success = true;
-					} else {
-						res.err = up_err;
+					loaded = analyzer->synthesize_and_load(decl.module_name, sv_files, safe_target, err, 86400,
+					                                       nullptr, cfg.no_flatten, cfg.no_abc9);
+				}
+
+				module_result res;
+				res.module_name = decl.module_name;
+				res.source_file = decl.source_file;
+
+				if (!loaded) {
+					res.success = false;
+					res.err = err;
+				} else {
+					res.reg_depth = analyzer->get_max_reg_to_reg_depth();
+					const auto &area = analyzer->get_area_summary();
+					res.luts = (safe_target == "Generic Gates") ? (area.other_comb_count + area.lut_count) : area.lut_count;
+					res.ffs = area.ff_count;
+					res.inputs = analyzer->get_input_ports().size();
+					res.outputs = analyzer->get_output_ports().size();
+				}
+
+				jobs[mi].analyzer = std::move(analyzer);
+				jobs[mi].res = std::move(res);
+				jobs[mi].loaded = loaded;
+
+				const size_t done_now = done_count.fetch_add(1, std::memory_order_acq_rel) + 1;
+				if (!quiet || (!loaded && verbose)) {
+					std::lock_guard<std::mutex> lock(io_mu);
+					if (!quiet) {
+						std::cout << std::format("[{}/{}] Analyzed module '{}'...\n", done_now, total_modules,
+						                         decl.module_name);
+					}
+					if (!loaded && verbose) {
+						std::cerr << std::format("  Failed to synthesize module '{}': {}\n", decl.module_name, err);
 					}
 				}
 			}
+		};
 
-			results.push_back(std::move(res));
+		if (num_workers <= 1) {
+			worker_fn();
+		} else {
+			std::vector<std::thread> workers;
+			workers.reserve(num_workers);
+			for (size_t w = 0; w < num_workers; ++w) {
+				workers.emplace_back(worker_fn);
+			}
+			for (auto &th : workers) {
+				if (th.joinable()) {
+					th.join();
+				}
+			}
+		}
+
+		// Phase 2: Sequentially write in-place annotations after all Yosys workers finish
+		// (prevents concurrent writes to multi-module .sv files or rewriting while Yosys reads).
+		std::vector<module_result> results;
+		results.reserve(total_modules);
+		for (auto &job : jobs) {
+			if (job.loaded && job.analyzer) {
+				if (dry_run) {
+					job.res.success = true;
+				} else {
+					std::string up_err;
+					if (job.analyzer->update_verilog_file_annotations(job.res.source_file, job.res.annotated_ports,
+					                                                  up_err, cfg.port_depth_goal)) {
+						job.res.success = true;
+					} else {
+						job.res.err = up_err;
+					}
+				}
+			}
+			results.push_back(std::move(job.res));
 		}
 
 		size_t success_count = 0;
