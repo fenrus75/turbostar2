@@ -1892,6 +1892,67 @@ void test_parallel_update_timing(const fs::path & /*tmp_dir*/)
 	assert(read_all(proj / "src" / "mod_d.sv").find("// [timing:") != std::string::npos);
 }
 
+void test_synth_file_pragmas(const fs::path &tmp_dir)
+{
+	using verilog::fpga_project_settings;
+
+	// 1. Basic tokens, aliases, case-insensitivity, trailing comments, and ignoring `// synthesis`
+	{
+		auto p = fpga_project_settings::parse_synth_pragmas_from_source(
+		    "// synthesis translate_off\n"
+		    "//   SYNTH: noflatten, no_abc9 // large core\n"
+		    "module foo; endmodule\n");
+		assert(p.no_flatten.has_value() && *p.no_flatten == true);
+		assert(p.no_abc9.has_value() && *p.no_abc9 == true);
+	}
+	{
+		auto p = fpga_project_settings::parse_synth_pragmas_from_source(
+		    "// synth: flatten; abc9\n"
+		    "module small_leaf; endmodule\n");
+		assert(p.no_flatten.has_value() && *p.no_flatten == false);
+		assert(p.no_abc9.has_value() && *p.no_abc9 == false);
+	}
+	{
+		// `// synthesis ...` (Synopsys/IEEE pragma) must NOT be misinterpreted as `// synth:`
+		auto p = fpga_project_settings::parse_synth_pragmas_from_source(
+		    "// synthesis no_flatten\n"
+		    "// normal comment: no_flatten\n"
+		    "module bar; endmodule\n");
+		assert(!p.no_flatten.has_value());
+		assert(!p.no_abc9.has_value());
+	}
+	{
+		// Key=value forms and later line overriding earlier line
+		auto p = fpga_project_settings::parse_synth_pragmas_from_source(
+		    "// synth: no_flatten=1 no_abc9=true\n"
+		    "// synth: no_abc9=false\n");
+		assert(p.no_flatten.has_value() && *p.no_flatten == true);
+		assert(p.no_abc9.has_value() && *p.no_abc9 == false);
+	}
+
+	// 2. Module lookup by stem match and fallback scan
+	const fs::path dir = tmp_dir / "synth_pragma_files";
+	std::error_code ec;
+	fs::remove_all(dir, ec);
+	fs::create_directories(dir, ec);
+	const fs::path f1 = dir / "big_core.sv";
+	const fs::path f2 = dir / "helpers.sv";
+	write_text_file(f1, "// synth: no_flatten\nmodule big_core(input logic a); endmodule\n");
+	write_text_file(f2, "// synth: flatten no_abc9\nmodule inner_helper(input logic a); endmodule\n");
+	std::vector<std::string> files = {f1.string(), f2.string()};
+
+	auto p_core = fpga_project_settings::parse_synth_pragmas_for_module("big_core", files);
+	assert(p_core.no_flatten.has_value() && *p_core.no_flatten == true);
+	assert(!p_core.no_abc9.has_value());
+
+	auto p_helper = fpga_project_settings::parse_synth_pragmas_for_module("inner_helper", files);
+	assert(p_helper.no_flatten.has_value() && *p_helper.no_flatten == false);
+	assert(p_helper.no_abc9.has_value() && *p_helper.no_abc9 == true);
+
+	auto p_missing = fpga_project_settings::parse_synth_pragmas_for_module("does_not_exist", files);
+	assert(!p_missing.no_flatten.has_value() && !p_missing.no_abc9.has_value());
+}
+
 } // namespace
 
 int main()
@@ -1925,6 +1986,7 @@ int main()
 	test_yosys_ooc_synthesizer();
 	test_verilog_area_info(tmp_dir);
 	test_parallel_update_timing(tmp_dir);
+	test_synth_file_pragmas(tmp_dir);
 
 	fs::remove_all(tmp_dir, ec);
 	std::cout << "All test_verilog_security tests passed!\n";

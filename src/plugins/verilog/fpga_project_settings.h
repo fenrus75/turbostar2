@@ -201,6 +201,31 @@ public:
 	// Save modules configured with default hierarchical=true into turbostar.json / project.json
 	static bool save_hierarchical_modules(std::string_view project_root, std::span<const std::string> modules,
 	                                      std::string &out_path_used, std::string &out_error);
+
+	/**
+	 * @brief Per-file synthesis overrides parsed from `// synth: ...` comment pragmas in RTL files.
+	 *
+	 * Recognized tokens (case-insensitive, separated by whitespace/commas/semicolons):
+	 *   - `no_flatten` / `noflatten` / `no-flatten` -> no_flatten = true
+	 *   - `flatten`                                 -> no_flatten = false
+	 *   - `no_abc9` / `noabc9` / `no-abc9`          -> no_abc9 = true
+	 *   - `abc9`                                    -> no_abc9 = false
+	 * Precedence across all synthesis tools: explicit tool arg > file pragma > turbostar.json > default.
+	 */
+	struct synth_file_pragmas {
+		std::optional<bool> no_flatten;
+		std::optional<bool> no_abc9;
+	};
+
+	// Parse `// synth: ...` pragmas from in-memory SystemVerilog/Verilog source text.
+	[[nodiscard]] static synth_file_pragmas parse_synth_pragmas_from_source(std::string_view source);
+
+	// Parse `// synth: ...` pragmas from a single RTL source file path.
+	[[nodiscard]] static synth_file_pragmas parse_synth_pragmas_from_file(std::string_view safe_sv_path);
+
+	// Locate the source file declaring `module_name` within `source_files` and parse its `// synth:` pragmas.
+	[[nodiscard]] static synth_file_pragmas parse_synth_pragmas_for_module(std::string_view module_name,
+	                                                                       std::span<const std::string> source_files);
 };
 
 } // namespace verilog

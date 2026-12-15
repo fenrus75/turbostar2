@@ -305,12 +305,9 @@ std::string verilog_pnr_timing_tool::execute_with_handle(agentlib::tool_context 
 		}
 	}
 
-	if (args_.no_flatten.has_value()) {
-		cfg.no_flatten = *args_.no_flatten;
-	}
-	if (args_.no_abc9.has_value()) {
-		cfg.no_abc9 = *args_.no_abc9;
-	}
+	const auto file_pragmas = verilog::fpga_project_settings::parse_synth_pragmas_for_module(cfg.top_module, sources);
+	cfg.no_flatten = args_.no_flatten.value_or(file_pragmas.no_flatten.value_or(cfg.no_flatten));
+	cfg.no_abc9 = args_.no_abc9.value_or(file_pragmas.no_abc9.value_or(cfg.no_abc9));
 
 	handle.set_stage(std::format("Synthesizing & routing {}", cfg.top_module));
 	if (!analyzer.synthesize_and_route(

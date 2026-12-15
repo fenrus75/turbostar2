@@ -235,9 +235,12 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 		const bool use_slang = verilog::fpga_project_settings::yosys_supports_slang(yosys_bin);
 
 		// Default no_flatten=true for verilog_area_info so OOC parallel synthesis + exact
-		// post-flatten per-instance prefix attribution always runs unless explicitly disabled.
-		const bool effective_no_flatten = args_.no_flatten.value_or(true);
-		const bool effective_no_abc9 = args_.no_abc9.value_or(cfg.no_abc9);
+		// post-flatten per-instance prefix attribution always runs unless explicitly disabled
+		// via tool arg or `// synth: flatten` file pragma.
+		const auto file_pragmas =
+		    verilog::fpga_project_settings::parse_synth_pragmas_for_module(target_mod, active_sources);
+		const bool effective_no_flatten = args_.no_flatten.value_or(file_pragmas.no_flatten.value_or(true));
+		const bool effective_no_abc9 = args_.no_abc9.value_or(file_pragmas.no_abc9.value_or(cfg.no_abc9));
 
 		static std::atomic<uint64_t> area_seq{0};
 		const fs::path work_tmp = get_sandbox_safe_tmp_dir(project_root);

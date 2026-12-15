@@ -1,4 +1,5 @@
 #include "plugins/verilog/fpga_project_settings.h"
+#include "plugins/verilog/verilog_module_scanner.h"
 #include "fs_utils.h"
 
 #include <cctype>
@@ -1399,6 +1400,130 @@ bool fpga_project_settings::save_hierarchical_modules(std::string_view project_r
 	out << j.dump(2) << "\n";
 	out_path_used = target_path.string();
 	return true;
+}
+
+fpga_project_settings::synth_file_pragmas fpga_project_settings::parse_synth_pragmas_from_source(std::string_view source)
+{
+	synth_file_pragmas out;
+	auto to_lower_str = [](std::string_view sv) -> std::string {
+		std::string s(sv);
+		for (char &c : s) {
+			c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+		}
+		return s;
+	};
+
+	size_t pos = 0;
+	while (pos < source.size()) {
+		size_t nl = source.find('\n', pos);
+		std::string_view line = (nl == std::string_view::npos) ? source.substr(pos) : source.substr(pos, nl - pos);
+		pos = (nl == std::string_view::npos) ? source.size() : (nl + 1);
+
+		while (!line.empty() && (line.front() == ' ' || line.front() == '\t' || line.front() == '\r')) {
+			line.remove_prefix(1);
+		}
+		if (!line.starts_with("//")) {
+			continue;
+		}
+		line.remove_prefix(2);
+		while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) {
+			line.remove_prefix(1);
+		}
+		if (line.size() < 6 || to_lower_str(line.substr(0, 6)) != "synth:") {
+			continue;
+		}
+		line.remove_prefix(6);
+
+		// Stop at a trailing `//` inline comment if present (e.g. `// synth: no_flatten // large core`)
+		const size_t trailing_comment = line.find("//");
+		if (trailing_comment != std::string_view::npos) {
+			line = line.substr(0, trailing_comment);
+		}
+
+		// Tokenize on whitespace, commas, and semicolons.
+		size_t i = 0;
+		while (i < line.size()) {
+			while (i < line.size() && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r' ||
+			                           line[i] == ',' || line[i] == ';')) {
+				++i;
+			}
+			const size_t start = i;
+			while (i < line.size() && line[i] != ' ' && line[i] != '\t' && line[i] != '\r' &&
+			       line[i] != ',' && line[i] != ';') {
+				++i;
+			}
+			if (i <= start) {
+				break;
+			}
+			const std::string tok = to_lower_str(line.substr(start, i - start));
+			if (tok == "no_flatten" || tok == "noflatten" || tok == "no-flatten" ||
+			    tok == "no_flatten=true" || tok == "no_flatten=1" ||
+			    tok == "noflatten=true" || tok == "noflatten=1" ||
+			    tok == "flatten=false" || tok == "flatten=0") {
+				out.no_flatten = true;
+			} else if (tok == "flatten" || tok == "flatten=true" || tok == "flatten=1" ||
+			           tok == "no_flatten=false" || tok == "no_flatten=0" ||
+			           tok == "noflatten=false" || tok == "noflatten=0") {
+				out.no_flatten = false;
+			} else if (tok == "no_abc9" || tok == "noabc9" || tok == "no-abc9" ||
+			           tok == "no_abc9=true" || tok == "no_abc9=1" ||
+			           tok == "noabc9=true" || tok == "noabc9=1" ||
+			           tok == "abc9=false" || tok == "abc9=0") {
+				out.no_abc9 = true;
+			} else if (tok == "abc9" || tok == "abc9=true" || tok == "abc9=1" ||
+			           tok == "no_abc9=false" || tok == "no_abc9=0" ||
+			           tok == "noabc9=false" || tok == "noabc9=0") {
+				out.no_abc9 = false;
+			}
+		}
+	}
+	return out;
+}
+
+fpga_project_settings::synth_file_pragmas fpga_project_settings::parse_synth_pragmas_from_file(
+    std::string_view safe_sv_path)
+{
+	if (safe_sv_path.empty()) {
+		return {};
+	}
+	std::ifstream ifs{std::string(safe_sv_path)};
+	if (!ifs.is_open()) {
+		return {};
+	}
+	std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+	return parse_synth_pragmas_from_source(content);
+}
+
+fpga_project_settings::synth_file_pragmas fpga_project_settings::parse_synth_pragmas_for_module(
+    std::string_view module_name, std::span<const std::string> source_files)
+{
+	if (module_name.empty() || source_files.empty()) {
+		return {};
+	}
+
+	// Fast path: check files whose stem matches module_name first (avoids scanning every file in large projects).
+	for (const auto &path : source_files) {
+		fs::path p(path);
+		if (p.stem().string() == module_name) {
+			std::vector<std::string> single = {path};
+			auto decls = verilog_module_scanner::discover_modules_in_files(single);
+			for (const auto &d : decls) {
+				if (d.module_name == module_name) {
+					return parse_synth_pragmas_from_file(d.source_file);
+				}
+			}
+		}
+	}
+
+	// Fallback: scan all source_files for a module declared in a differently named file.
+	std::vector<std::string> all_files(source_files.begin(), source_files.end());
+	auto decls = verilog_module_scanner::discover_modules_in_files(all_files);
+	for (const auto &d : decls) {
+		if (d.module_name == module_name) {
+			return parse_synth_pragmas_from_file(d.source_file);
+		}
+	}
+	return {};
 }
 
 } // namespace verilog

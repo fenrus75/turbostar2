@@ -1261,8 +1261,9 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 		}
 	}
 
-	const bool effective_no_flatten = args_.no_flatten.value_or(cfg.no_flatten);
-	const bool effective_no_abc9 = args_.no_abc9.value_or(cfg.no_abc9);
+	const auto file_pragmas = verilog::fpga_project_settings::parse_synth_pragmas_for_module(target_mod, active_sources);
+	const bool effective_no_flatten = args_.no_flatten.value_or(file_pragmas.no_flatten.value_or(cfg.no_flatten));
+	const bool effective_no_abc9 = args_.no_abc9.value_or(file_pragmas.no_abc9.value_or(cfg.no_abc9));
 	std::string synth_pass = verilog::fpga_project_settings::build_yosys_fpga_synth_script({
 	    .target = cfg.target,
 	    .top_module = target_mod,

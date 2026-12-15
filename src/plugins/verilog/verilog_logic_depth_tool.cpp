@@ -125,8 +125,12 @@ std::string verilog_logic_depth_tool::execute(agentlib::tool_context &ctx)
 		}
 		args_.requested_module = resolved_module;
 
-		const bool effective_no_flatten = args_.no_flatten.value_or(cfg.no_flatten);
-		const bool effective_no_abc9 = args_.no_abc9.value_or(cfg.no_abc9);
+		const auto file_pragmas =
+		    !args_.safe_file.empty()
+		        ? verilog::fpga_project_settings::parse_synth_pragmas_from_file(args_.safe_file)
+		        : verilog::fpga_project_settings::parse_synth_pragmas_for_module(args_.requested_module, sources);
+		const bool effective_no_flatten = args_.no_flatten.value_or(file_pragmas.no_flatten.value_or(cfg.no_flatten));
+		const bool effective_no_abc9 = args_.no_abc9.value_or(file_pragmas.no_abc9.value_or(cfg.no_abc9));
 		loaded = analyzer.synthesize_and_load(args_.requested_module, sources, target_mode, err,
 		                                      ctx.default_tool_timeout_sec(), nullptr,
 		                                      effective_no_flatten, effective_no_abc9);

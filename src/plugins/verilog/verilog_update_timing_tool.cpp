@@ -183,9 +183,13 @@ std::string verilog_update_timing_tool::execute_with_handle(agentlib::tool_conte
 			if (!args_.safe_netlist.empty()) {
 				loaded = analyzer->load_from_file(args_.safe_netlist, err, decl.module_name);
 			} else {
+				const auto file_pragmas =
+				    verilog::fpga_project_settings::parse_synth_pragmas_from_file(decl.source_file);
+				const bool mod_no_flatten = file_pragmas.no_flatten.value_or(cfg.no_flatten);
+				const bool mod_no_abc9 = file_pragmas.no_abc9.value_or(cfg.no_abc9);
 				loaded = analyzer->synthesize_and_load(decl.module_name, sv_files, target_mode, err,
 				                                       args_.timeout_sec, [&handle]() { return handle.is_cancelled(); },
-				                                       cfg.no_flatten, cfg.no_abc9);
+				                                       mod_no_flatten, mod_no_abc9);
 			}
 
 			update_stat st;
