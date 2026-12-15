@@ -159,8 +159,11 @@ public:
 
 	// Plan automatic router1/router2 selection and alternate-router probe seed allocation:
 	// - If safe_extra_pnr_args already specifies --router, honors it unconditionally (no probe).
-	// - Otherwise on ecp5/ice40: >= 50% device LUTs -> primary=router2, < 50% -> primary=router1,
-	//   always running 1 alternate-router probe (added on top when asked_seeds < 4, absorbed when >= 4).
+	// - Otherwise on ecp5/ice40:
+	//   - > 85% device LUTs: primary=router2, skip router1 probe completely (unroutable/thrashing).
+	//   - 50..85% device LUTs: primary=router2 + 1 time-capped router1 probe.
+	//   - < 50% device LUTs: primary=router1 + 1 time-capped router2 probe.
+	//   - When probing: adds +1 seed over asked when asked < 4, absorbs into asked when asked >= 4.
 	[[nodiscard]] static router_plan plan_router_strategy(std::string_view target,
 	                                                      std::string_view safe_extra_pnr_args,
 	                                                      double estimated_lut_pct,

@@ -1771,13 +1771,32 @@ void test_verilog_area_info(const fs::path &tmp_dir)
 		assert(p_hi4.primary_router == "router2" && p_hi4.probe_router == "router1");
 		assert(p_hi4.primary_seeds == 3 && p_hi4.run_probe);
 
-		// >= 50% LUTs, asked == 8 (>= 4) -> 7 primary + 1 probe = 8
+		// >= 50% and <= 85% LUTs, asked == 8 (>= 4) -> 7 primary + 1 probe = 8
 		auto p_hi8 = nextpnr_timing_analyzer::plan_router_strategy("ecp5", "", 85.0, 8);
-		assert(p_hi8.primary_seeds == 7 && p_hi8.run_probe);
+		assert(p_hi8.primary_router == "router2" && p_hi8.primary_seeds == 7 && p_hi8.run_probe);
+
+		// > 85% LUTs -> skip router1 probe completely, all seeds go to router2
+		auto p_dense = nextpnr_timing_analyzer::plan_router_strategy("ecp5", "", 88.5, 4);
+		assert(p_dense.primary_router == "router2" && !p_dense.run_probe && p_dense.primary_seeds == 4);
 
 		// Generic target -> no router override/probe
 		auto p_gen = nextpnr_timing_analyzer::plan_router_strategy("generic", "", 80.0, 4);
 		assert(!p_gen.run_probe && p_gen.primary_router.empty() && p_gen.primary_seeds == 4);
+
+		// Verify dynamic cancellation predicate aborts execute_command_sync promptly (< 2s on a 30s sleep)
+		std::atomic<bool> cancel_flag{false};
+		std::thread canceller([&]() {
+			std::this_thread::sleep_for(std::chrono::milliseconds(300));
+			cancel_flag.store(true, std::memory_order_release);
+		});
+		auto t0 = std::chrono::steady_clock::now();
+		std::string cancel_out = fs_utils::execute_command_sync(
+		    "python3 -c 'import time; time.sleep(30)'", 60,
+		    [&]() { return cancel_flag.load(std::memory_order_acquire); });
+		canceller.join();
+		double cancel_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+		assert(cancel_sec < 3.0);
+		assert(cancel_out.find("Command cancelled") != std::string::npos);
 	}
 }
 

@@ -988,6 +988,14 @@ nextpnr_timing_analyzer::router_plan nextpnr_timing_analyzer::plan_router_strate
 		return plan;
 	}
 
+	if (estimated_lut_pct > 85.0) {
+		// Above 85% LUT utilization, router1 almost always thrashes without converging;
+		// dedicate all seeds to router2 and skip the router1 probe completely.
+		plan.primary_router = "router2";
+		plan.run_probe = false;
+		return plan;
+	}
+
 	plan.primary_router = (estimated_lut_pct >= 50.0) ? "router2" : "router1";
 	plan.probe_router = (plan.primary_router == "router2") ? "router1" : "router2";
 	plan.run_probe = true;
@@ -1449,7 +1457,8 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 						best_seed_so_far = seed;
 					}
 					if (primary_done_count.fetch_add(1, std::memory_order_acq_rel) + 1 >= primary_wave1_end) {
-						probe_deadline_sec.store(std::max(5.0, 1.10 * primary_max_sec), std::memory_order_release);
+						const double extra_grace = std::clamp(0.10 * primary_max_sec, 5.0, 20.0);
+						probe_deadline_sec.store(primary_max_sec + extra_grace, std::memory_order_release);
 						all_primary_done.store(true, std::memory_order_release);
 					}
 				}
@@ -1670,8 +1679,14 @@ std::string nextpnr_timing_analyzer::generate_timing_markdown(bool reg_to_reg_on
 			                  cd.domain_name, cd.constraint_mhz, fmax_str, slack_str, status);
 		}
 		if (!primary_router_.empty()) {
-			std::string util_note =
-			    router_lut_pct_ > 0.0 ? std::format("auto: {:.1f}% LUTs", router_lut_pct_) : std::string("auto");
+			std::string util_note;
+			if (router_lut_pct_ > 85.0 && !probe_ran_) {
+				util_note = std::format("auto: {:.1f}% LUTs, router1 skipped >85%", router_lut_pct_);
+			} else if (router_lut_pct_ > 0.0) {
+				util_note = std::format("auto: {:.1f}% LUTs", router_lut_pct_);
+			} else {
+				util_note = "auto";
+			}
 			md += std::format("\n*Router: `{}` ({})", primary_router_, util_note);
 			if (seed_fmax_results_.size() > 1) {
 				md += std::format(" | Per-seed Fmax ({} seeds): ", seed_fmax_results_.size());
