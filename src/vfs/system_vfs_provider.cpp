@@ -731,6 +731,61 @@ system_vfs_provider::system_vfs_provider()
 		return project_template_manager::render_systemverilog_agents_md(proj_name);
 	});
 
+	// Static Reference: system://verilog/pragmas.md
+	register_description("verilog/pragmas.md",
+	                     "Reference for all TurboStar SystemVerilog inline comment pragmas (// synth:, // formal:, // formal-ok:, // [timing:]).");
+	register_generator("verilog/pragmas.md", [](const std::string &) -> std::string {
+		return R"MD(# TurboStar SystemVerilog Comment Pragmas Reference
+
+TurboStar recognizes lightweight `//` comment pragmas inside `.sv`/`.v` and `formal/*_props.sv` files so per-module synthesis and verification settings live right next to the RTL.
+
+---
+
+## 1. Per-File Synthesis Pragmas (`// synth: ...`)
+
+Place at the top of any RTL `.sv`/`.v` file. Honored across `verilog_compile`, `verilog_pnr_timing`, `verilog_logic_depth`, `verilog_update_timing`, `verilog_area_info`, and `turbostar-verilog` CLI.
+
+**Precedence:** `explicit tool arg > // synth: file pragma > turbostar.json > default`
+
+| Pragma | Aliases | Effect |
+| :--- | :--- | :--- |
+| `// synth: no_flatten` | `noflatten`, `no-flatten`, `no_flatten=true`, `flatten=false` | Keeps module hierarchy during Yosys LUT mapping and enables parallel cached Out-of-Context (OOC) synthesis, flattening only after mapping. Use on large hierarchical cores/subsystems where flat `abc9` is slow. |
+| `// synth: flatten` | `flatten=true`, `no_flatten=false` | Forces flat synthesis for this file even when `turbostar.json` sets `no_flatten: true` (or in `verilog_area_info`, which defaults to `no_flatten=true`). Use on small modules with tiny helper submodules. |
+| `// synth: no_abc9` | `noabc9`, `no-abc9`, `no_abc9=true`, `abc9=false` | Replaces Yosys `abc9` with classic `abc -lut {4,6}` (faster; avoids `abc9` stalls on dense/complex cones). |
+| `// synth: abc9` | `abc9=true`, `no_abc9=false` | Forces `abc9` LUT mapping even when `turbostar.json` sets `no_abc9: true`. |
+
+Multiple tokens can be combined on one line (whitespace, comma, or semicolon separated) with an optional trailing `//` comment:
+```systemverilog
+// synth: no_flatten, no_abc9 // large out-of-order core
+```
+*Note: TurboStar intentionally uses `// synth:` rather than `// synthesis ...` so Verilator, Yosys `read_verilog`, and `read_slang` do not emit unknown Synopsys/IEEE synthesis pragma warnings.*
+
+---
+
+## 2. Per-Module Formal Pragmas (`// formal: ...`)
+
+Place at the top of `formal/<module>_props.sv`. Honored by `verilog_formal` (both single-module and whole-project runs).
+
+**Precedence:** `explicit tool arg > // formal: pragma > tool default`
+
+| Pragma | Effect |
+| :--- | :--- |
+| `// formal: depth=N` | Sets the BMC / k-induction step depth for this property module (e.g., `depth=40`). |
+| `// formal: timeout=T` | Extends the SymbiYosys timeout in seconds (up to `3600`) for slow proofs/BMC runs. |
+| `// formal: solver=S` | Selects the SMT solver (`bitwuzla`, `yices`, or `z3`). |
+| `// formal: mode=M` | Overrides the default formal mode (`prove`, `bmc`, `cover`, or `all`). |
+| `// formal: mutations=N` | Overrides the mutation-testing mutant budget for `mode="mutate"` / `mode="gaps"`. |
+| `// formal: ignore_outputs=p1,p2 // <reason>` | Waives intentionally unverified output ports from formal output-coverage checks. |
+| `assume(...); // formal-ok: <reason>` | Inline waiver on an `assume` line documenting an intentional input constraint (silences over-constraining warnings). |
+
+---
+
+## 3. Managed Port Timing Annotations (`// [timing: ...]`)
+
+Automatically written and refreshed in-place on module port lines by `verilog_update_timing` (e.g., `// [timing: 0 -> Reg]`, `// [timing: 14 <- Reg]`, `// [timing: clock]`, `// [timing: const]`, `// [timing: FLOATING]`). Do not edit manually; re-run `verilog_update_timing` after RTL changes.
+)MD";
+	});
+
 	// Static Template: system://verilog/bram_template.sv
 	register_description("verilog/bram_template.sv",
 	                     "Proven synchronous-read simple dual-port Block RAM (BRAM) starter template for Yosys/FPGA (iCE40/ECP5).");
