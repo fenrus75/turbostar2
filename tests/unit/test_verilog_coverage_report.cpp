@@ -1,5 +1,6 @@
 // Tested source file: src/plugins/verilog/verilog_coverage_report.cpp
 #include "plugins/verilog/verilog_coverage_report.h"
+#include "plugins/verilog/fpga_project_settings.h"
 #include "plugins/verilog/verilog_module_scanner.h"
 #include "test_watchdog.h"
 
@@ -343,6 +344,56 @@ int main()
 		std::string gdet = verilog::verilog_coverage_report::format_gate_toggle_detailed_markdown(gstats, 1, 2, 1, "LUT4/DFF");
 		assert(gdet.find("`src/tog_alu.sv:4`") != std::string::npos);
 		assert(gdet.find("`input logic [3:0] in1,`") != std::string::npos);
+	}
+
+	// 8. SystemVerilog covergroup / coverpoint / cross parsing, multi-TB merging, and formatting
+	{
+		fs::path cg_dat1 = tmp_root / "cg_tb1.dat";
+		fs::path cg_dat2 = tmp_root / "cg_tb2.dat";
+		{
+			std::ofstream out(cg_dat1, std::ios::binary);
+			out << "# SystemC::Coverage-3\n";
+			out << "C '\x01" "t\x02" "covergroup\x01" "page\x02" "v_covergroup/tb.cg_alu\x01" "f\x02" "tb/alu_tb.sv\x01" "l\x02" "12\x01" "B\x02" "add\x01" "h\x02" "tb.cg_alu.cp_op.add' 3\n";
+			out << "C '\x01" "t\x02" "covergroup\x01" "page\x02" "v_covergroup/tb.cg_alu\x01" "f\x02" "tb/alu_tb.sv\x01" "l\x02" "12\x01" "B\x02" "sub\x01" "h\x02" "tb.cg_alu.cp_op.sub' 0\n";
+			out << "C '\x01" "t\x02" "covergroup\x01" "page\x02" "v_covergroup/tb.cg_alu\x01" "f\x02" "tb/alu_tb.sv\x01" "l\x02" "14\x01" "B\x02" "<add,zero>\x01" "C\x02" "1\x01" "h\x02" "tb.cg_alu.op_x_zero.<add,zero>' 1\n";
+			out << "C '\x01" "t\x02" "covergroup\x01" "page\x02" "v_covergroup/tb.cg_alu\x01" "f\x02" "tb/alu_tb.sv\x01" "l\x02" "14\x01" "B\x02" "<sub,zero>\x01" "C\x02" "1\x01" "h\x02" "tb.cg_alu.op_x_zero.<sub,zero>' 0\n";
+		}
+		{
+			std::ofstream out(cg_dat2, std::ios::binary);
+			out << "# SystemC::Coverage-3\n";
+			out << "C '\x01" "t\x02" "covergroup\x01" "page\x02" "v_covergroup/tb.cg_alu\x01" "f\x02" "tb/alu_tb.sv\x01" "l\x02" "12\x01" "B\x02" "add\x01" "h\x02" "tb.cg_alu.cp_op.add' 2\n";
+			out << "C '\x01" "t\x02" "covergroup\x01" "page\x02" "v_covergroup/tb.cg_alu\x01" "f\x02" "tb/alu_tb.sv\x01" "l\x02" "12\x01" "B\x02" "sub\x01" "h\x02" "tb.cg_alu.cp_op.sub' 4\n";
+			out << "C '\x01" "t\x02" "covergroup\x01" "page\x02" "v_covergroup/tb.cg_alu\x01" "f\x02" "tb/alu_tb.sv\x01" "l\x02" "14\x01" "B\x02" "<add,zero>\x01" "C\x02" "1\x01" "h\x02" "tb.cg_alu.op_x_zero.<add,zero>' 0\n";
+			out << "C '\x01" "t\x02" "covergroup\x01" "page\x02" "v_covergroup/tb.cg_alu\x01" "f\x02" "tb/alu_tb.sv\x01" "l\x02" "14\x01" "B\x02" "<sub,zero>\x01" "C\x02" "1\x01" "h\x02" "tb.cg_alu.op_x_zero.<sub,zero>' 0\n";
+		}
+		std::vector<fs::path> cg_dats = {cg_dat1, cg_dat2};
+		auto cgs = verilog::verilog_coverage_report::parse_covergroups(tmp_root, cg_dats);
+		assert(cgs.size() == 1);
+		assert(cgs[0].covergroup_name == "tb.cg_alu");
+		assert(cgs[0].hit_bins == 3 && cgs[0].total_bins == 4);
+		assert(cgs[0].coverpoints.size() == 2);
+
+		std::string cg_sum = verilog::verilog_coverage_report::format_summary_markdown({}, 2, false, {}, cgs);
+		assert(cg_sum.find("Functional Coverage (Covergroups)") != std::string::npos);
+		assert(cg_sum.find("`cp_op`") != std::string::npos);
+		assert(cg_sum.find("100.0% (2/2)") != std::string::npos);
+		assert(cg_sum.find("`op_x_zero` (cross)") != std::string::npos);
+		assert(cg_sum.find("`<sub,zero>`") != std::string::npos);
+		assert(cg_sum.find("**75.0% (3/4)**") != std::string::npos);
+
+		std::string cg_det = verilog::verilog_coverage_report::format_detailed_markdown({}, 2, {}, cgs);
+		assert(cg_det.find("## Functional Coverage — Covergroups (75.0%, 3/4 bins hit)") != std::string::npos);
+		assert(cg_det.find("HIT (5x)") != std::string::npos);
+		assert(cg_det.find("MISSED (0x)") != std::string::npos);
+
+		// Verify fpga_project_settings::format_summary annotates Verilator covergroup support
+		verilog::fpga_target_config fcfg;
+		verilog::fpga_system_tools ftools;
+		ftools.verilator_path = "/usr/bin/verilator";
+		ftools.verilator_version = "Verilator 5.055";
+		ftools.verilator_has_covergroups = true;
+		std::string fsum = verilog::fpga_project_settings::format_summary(fcfg, ftools, {});
+		assert(fsum.find("*(supports covergroups)*") != std::string::npos);
 	}
 
 	fs::remove_all(tmp_root);

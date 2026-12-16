@@ -45,6 +45,7 @@ struct fpga_system_tools {
 	// Core simulation & lint toolchain
 	std::string verilator_path;
 	std::string verilator_version;
+	bool verilator_has_covergroups{false};
 	std::string verilator_coverage_path;
 	std::string cxx_compiler_path;
 	std::string make_path;
@@ -133,6 +134,9 @@ public:
 
 	// Cached probe for whether `yosys_bin -m slang` supports `read_slang`.
 	static bool yosys_supports_slang(std::string_view yosys_bin);
+
+	// Cached probe for whether `verilator_bin` supports SystemVerilog `covergroup` / `coverpoint`.
+	static bool verilator_supports_covergroups(std::string_view verilator_bin);
 
 	/**
 	 * @brief Parameters for constructing a Yosys FPGA target synthesis pipeline.

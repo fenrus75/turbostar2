@@ -30,6 +30,31 @@ struct formal_coverpoint {
 	std::string snippet;
 };
 
+struct covergroup_bin_stats {
+	std::string bin_name;
+	std::string rel_file;
+	int line{0};
+	uint64_t hits{0};
+	bool is_cross{false};
+};
+
+struct coverpoint_stats {
+	std::string coverpoint_name;
+	bool is_cross{false};
+	size_t hit_bins{0};
+	size_t total_bins{0};
+	std::vector<covergroup_bin_stats> bins;
+};
+
+struct covergroup_stats {
+	std::string covergroup_name;
+	std::string rel_file;
+	size_t hit_bins{0};
+	size_t total_bins{0};
+	double coverage_pct{0.0};
+	std::vector<coverpoint_stats> coverpoints;
+};
+
 struct module_coverage_stats {
 	std::string module_name;
 	std::string rel_file;
@@ -120,19 +145,26 @@ public:
 		std::span<const std::string> formal_files,
 		std::span<const std::filesystem::path> dat_files);
 
+	// Parse and merge SystemVerilog covergroup / coverpoint / cross bins (t=covergroup) across Verilator .dat files.
+	static std::vector<covergroup_stats> parse_covergroups(
+		const std::filesystem::path &project_root,
+		std::span<const std::filesystem::path> dat_files);
+
 	// Format compact per-module coverage table for inline tool / CLI output.
 	static std::string format_summary_markdown(
 		std::span<const module_coverage_stats> stats,
 		size_t merged_tb_count,
 		bool include_vfs_pointer,
-		std::span<const formal_coverpoint> formal_covers = {});
+		std::span<const formal_coverpoint> formal_covers = {},
+		std::span<const covergroup_stats> covergroups = {});
 
 	// Format detailed per-module uncovered line ranges + RTL snippets + untoggled ports
 	// for system://verilog/coverage.md (or CLI detailed output).
 	static std::string format_detailed_markdown(
 		std::span<const module_coverage_stats> stats,
 		size_t merged_tb_count,
-		std::span<const formal_coverpoint> formal_covers = {});
+		std::span<const formal_coverpoint> formal_covers = {},
+		std::span<const covergroup_stats> covergroups = {});
 
 	// Persist the detailed report to <project_tmp>/verilog_coverage.md so system://verilog/coverage.md serves it.
 	static bool write_report_file(const std::filesystem::path &report_path, std::string_view markdown);

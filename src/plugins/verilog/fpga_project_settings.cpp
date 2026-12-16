@@ -397,6 +397,38 @@ bool fpga_project_settings::yosys_supports_slang(std::string_view yosys_bin)
 	return supported;
 }
 
+bool fpga_project_settings::verilator_supports_covergroups(std::string_view verilator_bin)
+{
+	if (verilator_bin.empty()) {
+		return false;
+	}
+	static std::mutex cache_mutex;
+	static std::map<std::string, bool> cache;
+	std::string key(verilator_bin);
+	{
+		std::lock_guard<std::mutex> lock(cache_mutex);
+		if (auto it = cache.find(key); it != cache.end()) {
+			return it->second;
+		}
+	}
+
+	// Probe via a tiny temporary .sv file (works inside systemd-run PrivateTmp=true as well)
+	std::string probe_cmd = fs_utils::format_command(
+		"f=$(mktemp /tmp/vlt_cg_XXXXXX.sv) && "
+		"printf 'module _cg_probe; logic x; covergroup cg; cp: coverpoint x {{ bins b0 = {{0}}; }} endgroup cg c = new(); endmodule\\n' > \"$f\" && "
+		"{} --lint-only --coverage-user \"$f\" >/dev/null 2>&1 && echo CG_OK; rm -f \"$f\"",
+		key
+	);
+	std::string probe_out = fs_utils::execute_command_sync(probe_cmd, 5);
+	const bool supported = (probe_out.find("CG_OK") != std::string::npos);
+
+	{
+		std::lock_guard<std::mutex> lock(cache_mutex);
+		cache[key] = supported;
+	}
+	return supported;
+}
+
 std::string fpga_project_settings::build_yosys_fpga_synth_script(const yosys_synth_options &opts)
 {
 	std::string_view synth_cmd;
@@ -555,6 +587,9 @@ fpga_system_tools fpga_project_settings::detect_system_tools(std::string_view co
 
 	if (probe_versions) {
 		tools.verilator_version = probe_tool_version(tools.verilator_path, "--version");
+		if (!tools.verilator_path.empty()) {
+			tools.verilator_has_covergroups = verilator_supports_covergroups(tools.verilator_path);
+		}
 		tools.yosys_version = probe_tool_version(tools.yosys_path, "-V");
 		if (!tools.yosys_path.empty()) {
 			tools.yosys_has_slang = yosys_supports_slang(tools.yosys_path);
@@ -875,7 +910,9 @@ std::string fpga_project_settings::format_summary(const fpga_target_config &cfg,
 	};
 
 	md += "\n### System EDA Environment\n";
-	md += std::format("- **Verilator**: {}\n", fmt_tool_entry(tools.verilator_path, tools.verilator_version));
+	md += std::format("- **Verilator**: {}{}\n",
+	                  fmt_tool_entry(tools.verilator_path, tools.verilator_version),
+	                  tools.verilator_has_covergroups ? " *(supports covergroups)*" : "");
 	md += std::format("- **Verilator Coverage (`verilator_coverage`)**: {}\n",
 	                  tools.verilator_coverage_path.empty() ? "*Not found* (needed for `coverage=true` / `gate_toggles=true`)"
 	                                                        : std::format("`{}`", tools.verilator_coverage_path));

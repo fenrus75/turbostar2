@@ -451,6 +451,183 @@ std::vector<formal_coverpoint> verilog_coverage_report::parse_formal_coverpoints
 	return results;
 }
 
+std::vector<covergroup_stats> verilog_coverage_report::parse_covergroups(
+	const fs::path &project_root,
+	std::span<const fs::path> dat_files)
+{
+	if (dat_files.empty()) {
+		return {};
+	}
+	std::error_code ec;
+	fs::path canon_root = fs::weakly_canonical(project_root, ec);
+	if (ec) {
+		canon_root = project_root;
+		ec.clear();
+	}
+
+	auto make_rel = [&](std::string_view raw_file) -> std::string {
+		if (raw_file.empty()) {
+			return "";
+		}
+		fs::path p(raw_file);
+		fs::path full = p.is_absolute() ? p : (canon_root / p);
+		fs::path canon = fs::weakly_canonical(full, ec);
+		if (!ec) {
+			fs::path rel = fs::relative(canon, canon_root, ec);
+			if (!ec && !rel.empty() && !rel.generic_string().starts_with("..")) {
+				return rel.generic_string();
+			}
+		}
+		ec.clear();
+		return p.generic_string();
+	};
+
+	struct bin_accum {
+		std::string rel_file;
+		int line{0};
+		uint64_t hits{0};
+		bool is_cross{false};
+	};
+	// Key: cg_name -> cp_name -> bin_name -> bin_accum
+	std::map<std::string, std::map<std::string, std::map<std::string, bin_accum>>> groups;
+	std::map<std::string, std::string> cg_files;
+
+	for (const auto &dat_path : dat_files) {
+		std::ifstream in(dat_path, std::ios::binary);
+		if (!in.is_open()) continue;
+		std::string line;
+		while (std::getline(in, line)) {
+			if (!line.starts_with("C '")) continue;
+			size_t end_q = line.rfind('\'');
+			if (end_q == std::string::npos || end_q <= 3) continue;
+			uint64_t count = 0;
+			try {
+				std::string_view cnt_sv(line.data() + end_q + 1, line.size() - end_q - 1);
+				while (!cnt_sv.empty() && (cnt_sv.front() == ' ' || cnt_sv.front() == '\t')) {
+					cnt_sv.remove_prefix(1);
+				}
+				if (!cnt_sv.empty()) count = std::stoull(std::string(cnt_sv));
+			} catch (...) {
+				continue;
+			}
+
+			std::string_view body(line.data() + 3, end_q - 3);
+			std::string_view f_file, f_line, f_type, f_page, f_bin, f_hier, f_cross;
+			size_t pos = 0;
+			while (pos < body.size()) {
+				size_t kstart = body.find('\x01', pos);
+				if (kstart == std::string_view::npos) break;
+				size_t vsep = body.find('\x02', kstart + 1);
+				if (vsep == std::string_view::npos) break;
+				size_t next_k = body.find('\x01', vsep + 1);
+				std::string_view key = body.substr(kstart + 1, vsep - kstart - 1);
+				std::string_view val = (next_k == std::string_view::npos)
+					? body.substr(vsep + 1)
+					: body.substr(vsep + 1, next_k - vsep - 1);
+				pos = (next_k == std::string_view::npos) ? body.size() : next_k;
+
+				if (key == "f") f_file = val;
+				else if (key == "l") f_line = val;
+				else if (key == "t") f_type = val;
+				else if (key == "page") f_page = val;
+				else if (key == "B") f_bin = val;
+				else if (key == "h") f_hier = val;
+				else if (key == "C") f_cross = val;
+			}
+
+			const bool is_cg = (f_type == "covergroup") || f_page.starts_with("v_covergroup/");
+			if (!is_cg) continue;
+
+			// Covergroup name: substring after "v_covergroup/" in page, e.g. "t.cg"
+			std::string cg_name;
+			if (size_t slash = f_page.find('/'); slash != std::string_view::npos && slash + 1 < f_page.size()) {
+				cg_name = std::string(f_page.substr(slash + 1));
+			} else if (!f_page.empty()) {
+				cg_name = std::string(f_page);
+			} else {
+				cg_name = "covergroup";
+			}
+
+			// Bin name from B=<bin> (or last dot-segment of h=...)
+			std::string bin_name = std::string(f_bin);
+			if (bin_name.empty() && !f_hier.empty()) {
+				size_t dot = f_hier.rfind('.');
+				bin_name = (dot != std::string_view::npos) ? std::string(f_hier.substr(dot + 1)) : std::string(f_hier);
+			}
+			if (bin_name.empty()) {
+				bin_name = "bin";
+			}
+
+			// Coverpoint/cross name: strip `<cg_name>.` prefix and `.<bin_name>` suffix from h=...
+			std::string cp_name;
+			if (!f_hier.empty()) {
+				std::string_view hv = f_hier;
+				if (hv.starts_with(cg_name) && hv.size() > cg_name.size() && hv[cg_name.size()] == '.') {
+					hv.remove_prefix(cg_name.size() + 1);
+				}
+				if (hv.ends_with(bin_name) && hv.size() > bin_name.size() &&
+				    hv[hv.size() - bin_name.size() - 1] == '.') {
+					hv.remove_suffix(bin_name.size() + 1);
+				}
+				cp_name = std::string(hv);
+			}
+			if (cp_name.empty()) {
+				cp_name = "coverpoint";
+			}
+
+			int ln = 0;
+			try {
+				if (!f_line.empty()) ln = std::stoi(std::string(f_line));
+			} catch (...) {}
+
+			std::string rel_f = make_rel(f_file);
+			if (!rel_f.empty() && !cg_files.contains(cg_name)) {
+				cg_files[cg_name] = rel_f;
+			}
+
+			auto &acc = groups[cg_name][cp_name][bin_name];
+			if (acc.rel_file.empty() && !rel_f.empty()) acc.rel_file = rel_f;
+			if (acc.line == 0 && ln > 0) acc.line = ln;
+			acc.hits += count;
+			if (f_cross == "1") acc.is_cross = true;
+		}
+	}
+
+	std::vector<covergroup_stats> results;
+	results.reserve(groups.size());
+	for (const auto &[cg_name, cp_map] : groups) {
+		covergroup_stats cgs;
+		cgs.covergroup_name = cg_name;
+		if (auto it = cg_files.find(cg_name); it != cg_files.end()) {
+			cgs.rel_file = it->second;
+		}
+		for (const auto &[cp_name, bin_map] : cp_map) {
+			coverpoint_stats cps;
+			cps.coverpoint_name = cp_name;
+			for (const auto &[bin_name, acc] : bin_map) {
+				covergroup_bin_stats bs;
+				bs.bin_name = bin_name;
+				bs.rel_file = acc.rel_file;
+				bs.line = acc.line;
+				bs.hits = acc.hits;
+				bs.is_cross = acc.is_cross;
+				if (acc.is_cross) cps.is_cross = true;
+				++cps.total_bins;
+				if (acc.hits > 0) ++cps.hit_bins;
+				cps.bins.push_back(std::move(bs));
+			}
+			cgs.hit_bins += cps.hit_bins;
+			cgs.total_bins += cps.total_bins;
+			cgs.coverpoints.push_back(std::move(cps));
+		}
+		cgs.coverage_pct = (cgs.total_bins > 0)
+			? (100.0 * static_cast<double>(cgs.hit_bins) / static_cast<double>(cgs.total_bins))
+			: 0.0;
+		results.push_back(std::move(cgs));
+	}
+	return results;
+}
+
 void verilog_coverage_report::apply_and_save_deltas(
 	const fs::path &state_json_path,
 	std::vector<module_coverage_stats> &stats)
@@ -501,18 +678,21 @@ std::string verilog_coverage_report::format_summary_markdown(
 	std::span<const module_coverage_stats> stats,
 	size_t merged_tb_count,
 	bool include_vfs_pointer,
-	std::span<const formal_coverpoint> formal_covers)
+	std::span<const formal_coverpoint> formal_covers,
+	std::span<const covergroup_stats> covergroups)
 {
 	std::ostringstream out;
 	out << std::format("\n### RTL Test Coverage Summary (merged {} testbench{})\n\n",
 	                   merged_tb_count, merged_tb_count == 1 ? "" : "es");
-	if (stats.empty() && formal_covers.empty()) {
+	if (stats.empty() && formal_covers.empty() && covergroups.empty()) {
 		out << "_No RTL coverage points recorded._\n";
 		return out.str();
 	}
 
-	out << "| Module | File | Line Coverage | Uncovered | Untoggled Ports |\n";
-	out << "|--------|------|--------------:|----------:|-----------------|\n";
+	if (!stats.empty()) {
+		out << "| Module | File | Line Coverage | Uncovered | Untoggled Ports |\n";
+		out << "|--------|------|--------------:|----------:|-----------------|\n";
+	}
 
 	size_t tot_cov = 0;
 	size_t tot_all = 0;
@@ -565,6 +745,51 @@ std::string verilog_coverage_report::format_summary_markdown(
 		                   hit_cnt, formal_covers.size(), missed_cnt);
 	}
 
+	if (!covergroups.empty()) {
+		out << "\n### Functional Coverage (Covergroups)\n\n";
+		out << "| Covergroup | Coverpoint / Cross | Coverage | Unhit Bins |\n";
+		out << "|------------|--------------------|---------:|------------|\n";
+		size_t cg_hit = 0;
+		size_t cg_tot = 0;
+		size_t row_cnt = 0;
+		for (const auto &cg : covergroups) {
+			cg_hit += cg.hit_bins;
+			cg_tot += cg.total_bins;
+			for (const auto &cp : cg.coverpoints) {
+				++row_cnt;
+				const double pct = (cp.total_bins > 0)
+					? (100.0 * static_cast<double>(cp.hit_bins) / static_cast<double>(cp.total_bins))
+					: 0.0;
+				std::string cp_label = cp.is_cross
+					? std::format("`{}` (cross)", cp.coverpoint_name)
+					: std::format("`{}`", cp.coverpoint_name);
+				std::vector<std::string> missed;
+				for (const auto &b : cp.bins) {
+					if (b.hits == 0) missed.push_back(b.bin_name);
+				}
+				std::string missed_str;
+				if (missed.empty()) {
+					missed_str = "none";
+				} else {
+					const size_t show = std::min<size_t>(missed.size(), 5);
+					for (size_t i = 0; i < show; ++i) {
+						if (i > 0) missed_str += ", ";
+						missed_str += std::format("`{}`", missed[i]);
+					}
+					if (missed.size() > show) {
+						missed_str += std::format(" (+{} more)", missed.size() - show);
+					}
+				}
+				out << std::format("| `{}` | {} | {:.1f}% ({}/{}) | {} |\n",
+				                   cg.covergroup_name, cp_label, pct, cp.hit_bins, cp.total_bins, missed_str);
+			}
+		}
+		if (row_cnt > 1 && cg_tot > 0) {
+			const double tot_pct = 100.0 * static_cast<double>(cg_hit) / static_cast<double>(cg_tot);
+			out << std::format("| **Total** | | **{:.1f}% ({}/{})** | |\n", tot_pct, cg_hit, cg_tot);
+		}
+	}
+
 	if (include_vfs_pointer) {
 		if (stats.size() == 1 && !stats.front().rel_file.empty()) {
 			std::string stem = stats.front().rel_file;
@@ -586,12 +811,13 @@ std::string verilog_coverage_report::format_summary_markdown(
 std::string verilog_coverage_report::format_detailed_markdown(
 	std::span<const module_coverage_stats> stats,
 	size_t merged_tb_count,
-	std::span<const formal_coverpoint> formal_covers)
+	std::span<const formal_coverpoint> formal_covers,
+	std::span<const covergroup_stats> covergroups)
 {
 	std::ostringstream out;
 	out << std::format("# Verilog RTL Test Coverage Report (merged {} testbench{})\n\n",
 	                   merged_tb_count, merged_tb_count == 1 ? "" : "es");
-	if (stats.empty() && formal_covers.empty()) {
+	if (stats.empty() && formal_covers.empty() && covergroups.empty()) {
 		out << "_No RTL coverage data recorded._\n";
 		return out.str();
 	}
@@ -649,6 +875,44 @@ std::string verilog_coverage_report::format_detailed_markdown(
 			}
 		}
 		out << "\n";
+	}
+
+	if (!covergroups.empty()) {
+		size_t cg_hit = 0;
+		size_t cg_tot = 0;
+		for (const auto &cg : covergroups) {
+			cg_hit += cg.hit_bins;
+			cg_tot += cg.total_bins;
+		}
+		const double tot_pct = (cg_tot > 0)
+			? (100.0 * static_cast<double>(cg_hit) / static_cast<double>(cg_tot))
+			: 0.0;
+		out << std::format("## Functional Coverage — Covergroups ({:.1f}%, {}/{} bins hit)\n\n",
+		                   tot_pct, cg_hit, cg_tot);
+		for (const auto &cg : covergroups) {
+			out << std::format("### Covergroup `{}`", cg.covergroup_name);
+			if (!cg.rel_file.empty()) {
+				out << std::format(" (`{}`)", cg.rel_file);
+			}
+			out << std::format(" — {:.1f}% ({}/{} bins)\n\n", cg.coverage_pct, cg.hit_bins, cg.total_bins);
+			for (const auto &cp : cg.coverpoints) {
+				const double cp_pct = (cp.total_bins > 0)
+					? (100.0 * static_cast<double>(cp.hit_bins) / static_cast<double>(cp.total_bins))
+					: 0.0;
+				out << std::format("#### {} `{}` — {:.1f}% ({}/{})\n",
+				                   cp.is_cross ? "Cross" : "Coverpoint", cp.coverpoint_name,
+				                   cp_pct, cp.hit_bins, cp.total_bins);
+				for (const auto &b : cp.bins) {
+					std::string status = (b.hits > 0) ? std::format("HIT ({}x)", b.hits) : "MISSED (0x)";
+					if (!b.rel_file.empty() && b.line > 0) {
+						out << std::format("- `{}` (`{}:{}`) — {}\n", b.bin_name, b.rel_file, b.line, status);
+					} else {
+						out << std::format("- `{}` — {}\n", b.bin_name, status);
+					}
+				}
+				out << "\n";
+			}
+		}
 	}
 	return out.str();
 }
