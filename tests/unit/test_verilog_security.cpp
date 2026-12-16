@@ -1953,6 +1953,135 @@ void test_synth_file_pragmas(const fs::path &tmp_dir)
 	assert(!p_missing.no_flatten.has_value() && !p_missing.no_abc9.has_value());
 }
 
+void test_area_info_git_ref(const fs::path &tmp_dir)
+{
+	// 1. Validator accepts valid git_ref & aliases, rejects shell injection
+	{
+		agentlib::tool_context ctx;
+		ctx.fs_security.add_allowed_root(tmp_dir, agentlib::access_type::write);
+		tools::verilog_area_info_validator val;
+		std::string err;
+
+		assert(val.validate_args(nlohmann::json{{"module", "core"}, {"git_ref", "HEAD"}}, ctx, err));
+		assert(val.validate_args(nlohmann::json{{"module", "core"}, {"git_ref", "HEAD~1"}}, ctx, err));
+		assert(val.validate_args(nlohmann::json{{"module", "core"}, {"ref", "main"}}, ctx, err));
+		assert(val.validate_args(nlohmann::json{{"module", "core"}, {"base_ref", "abc1234"}}, ctx, err));
+		assert(!val.validate_args(nlohmann::json{{"module", "core"}, {"git_ref", "HEAD; rm -rf /"}}, ctx, err));
+		assert(!val.validate_args(nlohmann::json{{"module", "core"}, {"git_ref", "$(whoami)"}}, ctx, err));
+	}
+
+	// 2. Snapshot save/apply renders explicit Δ Baseline label
+	{
+		const fs::path snap = tmp_dir / "area_git_snap_test.json";
+		verilog::area_analysis_report base;
+		base.module_name = "top";
+		base.totals.luts = 100;
+		base.totals.ffs = 20;
+		verilog::instance_area_stats u0;
+		u0.instance_name = "u_alu";
+		u0.luts = 60;
+		u0.ffs = 12;
+		base.instances.push_back(u0);
+		verilog::verilog_area_analyzer::save_snapshot_file(snap.string(), base);
+
+		verilog::area_analysis_report cur;
+		cur.module_name = "top";
+		cur.target = "ecp5";
+		cur.totals.luts = 125;
+		cur.totals.ffs = 24;
+		verilog::instance_area_stats u0_cur;
+		u0_cur.instance_name = "u_alu";
+		u0_cur.luts = 85;
+		u0_cur.ffs = 16;
+		cur.instances.push_back(u0_cur);
+
+		assert(verilog::verilog_area_analyzer::apply_snapshot_file(snap.string(), "HEAD (deadbee)", cur));
+		assert(cur.has_previous);
+		assert(cur.baseline_label == "HEAD (deadbee)");
+		assert(cur.totals.delta_luts.has_value() && *cur.totals.delta_luts == 25);
+		assert(cur.instances[0].delta_luts.has_value() && *cur.instances[0].delta_luts == 25);
+
+		const std::string md = verilog::verilog_area_analyzer::format_summary_markdown(cur);
+		assert(md.find("**Δ Baseline**: `HEAD (deadbee)`") != std::string::npos);
+		assert(md.find("+25") != std::string::npos);
+	}
+
+	// 3. Live end-to-end git_ref="HEAD" diff on a tiny workspace-local git repo
+	if (verilog::fpga_project_settings::detect_system_tools("", false).yosys_path.empty() &&
+	    fs_utils::find_executable("yosys").empty()) {
+		return;
+	}
+	if (fs_utils::find_executable("git").empty()) {
+		return;
+	}
+
+	const fs::path repo = fs::current_path() / std::format(".turbostar_ut_area_git_{}", static_cast<long>(getpid()));
+	std::error_code ec;
+	fs::remove_all(repo, ec);
+	fs::create_directories(repo / "src", ec);
+	struct scoped_cleanup {
+		fs::path p;
+		~scoped_cleanup()
+		{
+			std::error_code rm_ec;
+			fs::remove_all(p, rm_ec);
+		}
+	} cleanup{repo};
+
+	write_text_file(repo / "src" / "adder_top.sv",
+	                "module adder_top (\n"
+	                "    input  logic       clk,\n"
+	                "    input  logic [7:0] a,\n"
+	                "    input  logic [7:0] b,\n"
+	                "    output logic [7:0] y\n"
+	                ");\n"
+	                "    always_ff @(posedge clk) y <= a ^ b;\n"
+	                "endmodule\n");
+
+	std::string git_init = fs_utils::execute_command_sync(
+	    std::format("git -C {} init -q && git -C {} config user.email test@test && "
+	                "git -C {} config user.name test && git -C {} add src/adder_top.sv && "
+	                "git -C {} commit -q -m init",
+	                fs_utils::escape_shell_arg(repo.string()), fs_utils::escape_shell_arg(repo.string()),
+	                fs_utils::escape_shell_arg(repo.string()), fs_utils::escape_shell_arg(repo.string()),
+	                fs_utils::escape_shell_arg(repo.string())),
+	    15);
+	assert(git_init.find("Process exited with code 0") != std::string::npos);
+
+	// Modify working tree to use a significantly larger combinational cone than HEAD
+	write_text_file(repo / "src" / "adder_top.sv",
+	                "module adder_top (\n"
+	                "    input  logic       clk,\n"
+	                "    input  logic [7:0] a,\n"
+	                "    input  logic [7:0] b,\n"
+	                "    output logic [7:0] y\n"
+	                ");\n"
+	                "    logic [7:0] t;\n"
+	                "    assign t = (a + b) ^ (a - b) ^ ((a & b) + 8'h5a);\n"
+	                "    always_ff @(posedge clk) y <= t + (a | b);\n"
+	                "endmodule\n");
+
+	agentlib::tool_context ctx;
+	ctx.fs_security.set_working_directory(repo.string());
+	ctx.fs_security.add_allowed_root(repo, agentlib::access_type::write);
+
+	tools::verilog_area_info_validator val;
+	nlohmann::json args = {
+	    {"module", "adder_top"},
+	    {"target", "ecp5"},
+	    {"git_ref", "HEAD"},
+	    {"smells", false},
+	    {"wait_sec", 60},
+	};
+	std::string err;
+	assert(val.validate_args(args, ctx, err));
+	auto tool = val.create_tool(args);
+	assert(tool != nullptr);
+	std::string out = tool->execute(ctx);
+	assert(out.find("**Δ Baseline**: `HEAD (") != std::string::npos);
+	assert(out.find("[Δ `+") != std::string::npos);
+}
+
 } // namespace
 
 int main()
@@ -1987,6 +2116,7 @@ int main()
 	test_verilog_area_info(tmp_dir);
 	test_parallel_update_timing(tmp_dir);
 	test_synth_file_pragmas(tmp_dir);
+	test_area_info_git_ref(tmp_dir);
 
 	fs::remove_all(tmp_dir, ec);
 	std::cout << "All test_verilog_security tests passed!\n";

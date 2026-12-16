@@ -654,7 +654,7 @@ int main(int argc, char **argv)
 	// Subcommand: area (verilog_area_info)
 	auto *sub_area = app.add_subcommand("area", "Deep post-synthesis FPGA area breakdown, RTL hotspots, and area smells");
 	sub_area->fallthrough();
-	std::string area_module, area_target, area_netlist;
+	std::string area_module, area_target, area_netlist, area_git_ref;
 	std::vector<std::string> area_params;
 	int area_top_instances = 15;
 	int area_top_lines = 10;
@@ -663,6 +663,7 @@ int main(int argc, char **argv)
 	bool area_no_abc9 = false;
 	sub_area->add_option("module,-m,--module", area_module, "Target RTL module name (default: top_module)");
 	sub_area->add_option("-t,--target", area_target, "Optional FPGA target override (ecp5, ice40, xc7, gowin, generic)");
+	sub_area->add_option("--git-ref", area_git_ref, "Optional git revision/ref (e.g. HEAD, HEAD~1) to diff Δ LUTs/FFs against");
 	sub_area->add_option("-n,--netlist", area_netlist, "Inspect an existing Yosys JSON netlist without re-synthesizing");
 	sub_area->add_option("-P,--param", area_params, "Verilog parameter override KEY=VAL (repeatable)");
 	sub_area->add_option("--top-instances", area_top_instances, "Max instances in inline summary table (default: 15)");
@@ -1227,6 +1228,7 @@ int main(int argc, char **argv)
 		nlohmann::json j = nlohmann::json::object();
 		if (!area_module.empty()) j["module"] = area_module;
 		if (!area_target.empty()) j["target"] = area_target;
+		if (!area_git_ref.empty()) j["git_ref"] = area_git_ref;
 		if (!area_netlist.empty()) j["netlist"] = area_netlist;
 		j["top_instances"] = area_top_instances;
 		j["top_lines"] = area_top_lines;

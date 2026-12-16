@@ -3,6 +3,7 @@
 #include "agentlib/tool_registry.h"
 #include "fs_utils.h"
 #include "plugins/verilog/fpga_project_settings.h"
+#include "plugins/verilog/verilog_formal_tool.h"
 
 #include <algorithm>
 #include <ctre.hpp>
@@ -38,6 +39,10 @@ nlohmann::json verilog_area_info_validator::get_parameters_schema() const
 			{"target", {
 				{"type", "string"},
 				{"description", "Optional FPGA target override ('ecp5', 'ice40', 'xc7', 'artix7', 'gowin', 'generic'). Defaults to turbostar.json target."}
+			}},
+			{"git_ref", {
+				{"type", "string"},
+				{"description", "Optional git revision/ref (e.g. 'HEAD', 'HEAD~1', 'main', or commit SHA) to diff Δ LUTs / Δ FFs against instead of the last cached run. Baseline snapshots are cached per commit and share the OOC submodule cache."}
 			}},
 			{"parameters", {
 				{"type", "object"},
@@ -86,6 +91,10 @@ std::unordered_map<std::string, std::string> verilog_area_info_validator::get_cu
 		{"limit", "top_instances"},
 		{"Parameters", "parameters"},
 		{"chparam", "parameters"},
+		{"ref", "git_ref"},
+		{"rev", "git_ref"},
+		{"commit", "git_ref"},
+		{"base_ref", "git_ref"},
 	};
 }
 
@@ -195,6 +204,17 @@ bool verilog_area_info_validator::validate_args_impl(const nlohmann::json &untru
 				return false;
 			}
 			args_.parameters[untrusted_k] = untrusted_val;
+		}
+	}
+
+	if (untrusted_args.contains("git_ref") && untrusted_args["git_ref"].is_string()) {
+		std::string untrusted_ref = untrusted_args["git_ref"].get<std::string>();
+		if (!untrusted_ref.empty()) {
+			if (!verilog_formal_tool::is_valid_git_ref(untrusted_ref)) {
+				out_error = "Invalid 'git_ref' parameter: must be a safe git revision/ref name (e.g. 'HEAD', 'HEAD~1', 'main', or commit SHA)";
+				return false;
+			}
+			args_.git_ref = untrusted_ref;
 		}
 	}
 

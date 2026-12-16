@@ -137,6 +137,17 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 	std::string primary_src_file;
 
 	// Mode 1: Direct netlist inspection (no synthesis)
+	// Track synthesis parameters needed for optional git_ref baseline comparison
+	std::string synth_yosys_bin;
+	std::string synth_target_mod;
+	std::string synth_safe_yosys_args;
+	std::string synth_slang_param_flags;
+	std::string synth_chparam_cmds;
+	std::string synth_scan_dir;
+	bool synth_use_slang{false};
+	bool synth_no_flatten{true};
+	bool synth_no_abc9{false};
+
 	if (!args_.safe_netlist.empty()) {
 		std::string err;
 		if (!verilog::verilog_area_analyzer::analyze_mapped_netlist_file(
@@ -286,87 +297,132 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 			chparam_cmds += std::format("; chparam -set {} {} {}", pk, pv, target_mod);
 		}
 
-		// Step 1: Mapped FPGA synthesis (OOC parallel + cached when effective_no_flatten=true)
-		handle.set_stage(std::format("Area synthesis ({})", target_mod));
-		bool ran_ooc = false;
-		if (effective_no_flatten) {
-			verilog::yosys_ooc_result ooc_res;
-			verilog::yosys_ooc_synthesizer::synthesize(
-			    verilog::yosys_ooc_options{
-			        .yosys_bin = yosys_bin,
-			        .use_slang = use_slang,
-			        .yosys_inc_flags = yosys_inc_flags,
-			        .source_files = active_sources,
-			        .target = effective_target,
-			        .top_module = target_mod,
-			        .out_json_path = mapped_json.string(),
-			        .safe_yosys_args = safe_yosys_args,
-			        .parameters = args_.parameters,
-			        .no_abc9 = effective_no_abc9,
-			        .run_check = false,
-			        .timeout_sec = args_.timeout_sec,
-			        .min_ooc_cells = 10,
-			        .cache_dir = "",
-			        .is_cancelled = [&handle]() { return handle.is_cancelled(); },
-			        .on_progress = [&handle](int64_t done, int64_t total, std::string_view stage) {
-				        handle.set_progress(done, total, stage);
-			        },
-			    },
-			    ooc_res);
-			if (ooc_res.used_ooc) {
-				ran_ooc = true;
-				if (!ooc_res.ok) {
-					out_summary = ooc_res.failed_module.empty()
-					                  ? ooc_res.error
-					                  : std::format("OOC synthesis failed on '{}'", ooc_res.failed_module);
-					set_failure(ctx, out_summary);
-					return std::format("Error: {}:\n{}", out_summary, ooc_res.combined_log);
+		// Helper: synthesize `src_list` for `target_mod` into `out_json_path` (OOC parallel + cached when
+		// effective_no_flatten=true, falling back to single-shot Yosys for leaf/flat modules).
+		auto run_mapped_synth = [&](const std::vector<std::string> &src_list,
+		                            std::string_view inc_root,
+		                            std::string_view stage_label,
+		                            const fs::path &out_json_path,
+		                            std::string &out_err) -> bool {
+			const auto inc_dirs = verilog::fpga_project_settings::collect_include_dirs(inc_root, cfg.sv_path, src_list);
+			const std::string inc_flags = verilog::fpga_project_settings::format_yosys_include_flags(inc_dirs);
+
+			std::string q_out_json, q_err;
+			if (!verilog::fpga_project_settings::quote_yosys_path(out_json_path.string(), q_out_json, q_err)) {
+				out_err = q_err;
+				return false;
+			}
+			std::string file_args;
+			for (const auto &src : src_list) {
+				std::string qsrc;
+				if (!verilog::fpga_project_settings::quote_yosys_path(src, qsrc, q_err)) {
+					out_err = q_err;
+					return false;
+				}
+				file_args += " " + qsrc;
+			}
+
+			handle.set_stage(stage_label);
+			bool ran_ooc = false;
+			if (effective_no_flatten) {
+				verilog::yosys_ooc_result ooc_res;
+				verilog::yosys_ooc_synthesizer::synthesize(
+				    verilog::yosys_ooc_options{
+				        .yosys_bin = yosys_bin,
+				        .use_slang = use_slang,
+				        .yosys_inc_flags = inc_flags,
+				        .source_files = src_list,
+				        .target = effective_target,
+				        .top_module = target_mod,
+				        .out_json_path = out_json_path.string(),
+				        .safe_yosys_args = safe_yosys_args,
+				        .parameters = args_.parameters,
+				        .no_abc9 = effective_no_abc9,
+				        .run_check = false,
+				        .timeout_sec = args_.timeout_sec,
+				        .min_ooc_cells = 10,
+				        .cache_dir = "",
+				        .is_cancelled = [&handle]() { return handle.is_cancelled(); },
+				        .on_progress = [&handle](int64_t done, int64_t total, std::string_view stage) {
+					        handle.set_progress(done, total, stage);
+				        },
+				    },
+				    ooc_res);
+				if (ooc_res.used_ooc) {
+					ran_ooc = true;
+					if (!ooc_res.ok) {
+						out_err = ooc_res.failed_module.empty()
+						              ? std::format("{}:\n{}", ooc_res.error, ooc_res.combined_log)
+						              : std::format("OOC synthesis failed on '{}':\n{}", ooc_res.failed_module,
+						                            ooc_res.combined_log);
+						return false;
+					}
 				}
 			}
+
+			if (!ran_ooc) {
+				std::string synth_pass = verilog::fpga_project_settings::build_yosys_fpga_synth_script({
+				    .target = effective_target,
+				    .top_module = target_mod,
+				    .quoted_out_json = q_out_json,
+				    .safe_yosys_args = safe_yosys_args,
+				    .no_flatten = effective_no_flatten,
+				    .no_abc9 = effective_no_abc9,
+				    .run_check = false,
+				});
+				if (synth_pass.empty()) {
+					synth_pass = std::format(
+					    "hierarchy -check -top {}; proc; opt; fsm; opt; memory -nomap; opt; techmap; "
+					    "abc -lut 4 -dress; flatten; opt_clean; write_json {}",
+					    target_mod, q_out_json);
+				}
+				const std::string read_cmd =
+				    use_slang
+				        ? std::format("read_slang --single-unit{}{}{} --top {}{}",
+				                      effective_no_flatten ? " --keep-hierarchy" : "", inc_flags,
+				                      slang_param_flags, target_mod, file_args)
+				        : std::format("read_verilog -sv{}{}{}", inc_flags, file_args, chparam_cmds);
+				const std::string cmd = std::format(
+				    "{}{} -q -p {} 2>&1",
+				    fs_utils::escape_shell_arg(yosys_bin),
+				    use_slang ? " -m slang" : "",
+				    fs_utils::escape_shell_arg(std::format("{}; {}", read_cmd, synth_pass)));
+
+				std::string y_out;
+				{
+					verilog::verilog_sim_build_cache::scoped_eda_permit permit(
+					    verilog::verilog_sim_build_cache::get_instance());
+					y_out = fs_utils::execute_command_sync(
+					    cmd, args_.timeout_sec, [&handle]() { return handle.is_cancelled(); });
+				}
+				std::error_code ec;
+				if (!fs::exists(out_json_path, ec) || fs::file_size(out_json_path, ec) == 0) {
+					out_err = std::format("Yosys synthesis failed for `{}`:\n{}", target_mod, y_out);
+					return false;
+				}
+			}
+			return true;
+		};
+
+		// Step 1: Mapped FPGA synthesis (working tree)
+		std::string synth_err;
+		if (!run_mapped_synth(active_sources, project_root, std::format("Area synthesis ({})", target_mod),
+		                      mapped_json, synth_err)) {
+			out_summary = std::format("Yosys synthesis failed for {}", target_mod);
+			set_failure(ctx, out_summary);
+			return std::format("Error: {}", synth_err);
 		}
 
-		if (!ran_ooc) {
-			std::string synth_pass = verilog::fpga_project_settings::build_yosys_fpga_synth_script({
-			    .target = effective_target,
-			    .top_module = target_mod,
-			    .quoted_out_json = quoted_mapped_json,
-			    .safe_yosys_args = safe_yosys_args,
-			    .no_flatten = effective_no_flatten,
-			    .no_abc9 = effective_no_abc9,
-			    .run_check = false,
-			});
-			if (synth_pass.empty()) {
-				synth_pass = std::format(
-				    "hierarchy -check -top {}; proc; opt; fsm; opt; memory -nomap; opt; techmap; "
-				    "abc -lut 4 -dress; flatten; opt_clean; write_json {}",
-				    target_mod, quoted_mapped_json);
-			}
-			const std::string read_cmd =
-			    use_slang
-			        ? std::format("read_slang --single-unit{}{}{} --top {}{}",
-			                      effective_no_flatten ? " --keep-hierarchy" : "", yosys_inc_flags,
-			                      slang_param_flags, target_mod, yosys_file_args)
-			        : std::format("read_verilog -sv{}{}{}", yosys_inc_flags, yosys_file_args, chparam_cmds);
-			const std::string cmd = std::format(
-			    "{}{} -q -p {} 2>&1",
-			    fs_utils::escape_shell_arg(yosys_bin),
-			    use_slang ? " -m slang" : "",
-			    fs_utils::escape_shell_arg(std::format("{}; {}", read_cmd, synth_pass)));
-
-			std::string y_out;
-			{
-				verilog::verilog_sim_build_cache::scoped_eda_permit permit(
-				    verilog::verilog_sim_build_cache::get_instance());
-				y_out = fs_utils::execute_command_sync(
-				    cmd, args_.timeout_sec, [&handle]() { return handle.is_cancelled(); });
-			}
-			std::error_code ec;
-			if (!fs::exists(mapped_json, ec) || fs::file_size(mapped_json, ec) == 0) {
-				out_summary = "Yosys synthesis failed for area analysis";
-				set_failure(ctx, out_summary);
-				return std::format("Error: Yosys synthesis failed for `{}`:\n{}", target_mod, y_out);
-			}
-		}
+		// Save synthesis metadata for optional git_ref baseline comparison below
+		synth_yosys_bin = yosys_bin;
+		synth_target_mod = target_mod;
+		synth_safe_yosys_args = safe_yosys_args;
+		synth_slang_param_flags = slang_param_flags;
+		synth_chparam_cmds = chparam_cmds;
+		synth_scan_dir = scan_root.string();
+		synth_use_slang = use_slang;
+		synth_no_flatten = effective_no_flatten;
+		synth_no_abc9 = effective_no_abc9;
 
 		// Parse mapped netlist (Phase 1)
 		std::string parse_err;
@@ -419,14 +475,251 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 		snap_tag += "_" + verilog::yosys_ooc_synthesizer::hash_cache_key(p_list).substr(0, 8);
 	}
 
-	// Apply & update previous run snapshot for automatic Δ LUT4 / Δ FF reporting
+	// Apply baseline delta: either against an explicit git_ref (cached per commit SHA) or against previous run
 	const fs::path proj_tmp = fs::path(fs_utils::get_project_tmp_dir());
 	std::error_code ec;
 	if (!proj_tmp.empty()) {
 		fs::create_directories(proj_tmp, ec);
-		const fs::path snap_path =
-		    proj_tmp / std::format("area_prev_{}.json", snap_tag);
-		verilog::verilog_area_analyzer::apply_and_update_previous_snapshot(snap_path.string(), report);
+	}
+	const fs::path prev_snap_path = proj_tmp.empty() ? fs::path{} : (proj_tmp / std::format("area_prev_{}.json", snap_tag));
+
+	if (!args_.git_ref.empty() && args_.safe_netlist.empty() && !synth_target_mod.empty()) {
+		auto trim_first_line = [](std::string_view s) -> std::string {
+			size_t nl = s.find('\n');
+			std::string line = (nl == std::string_view::npos) ? std::string(s) : std::string(s.substr(0, nl));
+			while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
+				line.pop_back();
+			}
+			return line;
+		};
+		std::string git_bin = fs_utils::find_executable("git");
+		if (git_bin.empty()) {
+			out_summary = "git executable not found on PATH";
+			set_failure(ctx, out_summary);
+			return "Error: `git` executable not found on PATH (required for `git_ref` area diff).";
+		}
+
+		// Resolve git toplevel and verify git_ref resolves to a commit
+		std::string top_out = fs_utils::execute_command_sync(
+		    std::format("{} -C {} rev-parse --show-toplevel 2>&1",
+		                fs_utils::escape_shell_arg(git_bin), fs_utils::escape_shell_arg(project_root)),
+		    10, [&handle]() { return handle.is_cancelled(); });
+		if (top_out.find("Process exited with code 0") == std::string::npos) {
+			out_summary = "Not a git repository";
+			set_failure(ctx, out_summary);
+			return std::format("Error: `{}` is not inside a git repository (required for `git_ref`).", project_root);
+		}
+		fs::path git_root(trim_first_line(top_out));
+
+		std::string rev_out = fs_utils::execute_command_sync(
+		    std::format("{} -C {} rev-parse --short --verify {} 2>&1",
+		                fs_utils::escape_shell_arg(git_bin),
+		                fs_utils::escape_shell_arg(git_root.string()),
+		                fs_utils::escape_shell_arg(args_.git_ref + "^{commit}")),
+		    10, [&handle]() { return handle.is_cancelled(); });
+		if (rev_out.find("Process exited with code 0") == std::string::npos) {
+			out_summary = std::format("Invalid git_ref '{}'", args_.git_ref);
+			set_failure(ctx, out_summary);
+			return std::format("Error: Git revision `{}` could not be resolved to a commit.\n{}",
+			                   args_.git_ref, trim_first_line(rev_out));
+		}
+		const std::string resolved_sha = trim_first_line(rev_out);
+		const std::string baseline_label = std::format("{} ({})", args_.git_ref, resolved_sha);
+
+		const fs::path cache_root = proj_tmp.empty() ? get_sandbox_safe_tmp_dir(project_root) : proj_tmp;
+		const fs::path git_snap_path =
+		    cache_root / std::format("area_git_{}_{}_{}.json", snap_tag, sanitize_tag(effective_target),
+		                             sanitize_tag(resolved_sha));
+
+		if (!fs::exists(git_snap_path, ec)) {
+			// Cache miss for this commit SHA: extract git_ref RTL into an isolated temp dir and
+			// synthesize it using the shared OOC cache (unmodified submodules are instant cache hits).
+			static std::atomic<uint64_t> git_seq{0};
+			const fs::path work_tmp = get_sandbox_safe_tmp_dir(project_root);
+			const fs::path git_work = work_tmp / std::format("area_git_work_{}_{}_{}", sanitize_tag(synth_target_mod),
+			                                                 static_cast<long>(getpid()),
+			                                                 git_seq.fetch_add(1, std::memory_order_relaxed));
+			fs::path gold_tree = git_work / "tree";
+			fs::create_directories(gold_tree, ec);
+			struct scoped_dir_cleanup {
+				fs::path dir;
+				~scoped_dir_cleanup()
+				{
+					std::error_code rm_ec;
+					if (!dir.empty()) fs::remove_all(dir, rm_ec);
+				}
+			} git_cleanup{git_work};
+
+			fs::path canon_git_root = fs::weakly_canonical(git_root, ec);
+			ec.clear();
+			fs::path canon_scan = fs::weakly_canonical(synth_scan_dir, ec);
+			ec.clear();
+			fs::path scan_rel = fs::relative(canon_scan, canon_git_root, ec);
+			std::string scan_rel_str = (!ec && !scan_rel.empty() && scan_rel != "." &&
+			                            !scan_rel.generic_string().starts_with(".."))
+			                               ? scan_rel.generic_string()
+			                               : std::string(".");
+			ec.clear();
+
+			handle.set_stage(std::format("Extracting {} ({}) for area baseline", args_.git_ref, resolved_sha));
+			std::string archive_cmd =
+			    (scan_rel_str == ".")
+			        ? std::format("{} -C {} archive {} | tar -x -C {} 2>&1",
+			                      fs_utils::escape_shell_arg(git_bin),
+			                      fs_utils::escape_shell_arg(canon_git_root.string()),
+			                      fs_utils::escape_shell_arg(args_.git_ref),
+			                      fs_utils::escape_shell_arg(gold_tree.string()))
+			        : std::format("{} -C {} archive {} -- {} | tar -x -C {} 2>&1",
+			                      fs_utils::escape_shell_arg(git_bin),
+			                      fs_utils::escape_shell_arg(canon_git_root.string()),
+			                      fs_utils::escape_shell_arg(args_.git_ref),
+			                      fs_utils::escape_shell_arg(scan_rel_str),
+			                      fs_utils::escape_shell_arg(gold_tree.string()));
+			std::string arch_out = fs_utils::execute_command_sync(
+			    archive_cmd, 30, [&handle]() { return handle.is_cancelled(); });
+			if (arch_out.find("Process exited with code 0") == std::string::npos) {
+				out_summary = "git archive failed";
+				set_failure(ctx, out_summary);
+				return std::format("Error: Failed to extract RTL from git revision `{}`:\n{}", args_.git_ref, arch_out);
+			}
+
+			fs::path gold_scan_root = (scan_rel_str == ".") ? gold_tree : (gold_tree / scan_rel_str);
+			if (!fs::exists(gold_scan_root, ec)) {
+				gold_scan_root = gold_tree;
+				ec.clear();
+			}
+			std::vector<std::string> base_all =
+			    verilog::verilog_module_scanner::find_synthesizable_files(gold_scan_root.string());
+			auto base_disc = verilog::verilog_module_scanner::discover_modules_in_files(base_all);
+			std::vector<std::string> base_sources =
+			    verilog::verilog_module_scanner::collect_hierarchy_sources(synth_target_mod, base_all, base_disc);
+			if (base_sources.empty()) {
+				base_sources = base_all;
+			}
+			verilog::verilog_module_scanner::order_sources_packages_first(base_sources);
+
+			const fs::path base_mapped_json = git_work / "base_mapped.json";
+			const auto base_inc_dirs =
+			    verilog::fpga_project_settings::collect_include_dirs(gold_tree.string(), cfg.sv_path, base_sources);
+			const std::string base_inc_flags =
+			    verilog::fpga_project_settings::format_yosys_include_flags(base_inc_dirs);
+
+			bool base_ran_ooc = false;
+			handle.set_stage(std::format("Baseline area synthesis {} ({})", synth_target_mod, resolved_sha));
+			if (synth_no_flatten) {
+				verilog::yosys_ooc_result ooc_res;
+				verilog::yosys_ooc_synthesizer::synthesize(
+				    verilog::yosys_ooc_options{
+				        .yosys_bin = synth_yosys_bin,
+				        .use_slang = synth_use_slang,
+				        .yosys_inc_flags = base_inc_flags,
+				        .source_files = base_sources,
+				        .target = effective_target,
+				        .top_module = synth_target_mod,
+				        .out_json_path = base_mapped_json.string(),
+				        .safe_yosys_args = synth_safe_yosys_args,
+				        .parameters = args_.parameters,
+				        .no_abc9 = synth_no_abc9,
+				        .run_check = false,
+				        .timeout_sec = args_.timeout_sec,
+				        .min_ooc_cells = 10,
+				        .cache_dir = "",
+				        .is_cancelled = [&handle]() { return handle.is_cancelled(); },
+				        .on_progress = [&handle](int64_t done, int64_t total, std::string_view stage) {
+					        handle.set_progress(done, total, stage);
+				        },
+				    },
+				    ooc_res);
+				if (ooc_res.used_ooc) {
+					base_ran_ooc = true;
+					if (!ooc_res.ok) {
+						out_summary = std::format("Baseline OOC synthesis failed at {}", baseline_label);
+						set_failure(ctx, out_summary);
+						return std::format("Error: {}:\n{}", out_summary, ooc_res.combined_log);
+					}
+				}
+			}
+
+			if (!base_ran_ooc) {
+				std::string q_base_json, q_err;
+				if (!verilog::fpga_project_settings::quote_yosys_path(base_mapped_json.string(), q_base_json, q_err)) {
+					out_summary = q_err;
+					set_failure(ctx, q_err);
+					return std::format("Error: {}", q_err);
+				}
+				std::string base_file_args;
+				for (const auto &src : base_sources) {
+					std::string qsrc;
+					if (!verilog::fpga_project_settings::quote_yosys_path(src, qsrc, q_err)) {
+						out_summary = q_err;
+						set_failure(ctx, q_err);
+						return std::format("Error: {}", q_err);
+					}
+					base_file_args += " " + qsrc;
+				}
+				std::string synth_pass = verilog::fpga_project_settings::build_yosys_fpga_synth_script({
+				    .target = effective_target,
+				    .top_module = synth_target_mod,
+				    .quoted_out_json = q_base_json,
+				    .safe_yosys_args = synth_safe_yosys_args,
+				    .no_flatten = synth_no_flatten,
+				    .no_abc9 = synth_no_abc9,
+				    .run_check = false,
+				});
+				if (synth_pass.empty()) {
+					synth_pass = std::format(
+					    "hierarchy -check -top {}; proc; opt; fsm; opt; memory -nomap; opt; techmap; "
+					    "abc -lut 4 -dress; flatten; opt_clean; write_json {}",
+					    synth_target_mod, q_base_json);
+				}
+				const std::string read_cmd =
+				    synth_use_slang
+				        ? std::format("read_slang --single-unit{}{}{} --top {}{}",
+				                      synth_no_flatten ? " --keep-hierarchy" : "", base_inc_flags,
+				                      synth_slang_param_flags, synth_target_mod, base_file_args)
+				        : std::format("read_verilog -sv{}{}{}", base_inc_flags, base_file_args, synth_chparam_cmds);
+				const std::string cmd = std::format(
+				    "{}{} -q -p {} 2>&1",
+				    fs_utils::escape_shell_arg(synth_yosys_bin),
+				    synth_use_slang ? " -m slang" : "",
+				    fs_utils::escape_shell_arg(std::format("{}; {}", read_cmd, synth_pass)));
+
+				std::string y_out;
+				{
+					verilog::verilog_sim_build_cache::scoped_eda_permit permit(
+					    verilog::verilog_sim_build_cache::get_instance());
+					y_out = fs_utils::execute_command_sync(
+					    cmd, args_.timeout_sec, [&handle]() { return handle.is_cancelled(); });
+				}
+				if (!fs::exists(base_mapped_json, ec) || fs::file_size(base_mapped_json, ec) == 0) {
+					out_summary = std::format("Baseline synthesis failed at {}", baseline_label);
+					set_failure(ctx, out_summary);
+					return std::format("Error: Baseline Yosys synthesis for `{}` at `{}` failed:\n{}",
+					                   synth_target_mod, baseline_label, y_out);
+				}
+			}
+
+			verilog::area_analysis_report base_report;
+			base_report.target = effective_target;
+			base_report.device = cfg.device;
+			base_report.capacity = report.capacity;
+			std::string base_parse_err;
+			if (!verilog::verilog_area_analyzer::analyze_mapped_netlist_file(
+			        base_mapped_json.string(), synth_target_mod, gold_tree.string(), base_report, base_parse_err)) {
+				out_summary = base_parse_err;
+				set_failure(ctx, base_parse_err);
+				return std::format("Error: Failed to parse baseline area netlist at `{}`: {}", baseline_label,
+				                   base_parse_err);
+			}
+			verilog::verilog_area_analyzer::save_snapshot_file(git_snap_path.string(), base_report);
+		}
+
+		(void)verilog::verilog_area_analyzer::apply_snapshot_file(git_snap_path.string(), baseline_label, report);
+		if (!prev_snap_path.empty()) {
+			verilog::verilog_area_analyzer::save_snapshot_file(prev_snap_path.string(), report);
+		}
+	} else if (!prev_snap_path.empty()) {
+		verilog::verilog_area_analyzer::apply_and_update_previous_snapshot(prev_snap_path.string(), report);
 	}
 
 	// Write full report to system://verilog/area.md and per-module sidecar

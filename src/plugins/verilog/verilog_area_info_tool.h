@@ -17,6 +17,7 @@ struct verilog_area_info_args {
 	std::string requested_netlist;
 	std::string safe_netlist;
 	std::string target_override;                   // Optional override ("ecp5", "ice40", "xc7", "gowin", "generic")
+	std::string git_ref;                           // Optional git revision/ref (e.g. "HEAD", "HEAD~1") to diff Δ LUTs/FFs against
 	std::map<std::string, std::string> parameters; // Optional Verilog parameter overrides (e.g. NUM_SLOTS=8)
 	size_t top_instances{15};
 	size_t top_lines{10};

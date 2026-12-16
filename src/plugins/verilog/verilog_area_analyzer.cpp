@@ -1026,63 +1026,80 @@ bool verilog_area_analyzer::analyze_pre_abc_smells_file(std::string_view json_pa
 	return true;
 }
 
-void verilog_area_analyzer::apply_and_update_previous_snapshot(std::string_view snapshot_path,
-                                                               area_analysis_report &io_report)
+bool verilog_area_analyzer::apply_snapshot_file(std::string_view snapshot_path,
+                                                std::string_view baseline_label,
+                                                area_analysis_report &io_report)
+{
+	if (snapshot_path.empty()) {
+		return false;
+	}
+	fs::path sp(snapshot_path);
+	std::error_code ec;
+	if (!fs::exists(sp, ec)) {
+		return false;
+	}
+	try {
+		std::ifstream in(sp);
+		nlohmann::json prev;
+		in >> prev;
+		if (prev.is_object() && prev.contains("totals") && prev["totals"].is_object()) {
+			io_report.has_previous = true;
+			io_report.baseline_label = std::string(baseline_label);
+			const auto &pt = prev["totals"];
+			if (pt.contains("luts") && pt["luts"].is_number_unsigned()) {
+				io_report.totals.delta_luts =
+				    static_cast<int64_t>(io_report.totals.luts) - static_cast<int64_t>(pt["luts"].get<size_t>());
+			}
+			if (pt.contains("ffs") && pt["ffs"].is_number_unsigned()) {
+				io_report.totals.delta_ffs =
+				    static_cast<int64_t>(io_report.totals.ffs) - static_cast<int64_t>(pt["ffs"].get<size_t>());
+			}
+			if (prev.contains("instances") && prev["instances"].is_object()) {
+				const auto &pinst = prev["instances"];
+				for (auto &inst : io_report.instances) {
+					if (pinst.contains(inst.instance_name) && pinst[inst.instance_name].is_object()) {
+						const auto &pi = pinst[inst.instance_name];
+						inst.delta_luts = static_cast<int64_t>(inst.luts) -
+						                  static_cast<int64_t>(pi.value("luts", size_t{0}));
+						inst.delta_ffs = static_cast<int64_t>(inst.ffs) -
+						                 static_cast<int64_t>(pi.value("ffs", size_t{0}));
+						inst.is_new = false;
+					} else {
+						inst.delta_luts.reset();
+						inst.delta_ffs.reset();
+						inst.is_new = true;
+					}
+				}
+			}
+			return true;
+		}
+	} catch (const std::exception &) {
+		// Ignore corrupt snapshot
+	}
+	return false;
+}
+
+void verilog_area_analyzer::save_snapshot_file(std::string_view snapshot_path,
+                                               const area_analysis_report &report)
 {
 	if (snapshot_path.empty()) {
 		return;
 	}
 	fs::path sp(snapshot_path);
 	std::error_code ec;
-	if (fs::exists(sp, ec)) {
-		try {
-			std::ifstream in(sp);
-			nlohmann::json prev;
-			in >> prev;
-			if (prev.is_object() && prev.contains("totals") && prev["totals"].is_object()) {
-				io_report.has_previous = true;
-				const auto &pt = prev["totals"];
-				if (pt.contains("luts") && pt["luts"].is_number_unsigned()) {
-					io_report.totals.delta_luts =
-					    static_cast<int64_t>(io_report.totals.luts) - static_cast<int64_t>(pt["luts"].get<size_t>());
-				}
-				if (pt.contains("ffs") && pt["ffs"].is_number_unsigned()) {
-					io_report.totals.delta_ffs =
-					    static_cast<int64_t>(io_report.totals.ffs) - static_cast<int64_t>(pt["ffs"].get<size_t>());
-				}
-				if (prev.contains("instances") && prev["instances"].is_object()) {
-					const auto &pinst = prev["instances"];
-					for (auto &inst : io_report.instances) {
-						if (pinst.contains(inst.instance_name) && pinst[inst.instance_name].is_object()) {
-							const auto &pi = pinst[inst.instance_name];
-							inst.delta_luts = static_cast<int64_t>(inst.luts) -
-							                  static_cast<int64_t>(pi.value("luts", size_t{0}));
-							inst.delta_ffs = static_cast<int64_t>(inst.ffs) -
-							                 static_cast<int64_t>(pi.value("ffs", size_t{0}));
-						} else {
-							inst.is_new = true;
-						}
-					}
-				}
-			}
-		} catch (const std::exception &) {
-			// Ignore corrupt snapshot and overwrite below
-		}
-	}
 
-	// Write current snapshot
 	nlohmann::json cur;
-	cur["module"] = io_report.module_name;
+	cur["module"] = report.module_name;
 	cur["totals"] = {
-	    {"luts", io_report.totals.luts},
-	    {"ffs", io_report.totals.ffs},
-	    {"carries", io_report.totals.carries},
-	    {"muxes", io_report.totals.muxes},
-	    {"brams", io_report.totals.brams},
-	    {"dsps", io_report.totals.dsps},
+	    {"luts", report.totals.luts},
+	    {"ffs", report.totals.ffs},
+	    {"carries", report.totals.carries},
+	    {"muxes", report.totals.muxes},
+	    {"brams", report.totals.brams},
+	    {"dsps", report.totals.dsps},
 	};
 	nlohmann::json inst_obj = nlohmann::json::object();
-	for (const auto &inst : io_report.instances) {
+	for (const auto &inst : report.instances) {
 		inst_obj[inst.instance_name] = {
 		    {"luts", inst.luts},
 		    {"ffs", inst.ffs},
@@ -1095,6 +1112,16 @@ void verilog_area_analyzer::apply_and_update_previous_snapshot(std::string_view 
 	if (out.is_open()) {
 		out << cur.dump(2) << "\n";
 	}
+}
+
+void verilog_area_analyzer::apply_and_update_previous_snapshot(std::string_view snapshot_path,
+                                                               area_analysis_report &io_report)
+{
+	if (snapshot_path.empty()) {
+		return;
+	}
+	(void)apply_snapshot_file(snapshot_path, "previous run", io_report);
+	save_snapshot_file(snapshot_path, io_report);
 }
 
 namespace {
@@ -1139,6 +1166,9 @@ std::string render_report_markdown(const area_analysis_report &report,
 	if (t.lutrams > 0) md << std::format(" | **LUTRAM**: `{}`", t.lutrams);
 	md << std::format(" | **DSP**: `{}`", t.dsps);
 	if (cap.dsps > 0) md << std::format(" / {} ({})", cap.dsps, format_pct(t.dsps, cap.dsps));
+	if (report.has_previous && !report.baseline_label.empty()) {
+		md << std::format(" | **Δ Baseline**: `{}`", report.baseline_label);
+	}
 	md << "\n\n";
 
 	// 1. Per-Instance Hierarchical Table (Post-Flatten)

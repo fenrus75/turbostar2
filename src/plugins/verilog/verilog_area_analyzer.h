@@ -113,6 +113,7 @@ struct area_analysis_report {
 	std::vector<missed_ram_smell> ram_smells;    // Sorted descending by total_bits
 
 	bool has_previous{false};
+	std::string baseline_label; // e.g. "previous run" or "HEAD (a1b2c3d)"
 	bool ran_smell_pass{false};
 	bool hotspots_from_pre_abc{false}; // True when LUT4 cell/net src was stripped by abc9 and Section 2 uses pre-ABC RTLIL LUT estimates
 };
@@ -153,6 +154,16 @@ public:
 	                                        std::string_view module_name,
 	                                        std::string_view project_root,
 	                                        area_analysis_report &io_report);
+
+	// Load a baseline snapshot JSON (if present) and populate delta_luts / delta_ffs / is_new on `io_report`
+	// without modifying the snapshot file. Returns true if a valid snapshot was loaded.
+	static bool apply_snapshot_file(std::string_view snapshot_path,
+	                                std::string_view baseline_label,
+	                                area_analysis_report &io_report);
+
+	// Persist `report` totals and per-instance LUT/FF counts to `snapshot_path`.
+	static void save_snapshot_file(std::string_view snapshot_path,
+	                               const area_analysis_report &report);
 
 	// Load previous snapshot (if present), populate delta_luts / delta_ffs / is_new on `io_report`,
 	// and save the current run as the new snapshot.
