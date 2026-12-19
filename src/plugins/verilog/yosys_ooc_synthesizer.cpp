@@ -537,7 +537,7 @@ bool yosys_ooc_synthesizer::synthesize(const yosys_ooc_options &opts, yosys_ooc_
 			}
 		}
 		std::string key_material = std::format(
-		    "v3|{}|{}|{}|{}|{}|{:.0f}|{}\n",
+		    "v4|{}|{}|{}|{}|{}|{:.0f}|{}\n",
 		    yosys_ver, opts.target, opts.safe_yosys_args, opts.no_abc9 ? "noabc9" : "abc9",
 		    opts.quoted_liberty_file, opts.clock_period_ps, m);
 		for (const auto &sm : subtree) {

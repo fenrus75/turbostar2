@@ -2158,7 +2158,9 @@ void test_asic_tool_and_pdk_detection(const fs::path &tmp_dir)
 	});
 	assert(asic_ys.find("dfflibmap -liberty \"lib.lib\"") != std::string::npos);
 	assert(asic_ys.find("abc -liberty \"lib.lib\" -D 10000") != std::string::npos);
+	assert(asic_ys.find("setattr -unset ram_style t:$mem_v2") != std::string::npos);
 	assert(asic_ys.find("memory_libmap -lib ") != std::string::npos);
+	assert(asic_ys.find("setattr -unset ram_style t:$mem_v2") < asic_ys.find("memory_libmap -lib "));
 
 	nlohmann::json asic_netlist = {
 	    {"modules", {

@@ -571,10 +571,16 @@ std::string fpga_project_settings::build_yosys_fpga_synth_script(const yosys_syn
 		std::string q_sram_lib, q_sram_bb;
 		std::string synth_stage;
 		if (ensure_asic_sram_libmap_files(q_sram_lib, q_sram_bb)) {
-			// Intercept large synchronous-read memories into blackbox 512x8 SRAM macro tiles before
-			// `memory_map` so behavioral BRAMs (e.g. 256 KB RAM) do not explode into millions of FFs.
+			// Strip FPGA-specific ram_style/rom_style attributes (e.g. `distributed`/`lutram`)
+			// before `memory_libmap` so Yosys does not error with "no valid mapping found" when
+			// there is no LUTRAM cell in the ASIC SRAM library; then intercept large sync-read
+			// memories into blackbox 512x8 SRAM macro tiles before `memory_map` so behavioral
+			// BRAMs (e.g. 256 KB RAM) do not explode into millions of FFs.
 			synth_stage = std::format(
-			    "synth{}{}{} -run :fine; memory_libmap -lib {}; read_verilog -lib {}; synth{}{}{} -run fine:",
+			    "synth{}{}{} -run :fine; "
+			    "setattr -unset ram_style t:$mem_v2; setattr -unset rom_style t:$mem_v2; "
+			    "setattr -unset syn_ramstyle t:$mem_v2; setattr -unset ramstyle t:$mem_v2; "
+			    "memory_libmap -lib {}; read_verilog -lib {}; synth{}{}{} -run fine:",
 			    flat_opt, extra_opt, top_opt, q_sram_lib, q_sram_bb, flat_opt, extra_opt, top_opt);
 		} else {
 			synth_stage = std::format("synth{}{}{}", flat_opt, extra_opt, top_opt);
