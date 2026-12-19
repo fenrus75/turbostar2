@@ -2158,6 +2158,7 @@ void test_asic_tool_and_pdk_detection(const fs::path &tmp_dir)
 	});
 	assert(asic_ys.find("dfflibmap -liberty \"lib.lib\"") != std::string::npos);
 	assert(asic_ys.find("abc -liberty \"lib.lib\" -D 10000") != std::string::npos);
+	assert(asic_ys.find("memory_libmap -lib ") != std::string::npos);
 
 	nlohmann::json asic_netlist = {
 	    {"modules", {
@@ -2166,6 +2167,8 @@ void test_asic_tool_and_pdk_detection(const fs::path &tmp_dir)
 	                {"u_alu.c0", {{"type", "gf180mcu_fd_sc_mcu7t5v0__nand2_1"}}},
 	                {"u_alu.c1", {{"type", "gf180mcu_fd_sc_mcu7t5v0__nand2_1"}}},
 	                {"u_alu.ff0", {{"type", "gf180mcu_fd_sc_mcu7t5v0__dffq_1"}}},
+	                {"u_mem.sram0", {{"type", "TURBOSTAR_ASIC_SRAM_512X8_1R1W"}}},
+	                {"u_mem.sram1", {{"type", "TURBOSTAR_ASIC_SRAM_512X8_1R1W"}}},
 	            }}
 	        }}
 	    }}
@@ -2176,10 +2179,16 @@ void test_asic_tool_and_pdk_detection(const fs::path &tmp_dir)
 	assert(verilog::verilog_area_analyzer::analyze_mapped_netlist(asic_netlist, "core", tmp_dir.string(), ar, aerr, resolved_lib));
 	assert(ar.is_asic);
 	assert(std::abs(ar.totals.area_um2 - 132.0) < 1e-6);
+	assert(std::abs(ar.totals.comb_area_um2 - 44.0) < 1e-6);
+	assert(std::abs(ar.totals.seq_area_um2 - 88.0) < 1e-6);
 	assert(ar.totals.stdcells == 3 && ar.totals.ffs == 1);
+	assert(ar.totals.brams == 2 && ar.totals.sram_area_um2 > 400000.0);
 	const std::string asic_md = verilog::verilog_area_analyzer::format_summary_markdown(ar);
 	assert(asic_md.find("## ASIC Area Analysis: `core` (gf180mcu") != std::string::npos);
 	assert(asic_md.find("132.0 µm²") != std::string::npos);
+	assert(asic_md.find("Est. SRAM Macros") != std::string::npos);
+	assert(asic_md.find("Total Est. Silicon") != std::string::npos);
+	assert(asic_md.find("SRAM (512×8)") != std::string::npos);
 	assert(asic_md.find("wafer.space GF180 (19.7 mm²)") != std::string::npos);
 
 	// Test OpenSTA report_checks parser & Markdown formatting

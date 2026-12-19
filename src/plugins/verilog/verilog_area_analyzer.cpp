@@ -486,12 +486,15 @@ bool verilog_area_analyzer::analyze_mapped_netlist(const nlohmann::json &netlist
 		if (lt == "gf180mcu" || lt == "gf180") {
 			out_report.die_budget_mm2 = 19.7;
 			out_report.die_budget_label = "wafer.space GF180 (19.7 mm²)";
+			out_report.sram_512x8_area_um2 = 209400.3; // Exact gf180mcu_fd_ip_sram__sram512x8m8wm1 area
 		} else if (lt == "sky130") {
 			out_report.die_budget_mm2 = 10.0;
 			out_report.die_budget_label = "Caravel SKY130 (10.0 mm²)";
+			out_report.sram_512x8_area_um2 = 95000.0; // Scaled from sky130_sram_1kbyte (~0.19 mm² / 1 KB)
 		} else if (lt == "ihp_sg13g2" || lt == "ihp-sg13g2" || lt == "sg13g2") {
 			out_report.die_budget_mm2 = 4.0;
 			out_report.die_budget_label = "IHP SG13G2 MPW (4.0 mm²)";
+			out_report.sram_512x8_area_um2 = 22500.0; // Scaled from RM_IHPSG13_1P_1024x64 (~0.18 mm² / 8 KB)
 		}
 	}
 
@@ -507,9 +510,12 @@ bool verilog_area_analyzer::analyze_mapped_netlist(const nlohmann::json &netlist
 					lib_cell = &lit->second;
 				}
 			}
-			const cell_category cat = (lib_cell != nullptr)
-			                              ? (lib_cell->is_ff ? cell_category::ff : cell_category::other)
-			                              : classify_cell_type(ctype);
+			const bool is_asic_sram = (out_report.is_asic && ctype.starts_with("TURBOSTAR_ASIC_SRAM_512X8_"));
+			const cell_category cat = is_asic_sram
+			                              ? cell_category::bram
+			                              : ((lib_cell != nullptr)
+			                                     ? (lib_cell->is_ff ? cell_category::ff : cell_category::other)
+			                                     : classify_cell_type(ctype));
 			if (cat == cell_category::ignore) {
 				continue;
 			}
@@ -538,6 +544,11 @@ bool verilog_area_analyzer::analyze_mapped_netlist(const nlohmann::json &netlist
 			}
 
 			auto bump = [&](instance_area_stats &s) {
+				if (is_asic_sram) {
+					++s.brams;
+					s.sram_area_um2 += out_report.sram_512x8_area_um2;
+					return;
+				}
 				if (lib_cell != nullptr) {
 					++s.stdcells;
 					s.area_um2 += lib_cell->area_um2;
@@ -1233,6 +1244,7 @@ std::string render_report_markdown(const area_analysis_report &report,
 		md << ")\n\n";
 
 		const double total_mm2 = t.area_um2 / 1e6;
+		const double sram_mm2 = t.sram_area_um2 / 1e6;
 		const double total_kge = (report.nand2_area_um2 > 0.0) ? (t.area_um2 / report.nand2_area_um2 / 1000.0) : 0.0;
 		auto fmt_delta_um2 = [](const std::optional<double> &d, bool is_new) -> std::string {
 			if (is_new) return "NEW";
@@ -1241,7 +1253,7 @@ std::string render_report_markdown(const area_analysis_report &report,
 			return std::format("{:+.1f}", *d);
 		};
 
-		md << std::format("- **Silicon Area**: **{:.1f} µm²** (`{:.4f} mm²`)", t.area_um2, total_mm2);
+		md << std::format("- **StdCell Area**: **{:.1f} µm²** (`{:.4f} mm²`)", t.area_um2, total_mm2);
 		if (t.delta_area_um2.has_value()) {
 			md << std::format(" [Δ `{} µm²`]", fmt_delta_um2(t.delta_area_um2, false));
 		}
@@ -1256,26 +1268,37 @@ std::string render_report_markdown(const area_analysis_report &report,
 		}
 		md << "\n";
 
+		if (t.brams > 0) {
+			const double sram_kb = static_cast<double>(t.brams) * 0.5;
+			md << std::format("- **Est. SRAM Macros**: **{} × 512×8** (`{:.1f} KB`) ≈ **{:.3f} mm²** → **Total Est. Silicon**: **{:.3f} mm²** *(StdCell {:.3f} + SRAM {:.3f})*\n",
+			                  t.brams, sram_kb, sram_mm2, total_mm2 + sram_mm2, total_mm2, sram_mm2);
+		}
+
 		// Shuttle die budget & Tiny Tapeout tile estimate (~16,000 µm² per tile, @ 60% target density = 9,600 µm² stdcell area)
-		const double tt_tiles = t.area_um2 / (16000.0 * 0.60);
-		md << std::format("- **Shuttle Fit**: ~`{:.2f}` Tiny Tapeout tiles (@60% density)", tt_tiles);
+		const double tt_tiles = (t.area_um2 / 0.60 + t.sram_area_um2) / 16000.0;
+		md << std::format("- **Shuttle Fit**: ~`{:.2f}` Tiny Tapeout tiles (@60% stdcell density)", tt_tiles);
 		if (report.die_budget_mm2 > 0.0) {
-			const double die_pct = 100.0 * (total_mm2 / 0.60) / report.die_budget_mm2;
-			md << std::format(" | `{:.2f}%` of {} (@60% density)", die_pct, report.die_budget_label);
+			const double die_pct = 100.0 * ((total_mm2 / 0.60) + sram_mm2) / report.die_budget_mm2;
+			md << std::format(" | `{:.2f}%` of {} (@60% stdcell density)", die_pct, report.die_budget_label);
 		}
 		if (report.has_previous && !report.baseline_label.empty()) {
 			md << std::format(" | **Δ Baseline**: `{}`", report.baseline_label);
 		}
 		md << "\n\n";
 
+		const bool show_sram = (t.brams > 0);
 		if (!report.instances.empty()) {
 			md << "### 1. Per-Instance Area Breakdown (Standard Cells, Post-Flatten)\n\n";
 			md << "| Instance | Area (µm²) | Δ µm² | % Total";
 			if (report.nand2_area_um2 > 0.0) md << " | kGE";
-			md << " | Comb µm² | Seq µm² | % Seq | StdCells | FFs | Δ FFs | RstFF% |\n";
+			md << " | Comb µm² | Seq µm² | % Seq | StdCells | FFs | Δ FFs | RstFF%";
+			if (show_sram) md << " | SRAM (512×8)";
+			md << " |\n";
 			md << "|---|---:|---:|---:";
 			if (report.nand2_area_um2 > 0.0) md << "|---:";
-			md << "|---:|---:|---:|---:|---:|---:|---:|\n";
+			md << "|---:|---:|---:|---:|---:|---:|---:";
+			if (show_sram) md << "|---:";
+			md << "|\n";
 
 			const size_t shown = std::min(report.instances.size(), max_instances);
 			for (size_t i = 0; i < shown; ++i) {
@@ -1293,9 +1316,13 @@ std::string render_report_markdown(const area_analysis_report &report,
 				if (report.nand2_area_um2 > 0.0) {
 					md << std::format(" | {:.2f}", inst.area_um2 / report.nand2_area_um2 / 1000.0);
 				}
-				md << std::format(" | {:.1f} | {:.1f} | {:.1f}% | {} | {} | {} | {} |\n",
+				md << std::format(" | {:.1f} | {:.1f} | {:.1f}% | {} | {} | {} | {}",
 				                  inst.comb_area_um2, inst.seq_area_um2, seq_pct,
 				                  inst.stdcells, inst.ffs, format_delta_cell(inst.delta_ffs, inst.is_new), rst_pct);
+				if (show_sram) {
+					md << std::format(" | {}", inst.brams);
+				}
+				md << " |\n";
 			}
 			if (report.instances.size() > shown) {
 				md << std::format("\n*({} additional smaller instances omitted — see full report in `{}`)*\n",

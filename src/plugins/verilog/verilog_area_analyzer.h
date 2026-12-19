@@ -42,9 +42,10 @@ struct instance_area_stats {
 	size_t dsps{0};
 	size_t other_cells{0};
 	size_t stdcells{0};     // Total ASIC standard cells (populated when liberty_path is provided)
-	double area_um2{0.0};   // Total silicon area in µm² (comb + seq)
+	double area_um2{0.0};      // Total standard-cell silicon area in µm² (comb + seq)
 	double comb_area_um2{0.0}; // Combinational standard-cell area in µm²
 	double seq_area_um2{0.0};  // Sequential (FF/latch) standard-cell area in µm²
+	double sram_area_um2{0.0}; // Estimated hard ASIC SRAM macro area in µm² (from 512x8 macro tiles)
 	size_t resettable_ffs{0};  // Count of FFs with clear/preset pins (ASIC reset-overhead tracking)
 	size_t control_sets{0}; // Unique (clk, rst, ce) tuples among FFs in this instance
 
@@ -124,6 +125,7 @@ struct area_analysis_report {
 	std::string liberty_corner; // Liberty corner stem (e.g. "gf180mcu_fd_sc_mcu7t5v0__tt_025C_5v00")
 	double nand2_area_um2{0.0}; // Reference NAND2 cell area in µm² for kGE calculation
 	double min_ff_area_um2{0.0}; // Reference DFF cell area in µm² for FF-array area estimation
+	double sram_512x8_area_um2{0.0}; // Reference 512x8 (0.5 KB) SRAM macro area in µm² for target PDK
 	double die_budget_mm2{0.0}; // Reference shuttle die area in mm² (e.g. 19.7 for wafer.space GF180)
 	std::string die_budget_label;
 	bool ran_smell_pass{false};

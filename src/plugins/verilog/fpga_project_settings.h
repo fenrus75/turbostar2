@@ -159,6 +159,10 @@ public:
 	// Parse (and cache in memory per path) cell areas and FF flags from a Liberty (.lib) file.
 	[[nodiscard]] static const liberty_area_table &load_liberty_area_table(std::string_view liberty_path);
 
+	// Materialize the Yosys `memory_libmap` rule file + blackbox Verilog stub used to map
+	// large synchronous-read memories (>= 512x8) to ASIC SRAM macro cells instead of FFs.
+	static bool ensure_asic_sram_libmap_files(std::string &out_quoted_lib, std::string &out_quoted_bb);
+
 	// Validate and shell-escape a single nextpnr device flag (e.g. "hx8k" -> "'--hx8k'", "--up5k" -> "'--up5k'").
 	static bool format_safe_device_flag(std::string_view untrusted_device, std::string &out_escaped, std::string &out_error);
 

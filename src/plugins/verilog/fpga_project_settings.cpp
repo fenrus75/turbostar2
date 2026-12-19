@@ -445,6 +445,116 @@ bool fpga_project_settings::verilator_supports_covergroups(std::string_view veri
 	return supported;
 }
 
+bool fpga_project_settings::ensure_asic_sram_libmap_files(std::string &out_quoted_lib, std::string &out_quoted_bb)
+{
+	std::error_code ec;
+	fs::path dir(fs_utils::get_project_tmp_dir());
+	if (dir.empty() || dir.string().starts_with("/tmp/")) {
+		std::string proj = fs_utils::get_project_dir();
+		dir = fs::absolute(proj.empty() ? "." : proj, ec) / ".turbostar_tmp";
+	}
+	fs::create_directories(dir, ec);
+	if (ec || ::access(dir.c_str(), W_OK) != 0) {
+		return false;
+	}
+
+	const fs::path lib_path = dir / "turbostar_asic_sram_v1.txt";
+	const fs::path bb_path = dir / "turbostar_asic_sram_bb_v1.v";
+
+	if (!fs::exists(lib_path, ec)) {
+		std::ofstream out(lib_path, std::ios::trunc);
+		if (!out.is_open()) return false;
+		out << R"LIB(ram block \TURBOSTAR_ASIC_SRAM_512X8_1RW {
+  abits 9;
+  width 8;
+  byte 8;
+  cost 90;
+  init any;
+  port srsw "A" {
+    clock posedge;
+    wrbe_separate;
+  }
+}
+ram block \TURBOSTAR_ASIC_SRAM_512X8_1R1W {
+  abits 9;
+  width 8;
+  byte 8;
+  cost 100;
+  init any;
+  port sw "W" {
+    clock posedge;
+    wrbe_separate;
+  }
+  port sr "R" {
+    clock posedge;
+  }
+}
+ram block \TURBOSTAR_ASIC_SRAM_512X8_TDP {
+  abits 9;
+  width 8;
+  byte 8;
+  cost 120;
+  init any;
+  port srsw "A" {
+    clock posedge;
+    wrbe_separate;
+  }
+  port srsw "B" {
+    clock posedge;
+    wrbe_separate;
+  }
+}
+)LIB";
+	}
+	if (!fs::exists(bb_path, ec)) {
+		std::ofstream out(bb_path, std::ios::trunc);
+		if (!out.is_open()) return false;
+		out << R"BB((* blackbox *)
+module TURBOSTAR_ASIC_SRAM_512X8_1RW #(parameter [4095:0] INIT = 4096'bx) (
+  input PORT_A_CLK,
+  input [8:0] PORT_A_ADDR,
+  input PORT_A_WR_EN,
+  input PORT_A_WR_BE,
+  input [7:0] PORT_A_WR_DATA,
+  output [7:0] PORT_A_RD_DATA
+);
+endmodule
+(* blackbox *)
+module TURBOSTAR_ASIC_SRAM_512X8_1R1W #(parameter [4095:0] INIT = 4096'bx) (
+  input PORT_W_CLK,
+  input [8:0] PORT_W_ADDR,
+  input PORT_W_WR_EN,
+  input PORT_W_WR_BE,
+  input [7:0] PORT_W_WR_DATA,
+  input PORT_R_CLK,
+  input [8:0] PORT_R_ADDR,
+  output [7:0] PORT_R_RD_DATA
+);
+endmodule
+(* blackbox *)
+module TURBOSTAR_ASIC_SRAM_512X8_TDP #(parameter [4095:0] INIT = 4096'bx) (
+  input PORT_A_CLK,
+  input [8:0] PORT_A_ADDR,
+  input PORT_A_WR_EN,
+  input PORT_A_WR_BE,
+  input [7:0] PORT_A_WR_DATA,
+  output [7:0] PORT_A_RD_DATA,
+  input PORT_B_CLK,
+  input [8:0] PORT_B_ADDR,
+  input PORT_B_WR_EN,
+  input PORT_B_WR_BE,
+  input [7:0] PORT_B_WR_DATA,
+  output [7:0] PORT_B_RD_DATA
+);
+endmodule
+)BB";
+	}
+
+	std::string qerr;
+	return quote_yosys_path(lib_path.string(), out_quoted_lib, qerr) &&
+	       quote_yosys_path(bb_path.string(), out_quoted_bb, qerr);
+}
+
 std::string fpga_project_settings::build_yosys_fpga_synth_script(const yosys_synth_options &opts)
 {
 	// Open-source ASIC Liberty standard-cell synthesis (gf180mcu, sky130, ihp_sg13g2)
@@ -457,9 +567,21 @@ std::string fpga_project_settings::build_yosys_fpga_synth_script(const yosys_syn
 		const std::string flat_opt = opts.no_flatten ? "" : " -flatten";
 		const std::string extra_opt = opts.safe_yosys_args.empty() ? "" : std::format(" {}", opts.safe_yosys_args);
 		const std::string abc_d = (opts.clock_period_ps > 0.0) ? std::format(" -D {:.0f}", opts.clock_period_ps) : "";
+
+		std::string q_sram_lib, q_sram_bb;
+		std::string synth_stage;
+		if (ensure_asic_sram_libmap_files(q_sram_lib, q_sram_bb)) {
+			// Intercept large synchronous-read memories into blackbox 512x8 SRAM macro tiles before
+			// `memory_map` so behavioral BRAMs (e.g. 256 KB RAM) do not explode into millions of FFs.
+			synth_stage = std::format(
+			    "synth{}{}{} -run :fine; memory_libmap -lib {}; read_verilog -lib {}; synth{}{}{} -run fine:",
+			    flat_opt, extra_opt, top_opt, q_sram_lib, q_sram_bb, flat_opt, extra_opt, top_opt);
+		} else {
+			synth_stage = std::format("synth{}{}{}", flat_opt, extra_opt, top_opt);
+		}
 		const std::string core = std::format(
-		    "synth{}{}{}; dfflibmap -liberty {}; abc -liberty {}{}; opt_clean",
-		    flat_opt, extra_opt, top_opt, opts.quoted_liberty_file, opts.quoted_liberty_file, abc_d);
+		    "{}; dfflibmap -liberty {}; abc -liberty {}{}; opt_clean",
+		    synth_stage, opts.quoted_liberty_file, opts.quoted_liberty_file, abc_d);
 		if (opts.quoted_out_json.empty()) {
 			return core;
 		}
