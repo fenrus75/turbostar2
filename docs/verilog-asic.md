@@ -125,6 +125,12 @@ Because hard memories are the #1 bottleneck when moving real CPU designs from FP
      - Auto-registers the macro `.lib`/`.lef`/`.gds` paths in `turbostar.json` (and prints the `EXTRA_LIBS` / `MACROS` snippet for LibreLane `config.json`).
    - **Multi-Port Register File Note (DFFRAM)**: When an agent requests >2 ports (e.g., a 4R2W OoO physical register file) or tiny memories (<256 words) where 1RW/1RW1R SRAM macros don't match, the tool can warn and suggest either **DFFRAM** (standard-cell structured register-file compiler) or banked/LVT SRAM duplication.
 
+#### 3.2 Zero-Friction Auto-Generation from Elaborated `$mem_v2` Memories
+Because Phase 1's Yosys ASIC flow already elaborates every behavioral array into `$mem_v2` cells (with exact `ABITS`, `WIDTH`, port counts/types `1RW`/`1R1W`/`TDP`, and byte-write enables) before `memory_libmap`, TurboStar knows the exact RAM geometries present in the design automatically:
+- **Automatic Missing-Macro Resolution**: When OpenRAM (or a foundry SRAM compiler) is installed on the machine, TurboStar can inspect the elaborated `$mem_v2` geometries, check the PDK's pre-built Tier A catalog first, and **automatically invoke OpenRAM** for any missing geometry — caching the resulting `.lib`/`.lef`/`.gds`/`.v` by `(pdk, depth, width, ports, write_size)`.
+- **Seamless `memory_libmap` + OpenSTA Integration**: Instead of requiring the designer/agent to manually write SRAM wrappers or rely on generic `512×8` area estimates, TurboStar dynamically generates a `memory_libmap` rule for the exact cached OpenRAM macros and passes their real `.lib` files to both `verilog_area_info` (exact macro area) and `OpenSTA` / `LibreLane` (real SRAM setup/hold/clk-to-Q timing paths instead of blackboxed endpoints).
+- **Graceful Fallback**: When OpenRAM is not installed, TurboStar continues using the built-in `512×8` `memory_libmap` macro tiling & PDK density estimator (Phase 1), and can report which exact memory geometries could be compiled once OpenRAM is available.
+
 ---
 
 ### Phase 4: Agent Playbooks & Shuttle Starter Templates
