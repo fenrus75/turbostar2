@@ -43,7 +43,7 @@ To keep complexity and maintenance bounded, ASIC support is split into five laye
 
 ---
 
-### Phase 1: Native ASIC Front-End — Liberty Synthesis, Area (µm²), & Pre-PnR OpenSTA
+### Phase 1: Native ASIC Front-End — Liberty Synthesis, Area (µm²), & Pre-PnR OpenSTA *(Implemented)*
 
 *Low complexity, high ROI, zero Docker required (needs only `yosys`, `sta` / OpenSTA, and a PDK `.lib` file).*
 

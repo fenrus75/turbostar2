@@ -1,5 +1,6 @@
 #include "plugins/verilog/netlist_graph_analyzer.h"
 #include "plugins/verilog/nextpnr_timing_analyzer.h"
+#include "plugins/verilog/opensta_timing_analyzer.h"
 #include "plugins/verilog/verilog_module_scanner.h"
 #include "plugins/verilog/verilog_sim_build_cache.h"
 #include "plugins/verilog/fpga_project_settings.h"
@@ -1578,8 +1579,12 @@ int main(int argc, char **argv)
 			cfg.top_module = clean_module;
 		}
 
+		if (verilog::fpga_project_settings::is_asic_target(safe_target)) {
+			cfg.target = safe_target;
+		}
+		const bool is_asic = verilog::fpga_project_settings::is_asic_target(cfg.target);
 		std::vector<std::string> missing;
-		if (!verilog::fpga_project_settings::is_complete(cfg, missing)) {
+		if (!is_asic && !verilog::fpga_project_settings::is_complete(cfg, missing)) {
 			std::cout << format_for_terminal(
 				verilog::fpga_project_settings::format_guidance(cwd_str, cfg, sys_tools, pcfs), framed_tables);
 			return 1;
@@ -1647,6 +1652,26 @@ int main(int argc, char **argv)
 				std::cerr << std::format("\r\033[K[pnr] {}", stage) << std::flush;
 			}
 		};
+		if (is_asic) {
+			if (cfg.top_module.empty()) {
+				std::cerr << "Error: No target module specified for ASIC OpenSTA timing (pass -m <module>).\n";
+				return 1;
+			}
+			verilog::opensta_timing_report sta_report;
+			bool sta_ok = verilog::opensta_timing_analyzer::synthesize_and_analyze(
+			    cfg, sources, cwd_str, top_k, kCliTimeoutSec, sta_report, err, nullptr, cli_progress);
+			if (is_tty) {
+				std::cerr << "\r\033[K" << std::flush;
+			}
+			if (!sta_ok) {
+				std::cerr << std::format("ASIC OpenSTA timing failed: {}\n", err);
+				return 1;
+			}
+			std::cout << format_for_terminal(
+			    verilog::opensta_timing_analyzer::format_markdown(sta_report, top_k, show_code), framed_tables);
+			return 0;
+		}
+
 		bool pnr_ok = pnr_analyzer.synthesize_and_route(cfg, sources, err, kCliTimeoutSec, nullptr, seeds, cli_progress);
 		if (is_tty) {
 			std::cerr << "\r\033[K" << std::flush;

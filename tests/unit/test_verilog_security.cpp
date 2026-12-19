@@ -22,6 +22,7 @@
 #include "plugins/verilog/verilog_simulate_validator.h"
 #include "plugins/verilog/verilog_update_timing_validator.h"
 #include "plugins/verilog/verilog_area_analyzer.h"
+#include "plugins/verilog/opensta_timing_analyzer.h"
 #include "plugins/verilog/verilog_area_info_validator.h"
 #include "plugins/verilog/yosys_netlist_reader.h"
 #include "plugins/verilog/yosys_ooc_synthesizer.h"
@@ -2180,6 +2181,46 @@ void test_asic_tool_and_pdk_detection(const fs::path &tmp_dir)
 	assert(asic_md.find("## ASIC Area Analysis: `core` (gf180mcu") != std::string::npos);
 	assert(asic_md.find("132.0 µm²") != std::string::npos);
 	assert(asic_md.find("wafer.space GF180 (19.7 mm²)") != std::string::npos);
+
+	// Test OpenSTA report_checks parser & Markdown formatting
+	const std::string sample_sta =
+	    "Startpoint: _120_ (rising edge-triggered flip-flop clocked by clk)\n"
+	    "Endpoint: _127_ (rising edge-triggered flip-flop clocked by clk)\n"
+	    "Path Group: clk\n"
+	    "Path Type: max\n"
+	    "Fanout     Cap    Slew   Delay    Time   Description\n"
+	    "-----------------------------------------------------------------------------\n"
+	    "                  0.00    0.00    0.00   clock clk (rise edge)\n"
+	    "                  0.00    0.00    0.00 ^ _120_/CLK (gf180mcu_fd_sc_mcu7t5v0__dffq_1)\n"
+	    "     2    0.01    0.15    0.55    0.55 ^ _120_/Q (gf180mcu_fd_sc_mcu7t5v0__dffq_1)\n"
+	    "     1    0.00    0.37    0.23    2.63 ^ _097_/ZN (gf180mcu_fd_sc_mcu7t5v0__oai21_1)\n"
+	    "     1    0.00    0.24    0.19    2.82 v _098_/ZN (gf180mcu_fd_sc_mcu7t5v0__aoi21_1)\n"
+	    "                  0.24    0.00    2.82 v _127_/D (gf180mcu_fd_sc_mcu7t5v0__dffq_1)\n"
+	    "                                  2.82   data arrival time\n"
+	    "                                  9.71   data required time\n"
+	    "                                  6.89   slack (MET)\n";
+	auto sta_paths = verilog::opensta_timing_analyzer::parse_sta_report_checks(sample_sta);
+	assert(sta_paths.size() == 1);
+	assert(std::abs(sta_paths[0].data_arrival_ns - 2.82) < 1e-6);
+	assert(std::abs(sta_paths[0].slack_ns - 6.89) < 1e-6);
+	assert(sta_paths[0].met);
+	assert(sta_paths[0].hops.size() >= 3);
+
+	verilog::opensta_timing_report srep;
+	srep.module_name = "core";
+	srep.target = "gf180mcu";
+	srep.clock_port = "clk";
+	srep.target_period_ns = 10.0;
+	srep.target_freq_mhz = 100.0;
+	srep.worst_arrival_ns = 2.82;
+	srep.worst_slack_ns = 6.89;
+	srep.estimated_fmax_mhz = 1000.0 / (10.0 - 6.89);
+	srep.has_timing_paths = true;
+	srep.paths = sta_paths;
+	const std::string smd = verilog::opensta_timing_analyzer::format_markdown(srep, 3, 1);
+	assert(smd.find("ASIC Pre-PnR Static Timing Analysis (OpenSTA)") != std::string::npos);
+	assert(smd.find("321.54 MHz") != std::string::npos);
+	assert(smd.find("oai21_1") != std::string::npos);
 }
 
 } // namespace

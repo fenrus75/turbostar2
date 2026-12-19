@@ -16,6 +16,7 @@ struct verilog_pnr_timing_args {
 	std::string requested_file;
 	std::string safe_file;
 	std::string requested_module;
+	std::string target_override; // Optional target override (e.g. "gf180mcu", "sky130", "ihp_sg13g2", "ecp5", "ice40")
 	size_t top_k{3};
 	int seeds{0}; // 0 = adaptive up to 5 seeds within 10s budget; >= 1 = explicit seed count
 	int timeout_sec{600};

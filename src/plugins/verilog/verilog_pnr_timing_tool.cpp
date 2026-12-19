@@ -1,5 +1,6 @@
 #include "plugins/verilog/verilog_pnr_timing_tool.h"
 #include "plugins/verilog/nextpnr_timing_analyzer.h"
+#include "plugins/verilog/opensta_timing_analyzer.h"
 #include "plugins/verilog/netlist_graph_analyzer.h"
 #include "plugins/verilog/verilog_module_scanner.h"
 #include "plugins/verilog/fpga_project_settings.h"
@@ -212,6 +213,9 @@ std::string verilog_pnr_timing_tool::execute_with_handle(agentlib::tool_context 
 	verilog::fpga_target_config cfg;
 	std::string load_err;
 	verilog::fpga_project_settings::load_from_project(project_root, cfg, load_err);
+	if (!args_.target_override.empty()) {
+		cfg.target = args_.target_override;
+	}
 
 	auto sys_tools = verilog::fpga_project_settings::detect_system_tools();
 	auto pcfs = verilog::fpga_project_settings::scan_pcf_files(project_root);
@@ -226,8 +230,9 @@ std::string verilog_pnr_timing_tool::execute_with_handle(agentlib::tool_context 
 		cfg.top_module = args_.requested_module;
 	}
 
+	const bool is_asic = verilog::fpga_project_settings::is_asic_target(cfg.target);
 	std::vector<std::string> missing;
-	if (!verilog::fpga_project_settings::is_complete(cfg, missing)) {
+	if (!is_asic && !verilog::fpga_project_settings::is_complete(cfg, missing)) {
 		out_ok = true;
 		out_summary = "FPGA project settings incomplete (setup guidance)";
 		set_success(ctx, out_summary);
@@ -308,6 +313,33 @@ std::string verilog_pnr_timing_tool::execute_with_handle(agentlib::tool_context 
 	const auto file_pragmas = verilog::fpga_project_settings::parse_synth_pragmas_for_module(cfg.top_module, sources);
 	cfg.no_flatten = args_.no_flatten.value_or(file_pragmas.no_flatten.value_or(cfg.no_flatten));
 	cfg.no_abc9 = args_.no_abc9.value_or(file_pragmas.no_abc9.value_or(cfg.no_abc9));
+
+	if (is_asic) {
+		if (cfg.top_module.empty()) {
+			out_summary = "No target module specified";
+			set_failure(ctx, out_summary);
+			return "Error: No target module specified for ASIC OpenSTA timing. Pass `module=\"<name>\"` or set `top_module` in `turbostar.json`.";
+		}
+		verilog::opensta_timing_report sta_report;
+		handle.set_stage(std::format("ASIC OpenSTA timing ({})", cfg.top_module));
+		if (!verilog::opensta_timing_analyzer::synthesize_and_analyze(
+		        cfg, sources, project_root, args_.top_k, args_.timeout_sec, sta_report, err,
+		        [&handle]() { return handle.is_cancelled(); },
+		        [&handle](int64_t done, int64_t total, std::string_view stage) {
+			        handle.set_progress(done, total, stage);
+		        })) {
+			out_summary = err;
+			set_failure(ctx, err);
+			return std::format("ASIC OpenSTA timing failed: {}", err);
+		}
+		out_ok = true;
+		out_summary = sta_report.has_timing_paths
+		                  ? std::format("ASIC OpenSTA {}: {:.1f} MHz ({:.1f} µm²)", cfg.top_module,
+		                                sta_report.estimated_fmax_mhz, sta_report.area.totals.area_um2)
+		                  : std::format("ASIC OpenSTA {} complete", cfg.top_module);
+		set_success(ctx);
+		return verilog::opensta_timing_analyzer::format_markdown(sta_report, args_.top_k, args_.show_code);
+	}
 
 	handle.set_stage(std::format("Synthesizing & routing {}", cfg.top_module));
 	if (!analyzer.synthesize_and_route(

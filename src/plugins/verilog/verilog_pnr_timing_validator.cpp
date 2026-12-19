@@ -36,6 +36,10 @@ nlohmann::json verilog_pnr_timing_validator::get_parameters_schema() const
 				{"type", "string"},
 				{"description", "Optional target RTL module name or source file (e.g. 'top' or 'cpu'). Defaults to the configured top_module in turbostar.json; if a submodule is given, runs out-of-context unconstrained PnR for that submodule."}
 			}},
+			{"target", {
+				{"type", "string"},
+				{"description", "Optional target override ('ecp5', 'ice40', 'generic', or open-ASIC PDK 'gf180mcu', 'sky130', 'ihp_sg13g2' for pre-PnR OpenSTA timing). Defaults to turbostar.json target."}
+			}},
 			{"top_k", {
 				{"type", "integer"},
 				{"description", "Maximum number of worst critical paths or bottlenecks to display. Defaults to 3."}
@@ -179,6 +183,17 @@ bool verilog_pnr_timing_validator::validate_args_impl(const nlohmann::json &untr
 				out_error = "Invalid 'module' parameter: must be a valid Verilog identifier or readable RTL file path";
 				return false;
 			}
+		}
+	}
+
+	if (untrusted_args.contains("target") && untrusted_args["target"].is_string()) {
+		std::string untrusted_tgt = untrusted_args["target"].get<std::string>();
+		if (!untrusted_tgt.empty()) {
+			if (!verilog::fpga_project_settings::is_valid_target(untrusted_tgt)) {
+				out_error = "Invalid 'target' parameter: expected 'ecp5', 'ice40', 'generic', 'xc7', 'gowin', 'gf180mcu', 'sky130', or 'ihp_sg13g2'";
+				return false;
+			}
+			args_.target_override = untrusted_tgt;
 		}
 	}
 
