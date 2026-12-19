@@ -435,7 +435,10 @@ bool verilog_area_analyzer::analyze_mapped_netlist(const nlohmann::json &netlist
 	std::unordered_map<int, std::string> net_to_inst;
 	std::unordered_map<int, std::string> net_to_src;
 	if (mod.contains("netnames") && mod["netnames"].is_object()) {
-		for (const auto &[nname, nobj] : mod["netnames"].items()) {
+		const auto &netnames = mod["netnames"];
+		for (auto it = netnames.begin(); it != netnames.end(); ++it) {
+			const auto &nname = it.key();
+			const auto &nobj = it.value();
 			if (!nobj.is_object() || !nobj.contains("bits") || !nobj["bits"].is_array()) {
 				continue;
 			}
