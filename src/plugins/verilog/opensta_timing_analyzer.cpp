@@ -17,6 +17,7 @@
 #include <sstream>
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace verilog {
 
@@ -265,6 +266,168 @@ std::unordered_map<std::string, std::pair<std::string, int>> build_cell_src_map(
 		}
 	}
 	return out;
+}
+
+// Pick a medium/high-drive buffer cell from the target Liberty file for post-flatten fanout repair.
+struct asic_buffer_spec {
+	std::string cell_type;
+	std::string in_pin;
+	std::string out_pin;
+};
+
+asic_buffer_spec select_asic_buffer_cell(std::string_view target, std::string_view liberty_path)
+{
+	const auto &cells_tbl = fpga_project_settings::load_liberty_area_table(liberty_path).cells;
+	auto try_cand = [&](const char *name, const char *in_p, const char *out_p) -> asic_buffer_spec {
+		if (cells_tbl.find(name) != cells_tbl.end()) {
+			return {name, in_p, out_p};
+		}
+		return {};
+	};
+	const std::string low_t = to_lower_copy(target);
+	if (low_t == "gf180mcu") {
+		for (const char *c : {"gf180mcu_fd_sc_mcu7t5v0__buf_8", "gf180mcu_fd_sc_mcu7t5v0__buf_4",
+		                      "gf180mcu_fd_sc_mcu7t5v0__buf_2", "gf180mcu_fd_sc_mcu7t5v0__buf_1"}) {
+			if (auto s = try_cand(c, "I", "Z"); !s.cell_type.empty()) return s;
+		}
+	} else if (low_t == "sky130") {
+		for (const char *c : {"sky130_fd_sc_hd__buf_8", "sky130_fd_sc_hd__buf_4",
+		                      "sky130_fd_sc_hd__buf_2", "sky130_fd_sc_hd__buf_1"}) {
+			if (auto s = try_cand(c, "A", "X"); !s.cell_type.empty()) return s;
+		}
+	} else if (low_t == "ihp_sg13g2") {
+		for (const char *c : {"sg13g2_buf_8", "sg13g2_buf_4", "sg13g2_buf_2", "sg13g2_buf_1"}) {
+			if (auto s = try_cand(c, "A", "X"); !s.cell_type.empty()) return s;
+		}
+	}
+	return {};
+}
+
+// Insert balanced N-ary buffer trees on any non-clock net exceeding `max_fanout` sinks.
+// In OOC ASIC synthesis, ABC buffers intra-module combinational nets but cannot see FF Q fanout
+// or cross-module loads after flattening; repairing FO > 16 before OpenSTA eliminates artificial
+// 50-80 ns unbuffered 1x fanout spikes while keeping clock nets ideal.
+size_t insert_fanout_buffer_trees(nlohmann::json &j, std::string_view top_mod,
+                                  std::string_view clk_port, const asic_buffer_spec &buf,
+                                  size_t max_fanout = 16)
+{
+	if (buf.cell_type.empty() || max_fanout < 2) return 0;
+	if (!j.is_object() || !j.contains("modules") || !j["modules"].is_object()) return 0;
+	auto &mods = j["modules"];
+	std::string key(top_mod);
+	if (!mods.contains(key) && !mods.empty()) key = mods.begin().key();
+	if (!mods.contains(key)) return 0;
+	auto &mod = mods[key];
+	if (!mod.contains("cells") || !mod["cells"].is_object()) return 0;
+
+	std::unordered_set<int> clock_bits;
+	int max_net_id = 1;
+	if (mod.contains("ports") && mod["ports"].is_object()) {
+		for (auto it = mod["ports"].begin(); it != mod["ports"].end(); ++it) {
+			const auto &pobj = it.value();
+			if (!pobj.is_object() || !pobj.contains("bits") || !pobj["bits"].is_array()) continue;
+			const bool is_clk = (it.key() == clk_port);
+			for (const auto &b : pobj["bits"]) {
+				if (b.is_number_integer()) {
+					int nid = b.get<int>();
+					max_net_id = std::max(max_net_id, nid);
+					if (is_clk) clock_bits.insert(nid);
+				}
+			}
+		}
+	}
+	if (mod.contains("netnames") && mod["netnames"].is_object()) {
+		for (auto it = mod["netnames"].begin(); it != mod["netnames"].end(); ++it) {
+			const auto &nobj = it.value();
+			if (!nobj.is_object() || !nobj.contains("bits") || !nobj["bits"].is_array()) continue;
+			for (const auto &b : nobj["bits"]) {
+				if (b.is_number_integer()) {
+					max_net_id = std::max(max_net_id, b.get<int>());
+				}
+			}
+		}
+	}
+
+	struct sink_ref {
+		std::string cell_name;
+		std::string port_name;
+		size_t bit_idx{0};
+	};
+	std::unordered_map<int, std::vector<sink_ref>> net_sinks;
+	auto &cells = mod["cells"];
+	for (auto cit = cells.begin(); cit != cells.end(); ++cit) {
+		const auto &cobj = cit.value();
+		if (!cobj.is_object() || !cobj.contains("connections") || !cobj["connections"].is_object()) continue;
+		const auto &conns = cobj["connections"];
+		const bool has_dirs = cobj.contains("port_directions") && cobj["port_directions"].is_object() &&
+		                      !cobj["port_directions"].empty();
+		for (auto pit = conns.begin(); pit != conns.end(); ++pit) {
+			const auto &pname = pit.key();
+			const auto &bits = pit.value();
+			if (!bits.is_array()) continue;
+			const bool is_clk_pin = (pname == "CLK" || pname == "CK" || pname == "CP" ||
+			                         pname == "PORT_R_CLK" || pname == "PORT_W_CLK" ||
+			                         pname == "PORT_A_CLK" || pname == "PORT_B_CLK");
+			const std::string ctype = cobj.value("type", "");
+			const bool is_adder = (ctype.find("addf") != std::string::npos || ctype.find("addh") != std::string::npos ||
+			                       ctype.find("__fa_") != std::string::npos || ctype.find("__ha_") != std::string::npos);
+			const bool is_known_output =
+			    (pname == "Z" || pname == "ZN" || pname == "Y" || pname == "X" || pname == "Q" ||
+			     pname == "QN" || pname == "Q_N" || pname == "CO" || pname == "COUT" || pname == "SUM" ||
+			     pname == "O" || (is_adder && pname == "S") ||
+			     pname == "PORT_R_RD_DATA" || pname == "PORT_A_RD_DATA" || pname == "PORT_B_RD_DATA");
+			const bool is_input =
+			    has_dirs ? (cobj["port_directions"].contains(pname) &&
+			                cobj["port_directions"][pname].is_string() &&
+			                cobj["port_directions"][pname].get<std::string>() == "input")
+			             : (!is_clk_pin && !is_known_output);
+			for (size_t bi = 0; bi < bits.size(); ++bi) {
+				if (!bits[bi].is_number_integer()) continue;
+				int nid = bits[bi].get<int>();
+				max_net_id = std::max(max_net_id, nid);
+				if (nid <= 1) continue;
+				if (is_clk_pin) {
+					clock_bits.insert(nid);
+				} else if (is_input) {
+					net_sinks[nid].push_back({cit.key(), pname, bi});
+				}
+			}
+		}
+	}
+
+	int next_net_id = max_net_id + 1;
+	size_t inserted = 0;
+	for (auto &[nid, sinks] : net_sinks) {
+		if (sinks.size() <= max_fanout || clock_bits.contains(nid)) continue;
+		std::vector<sink_ref> cur_sinks = std::move(sinks);
+		while (cur_sinks.size() > max_fanout) {
+			const size_t num_bufs = (cur_sinks.size() + max_fanout - 1) / max_fanout;
+			std::vector<sink_ref> next_sinks;
+			next_sinks.reserve(num_bufs);
+			for (size_t bi = 0; bi < num_bufs; ++bi) {
+				const size_t start = (bi * cur_sinks.size()) / num_bufs;
+				const size_t end = ((bi + 1) * cur_sinks.size()) / num_bufs;
+				const int out_bit = next_net_id++;
+				const std::string buf_name = std::format("$ts_fo_buf${}", inserted++);
+				cells[buf_name] = {
+				    {"hide_name", 1},
+				    {"type", buf.cell_type},
+				    {"parameters", nlohmann::json::object()},
+				    {"attributes", nlohmann::json::object()},
+				    {"port_directions", {{buf.in_pin, "input"}, {buf.out_pin, "output"}}},
+				    {"connections", {{buf.in_pin, nlohmann::json::array({nid})},
+				                     {buf.out_pin, nlohmann::json::array({out_bit})}}},
+				};
+				for (size_t si = start; si < end; ++si) {
+					const auto &sr = cur_sinks[si];
+					cells[sr.cell_name]["connections"][sr.port_name][sr.bit_idx] = out_bit;
+				}
+				next_sinks.push_back({buf_name, buf.in_pin, 0});
+			}
+			cur_sinks = std::move(next_sinks);
+		}
+	}
+	return inserted;
 }
 
 } // namespace
@@ -558,13 +721,44 @@ bool opensta_timing_analyzer::synthesize_and_analyze(
 		return false;
 	}
 
-	// Step 2: Emit gate-level Verilog for OpenSTA + analyze mapped JSON for clock port, area, & RTL src map
+	// Step 2: Load mapped JSON for area/clock/RTL src map, repair high-fanout nets, then emit Verilog for OpenSTA
 	if (on_progress) {
-		on_progress(1, 3, std::format("Writing gate-level netlist ({})", cfg.top_module));
+		on_progress(1, 3, std::format("Buffering & writing gate-level netlist ({})", cfg.top_module));
 	}
+	nlohmann::json mapped_j;
+	{
+		std::ifstream ifs{mapped_json};
+		try {
+			ifs >> mapped_j;
+		} catch (const std::exception &e) {
+			out_error = std::format("Failed to parse mapped JSON netlist: {}", e.what());
+			return false;
+		}
+	}
+
+	out_report.area.target = cfg.target;
+	std::string area_err;
+	(void)verilog_area_analyzer::analyze_mapped_netlist(
+	    mapped_j, cfg.top_module, project_root, out_report.area, area_err, liberty_path);
+
+	const std::string clk_port = detect_clock_port_from_json(mapped_j, cfg.top_module);
+	out_report.clock_port = clk_port;
+	const auto cell_src_map = build_cell_src_map(mapped_j, cfg.top_module, project_root);
+
+	fs::path json_for_verilog = mapped_json;
+	const auto buf_spec = select_asic_buffer_cell(cfg.target, liberty_path);
+	if (!buf_spec.cell_type.empty()) {
+		const size_t nbufs = insert_fanout_buffer_trees(mapped_j, cfg.top_module, clk_port, buf_spec, 16);
+		if (nbufs > 0) {
+			json_for_verilog = run_dir / "buffered.json";
+			std::ofstream ofs{json_for_verilog};
+			ofs << mapped_j.dump();
+		}
+	}
+
 	{
 		std::string q_json, q_v;
-		if (!fpga_project_settings::quote_yosys_path(mapped_json.string(), q_json, qerr) ||
+		if (!fpga_project_settings::quote_yosys_path(json_for_verilog.string(), q_json, qerr) ||
 		    !fpga_project_settings::quote_yosys_path(mapped_v.string(), q_v, qerr)) {
 			out_error = qerr;
 			return false;
@@ -585,26 +779,6 @@ bool opensta_timing_analyzer::synthesize_and_analyze(
 			return false;
 		}
 	}
-
-	nlohmann::json mapped_j;
-	{
-		std::ifstream ifs{mapped_json};
-		try {
-			ifs >> mapped_j;
-		} catch (const std::exception &e) {
-			out_error = std::format("Failed to parse mapped JSON netlist: {}", e.what());
-			return false;
-		}
-	}
-
-	out_report.area.target = cfg.target;
-	std::string area_err;
-	(void)verilog_area_analyzer::analyze_mapped_netlist(
-	    mapped_j, cfg.top_module, project_root, out_report.area, area_err, liberty_path);
-
-	const std::string clk_port = detect_clock_port_from_json(mapped_j, cfg.top_module);
-	out_report.clock_port = clk_port;
-	const auto cell_src_map = build_cell_src_map(mapped_j, cfg.top_module, project_root);
 
 	// Step 3: Run OpenSTA (`sta`)
 	if (on_progress) {
