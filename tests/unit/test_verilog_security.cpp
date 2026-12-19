@@ -2191,7 +2191,21 @@ void test_asic_tool_and_pdk_detection(const fs::path &tmp_dir)
 	assert(asic_md.find("Est. SRAM Macros") != std::string::npos);
 	assert(asic_md.find("Total Est. Silicon") != std::string::npos);
 	assert(asic_md.find("SRAM (512×8)") != std::string::npos);
+	assert(asic_md.find("StdCell /") != std::string::npos);
 	assert(asic_md.find("wafer.space GF180 (19.7 mm²)") != std::string::npos);
+
+	// Verify sync-reset $sdff cells in pre-ABC RTLIL populate RstFF% on ASIC even when mapped to plain dffq
+	nlohmann::json pre_abc_sdff = {
+	    {"modules", {
+	        {"alu$core.u_alu", {
+	            {"cells", {
+	                {"r0", {{"type", "$sdff"}, {"parameters", {{"WIDTH", "00000000000000000000000000000001"}}}}}
+	            }}
+	        }}
+	    }}
+	};
+	verilog::verilog_area_analyzer::analyze_pre_abc_smells(pre_abc_sdff, "core", tmp_dir.string(), ar);
+	assert(ar.totals.resettable_ffs == 1);
 
 	// Test OpenSTA report_checks parser & Markdown formatting
 	const std::string sample_sta =

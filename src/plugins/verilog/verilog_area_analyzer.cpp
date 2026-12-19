@@ -722,6 +722,9 @@ void verilog_area_analyzer::analyze_pre_abc_smells(const nlohmann::json &pre_abc
 	// actual post-flatten mapped LUT4 totals so estimates never inflate past real hardware area.
 	std::map<std::string, std::map<std::pair<std::string, int>, double>> inst_pre_abc_lut_est;
 	std::map<std::pair<std::string, int>, size_t> pre_abc_ff_est;
+	// Track pre-ABC resettable FF bit counts per top-level instance so ASIC `RstFF%` captures
+	// synchronous resets ($sdff/$sdffe) even when the PDK lowers them to plain `dffq` + external logic.
+	std::map<std::string, size_t> pre_abc_rst_ffs;
 
 	// Track which instances (and whether the design overall) mapped hard DSP blocks so `$mul`
 	// cells that map to MULT18X18D/DSP48E1/SB_MAC16 do not get falsely billed as LUT4s.
@@ -913,10 +916,18 @@ void verilog_area_analyzer::analyze_pre_abc_smells(const nlohmann::json &pre_abc
 				}
 			}
 
-			// 3. Large FF banks ($sdff / $adff / $dff / $dffe / $sdffe / $adffe) >= 256 bits
-			if (ctype == "$sdff" || ctype == "$sdffe" || ctype == "$adff" || ctype == "$adffe" ||
-			    ctype == "$dff" || ctype == "$dffe") {
+			// 3. Large FF banks ($sdff / $sdffe / $sdffce / $adff / $adffe / $dffsr / $dffsre / $dff / $dffe) >= 256 bits
+			const bool is_resettable_rtl_ff =
+			    (ctype == "$sdff" || ctype == "$sdffe" || ctype == "$sdffce" ||
+			     ctype == "$adff" || ctype == "$adffe" || ctype == "$dffsr" || ctype == "$dffsre");
+			if (is_resettable_rtl_ff || ctype == "$dff" || ctype == "$dffe") {
 				const size_t width = parse_yosys_param_uint(params, "WIDTH", 0);
+				if (width > 0 && is_resettable_rtl_ff) {
+					std::string top_inst = (inst == module_name || inst.empty())
+					                           ? std::string("(top glue)")
+					                           : inst.substr(0, inst.find('.'));
+					pre_abc_rst_ffs[top_inst] += width;
+				}
 				if (width > 0 && !src_file.empty() && src_line > 0) {
 					pre_abc_ff_est[{src_file, src_line}] += width;
 				}
@@ -1092,6 +1103,18 @@ void verilog_area_analyzer::analyze_pre_abc_smells(const nlohmann::json &pre_abc
 				io_report.hotspots[i].snippet = loader.get_line(io_report.hotspots[i].file, io_report.hotspots[i].line);
 			}
 		}
+	}
+
+	// Merge pre-ABC resettable FF counts (including sync-reset $sdff/$sdffe lowered to plain dffq on ASIC)
+	if (io_report.is_asic && !pre_abc_rst_ffs.empty()) {
+		size_t total_rst = 0;
+		for (auto &inst : io_report.instances) {
+			if (auto rit = pre_abc_rst_ffs.find(inst.instance_name); rit != pre_abc_rst_ffs.end()) {
+				inst.resettable_ffs = std::min(inst.ffs, std::max(inst.resettable_ffs, rit->second));
+			}
+			total_rst += inst.resettable_ffs;
+		}
+		io_report.totals.resettable_ffs = std::min(io_report.totals.ffs, std::max(io_report.totals.resettable_ffs, total_rst));
 	}
 }
 
@@ -1275,11 +1298,23 @@ std::string render_report_markdown(const area_analysis_report &report,
 		}
 
 		// Shuttle die budget & Tiny Tapeout tile estimate (~16,000 µm² per tile, @ 60% target density = 9,600 µm² stdcell area)
-		const double tt_tiles = (t.area_um2 / 0.60 + t.sram_area_um2) / 16000.0;
-		md << std::format("- **Shuttle Fit**: ~`{:.2f}` Tiny Tapeout tiles (@60% stdcell density)", tt_tiles);
+		const double tt_tiles_std = (t.area_um2 / 0.60) / 16000.0;
+		const double tt_tiles_tot = (t.area_um2 / 0.60 + t.sram_area_um2) / 16000.0;
+		if (t.brams > 0) {
+			md << std::format("- **Shuttle Fit**: ~`{:.2f}` TT tiles StdCell / ~`{:.2f}` with SRAM (@60% stdcell density)",
+			                  tt_tiles_std, tt_tiles_tot);
+		} else {
+			md << std::format("- **Shuttle Fit**: ~`{:.2f}` Tiny Tapeout tiles (@60% stdcell density)", tt_tiles_std);
+		}
 		if (report.die_budget_mm2 > 0.0) {
-			const double die_pct = 100.0 * ((total_mm2 / 0.60) + sram_mm2) / report.die_budget_mm2;
-			md << std::format(" | `{:.2f}%` of {} (@60% stdcell density)", die_pct, report.die_budget_label);
+			const double die_pct_std = 100.0 * (total_mm2 / 0.60) / report.die_budget_mm2;
+			const double die_pct_tot = 100.0 * ((total_mm2 / 0.60) + sram_mm2) / report.die_budget_mm2;
+			if (t.brams > 0) {
+				md << std::format(" | `{:.2f}%` StdCell / `{:.2f}%` with SRAM of {} (@60% stdcell density)",
+				                  die_pct_std, die_pct_tot, report.die_budget_label);
+			} else {
+				md << std::format(" | `{:.2f}%` of {} (@60% stdcell density)", die_pct_std, report.die_budget_label);
+			}
 		}
 		if (report.has_previous && !report.baseline_label.empty()) {
 			md << std::format(" | **Δ Baseline**: `{}`", report.baseline_label);
