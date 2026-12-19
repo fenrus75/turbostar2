@@ -585,8 +585,12 @@ std::string fpga_project_settings::build_yosys_fpga_synth_script(const yosys_syn
 		} else {
 			synth_stage = std::format("synth{}{}{}", flat_opt, extra_opt, top_opt);
 		}
+		// Run ABC with explicit fanout buffering (-N 16) and drive-strength sizing (upsize/dnsize)
+		// so pre-PnR OpenSTA does not measure unbuffered 1x cells driving FO=500+ nets.
 		const std::string core = std::format(
-		    "{}; dfflibmap -liberty {}; abc -liberty {}{}; opt_clean",
+		    "{}; dfflibmap -liberty {}; abc -liberty {}{} -script "
+		    "\"+strash;&get,-n;&fraig,-x;&put;scorr;dc2;dretime;strash;&get,-n;&dch,-f;&nf,{{D}};&put;buffer,-N,16;upsize,{{D}};dnsize,{{D}}\"; "
+		    "opt_clean",
 		    synth_stage, opts.quoted_liberty_file, opts.quoted_liberty_file, abc_d);
 		if (opts.quoted_out_json.empty()) {
 			return core;

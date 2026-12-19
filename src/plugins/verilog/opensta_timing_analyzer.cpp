@@ -569,10 +569,16 @@ bool opensta_timing_analyzer::synthesize_and_analyze(
 			out_error = qerr;
 			return false;
 		}
+		// Strip INIT parameters on blackboxed ASIC SRAM macros (OpenSTA's gate-level Verilog parser
+		// rejects `#(.INIT(4096'b...))` parameter overrides) and pass `-norename` so OpenSTA cell
+		// names match `mapped.json` for RTL line/snippet correlation.
 		const std::string conv_cmd = std::format(
 		    "{} -q -p {} 2>&1",
 		    fs_utils::escape_shell_arg(yosys_bin),
-		    fs_utils::escape_shell_arg(std::format("read_json {}; write_verilog -noattr {}", q_json, q_v)));
+		    fs_utils::escape_shell_arg(std::format(
+		        "read_json {}; setparam -unset INIT t:TURBOSTAR_ASIC_SRAM_512X8_*; "
+		        "write_verilog -noattr -noexpr -nohex -nodec -norename {}",
+		        q_json, q_v)));
 		std::string conv_out = fs_utils::execute_command_sync(conv_cmd, std::min(timeout_sec, 120), is_cancelled);
 		if (!fs::exists(mapped_v, ec) || fs::file_size(mapped_v, ec) == 0) {
 			out_error = std::format("Failed to emit gate-level Verilog for OpenSTA:\n{}", conv_out);

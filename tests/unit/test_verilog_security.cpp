@@ -2158,9 +2158,13 @@ void test_asic_tool_and_pdk_detection(const fs::path &tmp_dir)
 	});
 	assert(asic_ys.find("dfflibmap -liberty \"lib.lib\"") != std::string::npos);
 	assert(asic_ys.find("abc -liberty \"lib.lib\" -D 10000") != std::string::npos);
+	assert(asic_ys.find("buffer,-N,16;upsize") != std::string::npos);
 	assert(asic_ys.find("setattr -unset ram_style t:$mem_v2") != std::string::npos);
 	assert(asic_ys.find("memory_libmap -lib ") != std::string::npos);
 	assert(asic_ys.find("setattr -unset ram_style t:$mem_v2") < asic_ys.find("memory_libmap -lib "));
+	assert(verilog::netlist_graph_analyzer::is_sequential_cell_type("gf180mcu_fd_sc_mcu7t5v0__dffq_1"));
+	assert(verilog::netlist_graph_analyzer::is_sequential_cell_type("sky130_fd_sc_hd__dfxtp_1"));
+	assert(verilog::netlist_graph_analyzer::is_sequential_cell_type("sg13g2_dfrbp_1"));
 
 	nlohmann::json asic_netlist = {
 	    {"modules", {

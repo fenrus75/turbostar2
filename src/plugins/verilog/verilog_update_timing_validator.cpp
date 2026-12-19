@@ -24,8 +24,8 @@ nlohmann::json verilog_update_timing_validator::get_parameters_schema() const
 			}},
 			{"target", {
 				{"type", "string"},
-				{"enum", {"Generic LUT4", "Generic LUT6", "Generic Gates", "iCE40", "ECP5", "XC7"}},
-				{"description", "Optional. Synthesis/timing target mode. Defaults to 'Generic LUT4'."}
+				{"enum", {"Generic LUT4", "Generic LUT6", "Generic Gates", "iCE40", "ECP5", "XC7", "gf180mcu", "sky130", "ihp_sg13g2"}},
+				{"description", "Optional. Synthesis/timing target mode (FPGA or open-source ASIC PDK). Defaults to 'Generic LUT4'."}
 			}},
 			{"timeout_sec", {
 				{"type", "integer"},
@@ -81,12 +81,20 @@ bool verilog_update_timing_validator::validate_args_impl(/* untrusted */ const n
 	if (args_.target_mode == "xc7" || args_.target_mode == "artix7" || args_.target_mode == "Artix-7" ||
 	    args_.target_mode == "xilinx") {
 		args_.target_mode = "XC7";
+	} else if (args_.target_mode == "gf180" || args_.target_mode == "GF180" || args_.target_mode == "GF180MCU") {
+		args_.target_mode = "gf180mcu";
+	} else if (args_.target_mode == "SKY130" || args_.target_mode == "sky130a" || args_.target_mode == "sky130A") {
+		args_.target_mode = "sky130";
+	} else if (args_.target_mode == "sg13g2" || args_.target_mode == "ihp" || args_.target_mode == "IHP_SG13G2") {
+		args_.target_mode = "ihp_sg13g2";
 	}
 	if (!args_.target_mode.empty() &&
 	    args_.target_mode != "Generic LUT4" && args_.target_mode != "Generic LUT6" &&
 	    args_.target_mode != "Generic Gates" && args_.target_mode != "iCE40" &&
-	    args_.target_mode != "ECP5" && args_.target_mode != "XC7") {
-		out_error = "Invalid 'target' parameter: must be 'Generic LUT4', 'Generic LUT6', 'Generic Gates', 'iCE40', 'ECP5', or 'XC7'";
+	    args_.target_mode != "ECP5" && args_.target_mode != "XC7" &&
+	    args_.target_mode != "gf180mcu" && args_.target_mode != "sky130" &&
+	    args_.target_mode != "ihp_sg13g2") {
+		out_error = "Invalid 'target' parameter: must be 'Generic LUT4', 'Generic LUT6', 'Generic Gates', 'iCE40', 'ECP5', 'XC7', 'gf180mcu', 'sky130', or 'ihp_sg13g2'";
 		return false;
 	}
 

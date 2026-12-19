@@ -71,6 +71,14 @@ bool netlist_graph_analyzer::is_sequential_cell_type(std::string_view type) noex
 	    type.starts_with("FDPE")) {
 		return true;
 	}
+	// Standard ASIC PDK Liberty flip-flops / latches (GF180MCU, SKY130, IHP SG13G2)
+	if (type.find("__dff") != std::string_view::npos || type.find("__dfx") != std::string_view::npos ||
+	    type.find("__dfr") != std::string_view::npos || type.find("__dfs") != std::string_view::npos ||
+	    type.find("__dfbb") != std::string_view::npos || type.find("__lat") != std::string_view::npos ||
+	    type.find("__dlx") != std::string_view::npos || type.find("__dlr") != std::string_view::npos ||
+	    type.starts_with("sg13g2_dfr") || type.starts_with("sg13g2_dfs") || type.starts_with("sg13g2_dlh")) {
+		return true;
+	}
 	if (is_ram_cell_type(type)) {
 		return true;
 	}
@@ -144,8 +152,10 @@ bool netlist_graph_analyzer::is_sequential_source_pin(std::string_view cell_type
 	if (!is_sequential_cell_type(cell_type)) {
 		return false;
 	}
-	return port_name == "Q" || port_name == "q" || port_name == "DATA_OUT" || port_name == "Q_OUT" ||
-	       port_name == "O" || port_name == "RD_DATA" || port_name == "RDATA" || port_name.starts_with("DO");
+	return port_name == "Q" || port_name == "q" || port_name == "QN" || port_name == "Q_N" ||
+	       port_name == "DATA_OUT" || port_name == "Q_OUT" || port_name == "O" ||
+	       port_name == "RD_DATA" || port_name == "RDATA" || port_name.starts_with("DO") ||
+	       port_name.ends_with("_RD_DATA");
 }
 
 bool netlist_graph_analyzer::load_from_file(std::string_view untrusted_path, std::string &out_error, std::string_view module_name)
@@ -2682,11 +2692,26 @@ bool netlist_graph_analyzer::synthesize_and_load(std::string_view module_name, s
 		return false;
 	}
 
+	std::string quoted_liberty;
+	if (fpga_project_settings::is_asic_target(target_mode)) {
+		const std::string lib_path = fpga_project_settings::resolve_asic_liberty_file(target_mode);
+		if (lib_path.empty()) {
+			out_error = std::format("Could not locate Liberty (.lib) file for ASIC target '{}'", target_mode);
+			return false;
+		}
+		std::string qlib_err;
+		if (!fpga_project_settings::quote_yosys_path(lib_path, quoted_liberty, qlib_err)) {
+			out_error = qlib_err;
+			return false;
+		}
+	}
+
 	std::string synth_pipeline = fpga_project_settings::build_yosys_fpga_synth_script({
 	    .target = target_mode,
 	    .top_module = module_name,
 	    .quoted_out_json = quoted_tmp_json,
 	    .safe_yosys_args = "",
+	    .quoted_liberty_file = quoted_liberty,
 	    .no_flatten = no_flatten,
 	    .no_abc9 = no_abc9,
 	    .run_check = false,
