@@ -227,6 +227,28 @@ int main()
 		}
 	}
 
+	// Test 7: When HOME is on a non-/tmp filesystem, command_runner redirects TMPDIR to disk-backed scratch
+	{
+		const fs::path fake_home = fs::current_path() / (".turbostar_ut_tmpdir_" + std::to_string(static_cast<long>(getpid())));
+		std::error_code ec;
+		fs::remove_all(fake_home, ec);
+		fs::create_directories(fake_home, ec);
+		const char *orig_home = std::getenv("HOME");
+		std::string saved_home = orig_home ? orig_home : "";
+		setenv("HOME", fake_home.c_str(), 1);
+
+		test_command_runner runner;
+		runner.set_project_dir(fs::current_path().string());
+		std::string built = runner.test_build_command("echo hi");
+		assert_contains(built, "TMPDIR=");
+		assert_contains(built, "/scratch");
+
+		if (!saved_home.empty()) {
+			setenv("HOME", saved_home.c_str(), 1);
+		}
+		fs::remove_all(fake_home, ec);
+	}
+
 	std::cout << "test_command_runner passed!\n";
 	return 0;
 }

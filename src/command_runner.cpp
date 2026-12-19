@@ -230,27 +230,51 @@ static bool is_kernel_pair_supported()
 	return supported;
 }
 
+// Returns a disk-backed temporary directory under the project cache (~/.cache/turbostar/projects/<hash>/tmp/scratch)
+// so heavy parallel EDA tools (e.g. 20 concurrent Yosys `abc`/`abc9` workers) do not exhaust RAM-backed /tmp tmpfs.
+// Returns empty string when project_tmp itself lives under /tmp or /var/tmp (e.g. isolated unit tests).
+static std::string resolve_disk_tmpdir()
+{
+	std::string proj_tmp = fs_utils::get_project_tmp_dir();
+	if (proj_tmp.empty() || proj_tmp.starts_with("/tmp") || proj_tmp.starts_with("/var/tmp")) {
+		return "";
+	}
+	fs::path scratch = fs::path(proj_tmp) / "scratch";
+	std::error_code ec;
+	fs::create_directories(scratch, ec);
+	if (ec || ::access(scratch.c_str(), W_OK) != 0) {
+		return "";
+	}
+	return scratch.string();
+}
+
 std::string command_runner::inject_unsandboxed_environment(const std::string &raw_command) const
 {
-	if (!enable_crash_catcher_ && perf_dir_.empty()) {
+	const std::string disk_tmpdir = bypass_sandbox_ ? std::string{} : resolve_disk_tmpdir();
+	if (!enable_crash_catcher_ && perf_dir_.empty() && disk_tmpdir.empty()) {
 		return raw_command;
 	}
 
 	std::string env_prefix;
-	std::string dump_dir = fs_utils::get_project_dump_dir();
-	std::string lib_path = fs_utils::get_turbocatch_lib_path();
+	if (!disk_tmpdir.empty()) {
+		env_prefix += "TMPDIR=" + fs_utils::escape_shell_arg(disk_tmpdir) + " ";
+	}
+	if (enable_crash_catcher_ || !perf_dir_.empty()) {
+		std::string dump_dir = fs_utils::get_project_dump_dir();
+		std::string lib_path = fs_utils::get_turbocatch_lib_path();
 
-	if (fs::exists(lib_path)) {
-		env_prefix += "LD_PRELOAD=" + fs_utils::escape_shell_arg(lib_path) + " ";
-	}
-	if (!dump_dir.empty()) {
-		env_prefix += "TURBOSTAR_DUMP_DIR=" + fs_utils::escape_shell_arg(dump_dir) + " ";
-	}
-	if (!crash_cookie_.empty()) {
-		env_prefix += "TURBOSTAR_CRASH_COOKIE=" + fs_utils::escape_shell_arg(crash_cookie_) + " ";
-	}
-	if (!perf_dir_.empty()) {
-		env_prefix += "TURBOSTAR_PERF_DIR=" + fs_utils::escape_shell_arg(perf_dir_) + " ";
+		if (fs::exists(lib_path)) {
+			env_prefix += "LD_PRELOAD=" + fs_utils::escape_shell_arg(lib_path) + " ";
+		}
+		if (!dump_dir.empty()) {
+			env_prefix += "TURBOSTAR_DUMP_DIR=" + fs_utils::escape_shell_arg(dump_dir) + " ";
+		}
+		if (!crash_cookie_.empty()) {
+			env_prefix += "TURBOSTAR_CRASH_COOKIE=" + fs_utils::escape_shell_arg(crash_cookie_) + " ";
+		}
+		if (!perf_dir_.empty()) {
+			env_prefix += "TURBOSTAR_PERF_DIR=" + fs_utils::escape_shell_arg(perf_dir_) + " ";
+		}
 	}
 
 	return env_prefix + raw_command;
@@ -304,6 +328,14 @@ std::string command_runner::build_command(const std::string &raw_command) const
 	// cannot be satisfied.
 	cmd += sandbox_hardening_flags(is_kernel_pair_supported());
 	cmd += "-p Environment=TURBOSTAR_SANDBOXED=1 ";
+	if (const std::string disk_tmpdir = resolve_disk_tmpdir(); !disk_tmpdir.empty()) {
+		cmd += "-p " + fs_utils::escape_shell_arg("Environment=TMPDIR=" + disk_tmpdir) + " ";
+		if (home_access_ == home_access_t::hidden) {
+			cmd += "-p BindPaths=" + fs_utils::escape_shell_arg(disk_tmpdir) + " ";
+		} else {
+			cmd += "-p ReadWritePaths=" + fs_utils::escape_shell_arg(disk_tmpdir) + " ";
+		}
+	}
 
 	if (!network_access_) {
 		cmd += "-p PrivateNetwork=true ";
