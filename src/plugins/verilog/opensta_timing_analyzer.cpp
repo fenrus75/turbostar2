@@ -200,11 +200,54 @@ std::string detect_clock_port_from_json(const nlohmann::json &j, std::string_vie
 	return "clk";
 }
 
-// Build cell_name -> (rel_file, line) map from Yosys mapped JSON for RTL attribution.
-std::unordered_map<std::string, std::pair<std::string, int>> build_cell_src_map(
+// Normalize OpenSTA cell names (collapse `\\` -> `\` and strip leading `\`) to match Yosys JSON keys.
+std::string normalize_sta_cell_name(std::string_view raw)
+{
+	std::string s;
+	s.reserve(raw.size());
+	for (size_t i = 0; i < raw.size(); ++i) {
+		if (raw[i] == '\\' && i + 1 < raw.size() && raw[i + 1] == '\\') {
+			s.push_back('\\');
+			++i;
+		} else {
+			s.push_back(raw[i]);
+		}
+	}
+	if (!s.empty() && s.front() == '\\') {
+		s.erase(s.begin());
+	}
+	return s;
+}
+
+// Demangle a Yosys flattened net name (e.g. `$flatten\u_fetch.$flatten\u_ring.\head` -> `u_fetch.u_ring.head`).
+std::string clean_yosys_net_name(std::string_view raw)
+{
+	std::string s(raw);
+	size_t pos = 0;
+	while ((pos = s.find("$flatten\\", pos)) != std::string::npos) {
+		s.erase(pos, 9);
+	}
+	// Remove embedded backslashes (e.g. `u_fetch.\s0_pc` -> `u_fetch.s0_pc`)
+	std::string out;
+	out.reserve(s.size());
+	for (char c : s) {
+		if (c != '\\') out.push_back(c);
+	}
+	return out;
+}
+
+struct cell_rtl_info {
+	std::string src_file;
+	int src_line{0};
+	std::string signal_name; // Human RTL register/signal name (with bit index if multi-bit)
+	std::string bus_name;    // Base bus name without `[bit]` suffix for GroupBySink deduplication
+};
+
+// Build normalized cell_name -> cell_rtl_info map from Yosys mapped JSON for RTL attribution & bus grouping.
+std::unordered_map<std::string, cell_rtl_info> build_cell_rtl_map(
     const nlohmann::json &j, std::string_view top_mod, std::string_view project_root)
 {
-	std::unordered_map<std::string, std::pair<std::string, int>> out;
+	std::unordered_map<std::string, cell_rtl_info> out;
 	if (!j.is_object() || !j.contains("modules") || !j["modules"].is_object()) return out;
 	const auto &mods = j["modules"];
 	std::string key(top_mod);
@@ -212,22 +255,43 @@ std::unordered_map<std::string, std::pair<std::string, int>> build_cell_src_map(
 	if (!mods.contains(key)) return out;
 	const auto &mod = mods[key];
 
-	// Net id -> src fallback (abc often keeps src on driven net)
-	std::unordered_map<int, std::pair<std::string, int>> net_src;
+	// Net id -> (src loc, clean signal name, bus name), preferring non-hidden user nets
+	struct net_meta {
+		std::string src_file;
+		int src_line{0};
+		std::string signal_name;
+		std::string bus_name;
+		bool hidden{true};
+	};
+	std::unordered_map<int, net_meta> net_info;
 	if (mod.contains("netnames") && mod["netnames"].is_object()) {
 		const auto &nets = mod["netnames"];
 		for (auto it = nets.begin(); it != nets.end(); ++it) {
+			const auto &nname = it.key();
 			const auto &nobj = it.value();
 			if (!nobj.is_object() || !nobj.contains("bits") || !nobj["bits"].is_array()) continue;
-			if (!nobj.contains("attributes") || !nobj["attributes"].is_object() ||
-			    !nobj["attributes"].contains("src") || !nobj["attributes"]["src"].is_string()) {
-				continue;
+			const std::string bus = clean_yosys_net_name(nname);
+			const bool is_user_bus = !bus.empty() && bus.front() != '$' && bus.find("$auto$") == std::string::npos &&
+			                         bus.find("$abc$") == std::string::npos;
+			const bool is_hidden = (nobj.value("hide_name", 0) != 0) || !is_user_bus;
+			std::pair<std::string, int> loc{"", 0};
+			if (nobj.contains("attributes") && nobj["attributes"].is_object() &&
+			    nobj["attributes"].contains("src") && nobj["attributes"]["src"].is_string()) {
+				loc = first_src_loc(nobj["attributes"]["src"].get<std::string>(), project_root);
 			}
-			auto loc = first_src_loc(nobj["attributes"]["src"].get<std::string>(), project_root);
-			if (loc.second <= 0) continue;
-			for (const auto &b : nobj["bits"]) {
-				if (b.is_number_integer()) {
-					net_src.try_emplace(b.get<int>(), loc);
+			const auto &bits = nobj["bits"];
+			for (size_t bi = 0; bi < bits.size(); ++bi) {
+				if (!bits[bi].is_number_integer()) continue;
+				int nid = bits[bi].get<int>();
+				auto &cur = net_info[nid];
+				if (loc.second > 0 && (cur.src_line <= 0 || (!is_hidden && cur.hidden))) {
+					cur.src_file = loc.first;
+					cur.src_line = loc.second;
+				}
+				if (is_user_bus && (cur.bus_name.empty() || (!is_hidden && cur.hidden))) {
+					cur.bus_name = bus;
+					cur.signal_name = (bits.size() > 1) ? std::format("{}[{}]", bus, bi) : bus;
+					cur.hidden = is_hidden;
 				}
 			}
 		}
@@ -239,28 +303,37 @@ std::unordered_map<std::string, std::pair<std::string, int>> build_cell_src_map(
 			const std::string &cname = it.key();
 			const auto &cobj = it.value();
 			if (!cobj.is_object()) continue;
-			std::pair<std::string, int> loc{"", 0};
+			cell_rtl_info info;
 			if (cobj.contains("attributes") && cobj["attributes"].is_object() &&
 			    cobj["attributes"].contains("src") && cobj["attributes"]["src"].is_string()) {
-				loc = first_src_loc(cobj["attributes"]["src"].get<std::string>(), project_root);
+				auto loc = first_src_loc(cobj["attributes"]["src"].get<std::string>(), project_root);
+				info.src_file = std::move(loc.first);
+				info.src_line = loc.second;
 			}
-			if (loc.second <= 0 && cobj.contains("connections") && cobj["connections"].is_object()) {
+			if (cobj.contains("connections") && cobj["connections"].is_object()) {
 				const auto &conns = cobj["connections"];
-				for (const char *pin : {"ZN", "Z", "Y", "X", "Q", "QN", "O"}) {
+				for (const char *pin : {"Q", "QN", "ZN", "Z", "Y", "X", "O"}) {
 					if (conns.contains(pin) && conns[pin].is_array() && !conns[pin].empty() &&
 					    conns[pin][0].is_number_integer()) {
-						if (auto nit = net_src.find(conns[pin][0].get<int>()); nit != net_src.end()) {
-							loc = nit->second;
+						if (auto nit = net_info.find(conns[pin][0].get<int>()); nit != net_info.end()) {
+							if (info.src_line <= 0 && nit->second.src_line > 0) {
+								info.src_file = nit->second.src_file;
+								info.src_line = nit->second.src_line;
+							}
+							if (info.signal_name.empty() && !nit->second.signal_name.empty()) {
+								info.signal_name = nit->second.signal_name;
+								info.bus_name = nit->second.bus_name;
+							}
 							break;
 						}
 					}
 				}
 			}
-			if (loc.second > 0) {
-				out[cname] = loc;
-				// Also index without leading backslash for OpenSTA escaped/unescaped lookups
-				if (!cname.empty() && cname.front() == '\\') {
-					out[cname.substr(1)] = loc;
+			if (info.src_line > 0 || !info.signal_name.empty()) {
+				const std::string norm = normalize_sta_cell_name(cname);
+				out[norm] = info;
+				if (norm != cname) {
+					out[cname] = std::move(info);
 				}
 			}
 		}
@@ -743,7 +816,7 @@ bool opensta_timing_analyzer::synthesize_and_analyze(
 
 	const std::string clk_port = detect_clock_port_from_json(mapped_j, cfg.top_module);
 	out_report.clock_port = clk_port;
-	const auto cell_src_map = build_cell_src_map(mapped_j, cfg.top_module, project_root);
+	const auto cell_rtl_map = build_cell_rtl_map(mapped_j, cfg.top_module, project_root);
 
 	fs::path json_for_verilog = mapped_json;
 	const auto buf_spec = select_asic_buffer_cell(cfg.target, liberty_path);
@@ -790,13 +863,15 @@ bool opensta_timing_analyzer::synthesize_and_analyze(
 	}
 	{
 		const size_t report_count = std::max<size_t>(1, std::min<size_t>(top_k, 10));
+		// Request extra paths so bus-level GroupBySink deduplication surfaces distinct register bottlenecks
+		const size_t fetch_count = std::min<size_t>(std::max<size_t>(report_count * 12, 30), 80);
 		std::ofstream tcl(tcl_path);
 		tcl << std::format("read_liberty {{{}}}\n", liberty_path);
 		tcl << std::format("read_verilog {{{}}}\n", mapped_v.string());
 		tcl << std::format("link_design {{{}}}\n", cfg.top_module);
 		tcl << std::format("read_sdc {{{}}}\n", sdc_path.string());
 		tcl << std::format("report_checks -path_delay max -group_path_count {} -fields {{slew cap input_pins fanout}}\n",
-		                   report_count);
+		                   fetch_count);
 		tcl << "report_worst_slack -max\n";
 		tcl << "exit\n";
 	}
@@ -814,10 +889,10 @@ bool opensta_timing_analyzer::synthesize_and_analyze(
 		return false;
 	}
 
-	out_report.paths = parse_sta_report_checks(sta_out);
-	if (!out_report.paths.empty()) {
+	auto raw_paths = parse_sta_report_checks(sta_out);
+	if (!raw_paths.empty()) {
 		out_report.has_timing_paths = true;
-		const auto &worst = out_report.paths.front();
+		const auto &worst = raw_paths.front();
 		out_report.worst_arrival_ns = worst.data_arrival_ns;
 		out_report.worst_slack_ns = worst.slack_ns;
 		const double effective_period_ns = period_ns - worst.slack_ns;
@@ -825,19 +900,62 @@ bool opensta_timing_analyzer::synthesize_and_analyze(
 			out_report.estimated_fmax_mhz = 1000.0 / effective_period_ns;
 		}
 
-		// Correlate standard-cell hops back to RTL source lines + snippets
-		for (auto &path : out_report.paths) {
+		auto lookup_cell = [&](std::string_view raw_cell) -> const cell_rtl_info * {
+			// Strip optional OpenSTA trailing annotation like " (rising edge-triggered ...)"
+			std::string_view tok = raw_cell;
+			if (size_t sp = tok.find(' '); sp != std::string_view::npos) {
+				tok = tok.substr(0, sp);
+			}
+			const std::string norm = normalize_sta_cell_name(tok);
+			if (auto it = cell_rtl_map.find(norm); it != cell_rtl_map.end()) {
+				return &it->second;
+			}
+			return nullptr;
+		};
+
+		// Enrich startpoints/endpoints/hops with human RTL register names & source lines,
+		// and group by sink register bus so top-K surfaces distinct timing bottlenecks.
+		const size_t max_keep = std::max<size_t>(1, std::min<size_t>(top_k, 10));
+		std::unordered_set<std::string> seen_sink_buses;
+		std::vector<opensta_timing_path> grouped_paths;
+		grouped_paths.reserve(max_keep);
+
+		for (auto &path : raw_paths) {
+			std::string sink_bus;
+			if (const auto *sp = lookup_cell(path.startpoint); sp != nullptr && !sp->signal_name.empty()) {
+				path.startpoint = sp->signal_name;
+			} else {
+				path.startpoint = clean_yosys_net_name(normalize_sta_cell_name(path.startpoint));
+			}
+			if (const auto *ep = lookup_cell(path.endpoint); ep != nullptr && !ep->signal_name.empty()) {
+				sink_bus = ep->bus_name;
+				path.endpoint = ep->signal_name;
+			} else {
+				path.endpoint = clean_yosys_net_name(normalize_sta_cell_name(path.endpoint));
+				sink_bus = path.endpoint;
+			}
+			if (!sink_bus.empty() && !seen_sink_buses.insert(sink_bus).second) {
+				continue;
+			}
 			for (auto &hop : path.hops) {
 				std::string cell_inst = hop.instance_pin;
 				if (size_t slash = cell_inst.rfind('/'); slash != std::string::npos) {
 					cell_inst = cell_inst.substr(0, slash);
 				}
-				if (auto it = cell_src_map.find(cell_inst); it != cell_src_map.end()) {
-					hop.src_loc = std::format("{}:{}", it->second.first, it->second.second);
-					hop.rtl_snippet = read_rtl_line(project_root, it->second.first, it->second.second);
+				if (const auto *ci = lookup_cell(cell_inst); ci != nullptr) {
+					if (ci->src_line > 0) {
+						hop.src_loc = std::format("{}:{}", ci->src_file, ci->src_line);
+						hop.rtl_snippet = read_rtl_line(project_root, ci->src_file, ci->src_line);
+					}
+					if (hop.rtl_snippet.empty() && !ci->signal_name.empty()) {
+						hop.rtl_snippet = ci->signal_name;
+					}
 				}
 			}
+			grouped_paths.push_back(std::move(path));
+			if (grouped_paths.size() >= max_keep) break;
 		}
+		out_report.paths = std::move(grouped_paths);
 	}
 
 	if (on_progress) {
