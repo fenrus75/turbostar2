@@ -1348,20 +1348,38 @@ std::string render_report_markdown(const area_analysis_report &report,
 
 	// 2. Per-Line RTL Hotspots
 	if (!report.hotspots.empty()) {
-		if (report.hotspots_from_pre_abc) {
-			md << "### 2. Heaviest RTL Lines (Pre-ABC Estimated LUT Weight + Mapped FFs/Carry)\n\n";
-			md << "| Location | ~LUTs (est.) | FFs | Carry | RTL Snippet |\n";
+		if (report.is_asic) {
+			if (report.hotspots_from_pre_abc) {
+				md << "### 2. Heaviest RTL Lines (Pre-ABC Estimated Comb Weight + Mapped FFs)\n\n";
+				md << "| Location | ~Comb (est.) | FFs | RTL Snippet |\n";
+			} else {
+				md << "### 2. Heaviest RTL Lines (Mapped Standard-Cell Attribution)\n\n";
+				md << "| Location | ~Cells | FFs | RTL Snippet |\n";
+			}
+			md << "|---|---:|---:|---|\n";
+			const size_t shown = std::min(report.hotspots.size(), max_lines);
+			for (size_t i = 0; i < shown; ++i) {
+				const auto &hs = report.hotspots[i];
+				md << std::format("| `{}:{}` | {:.0f} | {} | `{}` |\n",
+				                  hs.file, hs.line, std::round(hs.weighted_luts), hs.ffs,
+				                  hs.snippet.empty() ? "—" : hs.snippet);
+			}
 		} else {
-			md << "### 2. Heaviest RTL Lines (Mapped Cell Attribution)\n\n";
-			md << "| Location | ~LUTs | FFs | Carry | RTL Snippet |\n";
-		}
-		md << "|---|---:|---:|---:|---|\n";
-		const size_t shown = std::min(report.hotspots.size(), max_lines);
-		for (size_t i = 0; i < shown; ++i) {
-			const auto &hs = report.hotspots[i];
-			md << std::format("| `{}:{}` | {:.0f} | {} | {} | `{}` |\n",
-			                  hs.file, hs.line, std::round(hs.weighted_luts), hs.ffs, hs.carries,
-			                  hs.snippet.empty() ? "—" : hs.snippet);
+			if (report.hotspots_from_pre_abc) {
+				md << "### 2. Heaviest RTL Lines (Pre-ABC Estimated LUT Weight + Mapped FFs/Carry)\n\n";
+				md << "| Location | ~LUTs (est.) | FFs | Carry | RTL Snippet |\n";
+			} else {
+				md << "### 2. Heaviest RTL Lines (Mapped Cell Attribution)\n\n";
+				md << "| Location | ~LUTs | FFs | Carry | RTL Snippet |\n";
+			}
+			md << "|---|---:|---:|---:|---|\n";
+			const size_t shown = std::min(report.hotspots.size(), max_lines);
+			for (size_t i = 0; i < shown; ++i) {
+				const auto &hs = report.hotspots[i];
+				md << std::format("| `{}:{}` | {:.0f} | {} | {} | `{}` |\n",
+				                  hs.file, hs.line, std::round(hs.weighted_luts), hs.ffs, hs.carries,
+				                  hs.snippet.empty() ? "—" : hs.snippet);
+			}
 		}
 		md << "\n";
 	}
@@ -1382,19 +1400,26 @@ std::string render_report_markdown(const area_analysis_report &report,
 		std::string snip = pm.snippet.empty() ? "" : std::format(" — `{}`", pm.snippet);
 		std::string mult = pm.count > 1 ? std::format("{}× `$pmux`, ", pm.count) : "";
 		smell_bullets.push_back(std::format(
-		    "**Giant `$pmux` Crossbar**: `{}` ({}{}-bit × {}-way, ~{} est. LUTs){}{}",
-		    pm.instance, mult, pm.width, pm.choices, pm.est_luts, loc, snip));
+		    "**Giant `$pmux` Crossbar**: `{}` ({}{}-bit × {}-way, ~{} {}){}{}",
+		    pm.instance, mult, pm.width, pm.choices, pm.est_luts,
+		    report.is_asic ? "est. comb" : "est. LUTs", loc, snip));
 	}
 
-	// 3b. Missed RAM inference hints
+	// 3b. Missed RAM inference / ASIC FF-array hints
 	for (size_t i = 0; i < std::min(report.ram_smells.size(), ram_cap); ++i) {
 		const auto &rm = report.ram_smells[i];
 		std::string loc = rm.file.empty() ? "" : std::format(" at `{}:{}`", rm.file, rm.line);
 		std::string dim = rm.depth > 1 ? std::format("{}×{} ({} bits)", rm.depth, rm.width, rm.total_bits)
 		                               : std::format("{} bits", rm.total_bits);
-		smell_bullets.push_back(std::format(
-		    "**Missed RAM Inference**: `{}` `{}` [{}]{} — {}",
-		    rm.instance, rm.name, dim, loc, rm.reason));
+		if (report.is_asic) {
+			smell_bullets.push_back(std::format(
+			    "**Large FF Array (Consider SRAM Macro)**: `{}` `{}` [{}]{} — ASIC has no auto-inferred BRAM; replace with a PDK SRAM macro or DFFRAM to avoid huge FF area.",
+			    rm.instance, rm.name, dim, loc));
+		} else {
+			smell_bullets.push_back(std::format(
+			    "**Missed RAM Inference**: `{}` `{}` [{}]{} — {}",
+			    rm.instance, rm.name, dim, loc, rm.reason));
+		}
 	}
 
 	// 3c. Module-level Mux/Crossbar-Heavy & Control-Set Fragmentation
@@ -1402,13 +1427,20 @@ std::string render_report_markdown(const area_analysis_report &report,
 	for (const auto &inst : report.instances) {
 		if (mod_added >= mod_cap) break;
 		if (inst.luts >= 500 && inst.ffs > 0 && inst.lut_ff_ratio() >= 8.0) {
-			smell_bullets.push_back(std::format(
-			    "**Mux/Crossbar-Heavy Module**: `{}` has **{:.1f} LUT/FF** ({} LUTs / {} FFs) — inspect wide muxes or decode crossbars.",
-			    inst.instance_name, inst.lut_ff_ratio(), inst.luts, inst.ffs));
+			if (report.is_asic) {
+				smell_bullets.push_back(std::format(
+				    "**Mux/Crossbar-Heavy Module**: `{}` has **{:.1f} Comb/FF** ({} comb cells / {} FFs) — inspect wide muxes or decode crossbars.",
+				    inst.instance_name, inst.lut_ff_ratio(), inst.luts, inst.ffs));
+			} else {
+				smell_bullets.push_back(std::format(
+				    "**Mux/Crossbar-Heavy Module**: `{}` has **{:.1f} LUT/FF** ({} LUTs / {} FFs) — inspect wide muxes or decode crossbars.",
+				    inst.instance_name, inst.lut_ff_ratio(), inst.luts, inst.ffs));
+			}
 			++mod_added;
 		}
 		if (mod_added >= mod_cap) break;
-		if (inst.control_sets >= 16) {
+		// Control-set slice packing is an FPGA-specific constraint (skip on ASIC standard cells)
+		if (!report.is_asic && inst.control_sets >= 16) {
 			smell_bullets.push_back(std::format(
 			    "**Control-Set Fragmentation**: `{}` has **{} unique `(clk, rst, ce)` control sets** — consolidating reset/enable signals improves slice packing.",
 			    inst.instance_name, inst.control_sets));
