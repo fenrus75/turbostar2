@@ -39,6 +39,16 @@ struct testbench_entry {
 };
 
 /**
+ * @brief Discovered open-source ASIC PDK installation (e.g. sky130A, gf180mcuD, ihp-sg13g2).
+ */
+struct detected_asic_pdk {
+	std::string name;        // Variant directory name, e.g. "gf180mcuD", "sky130A", "ihp-sg13g2"
+	std::string path;        // Full directory path to the PDK variant root
+	bool has_stdcells{false}; // True if libs.ref contains standard-cell libraries (*_sc_* / *stdcell*)
+	bool has_sram{false};     // True if libs.ref contains hard SRAM macro libraries (*sram*)
+};
+
+/**
  * @brief Discovered hardware EDA tools installed on the host system.
  */
 struct fpga_system_tools {
@@ -75,6 +85,15 @@ struct fpga_system_tools {
 	std::string svlint_path;
 	std::string iverilog_path;
 	std::string cocotb_config_path;
+
+	// Open-source ASIC timing, PnR, & PDK ecosystem
+	std::string opensta_path;
+	std::string opensta_version;
+	std::string openroad_path;
+	std::string librelane_path;
+	std::string magic_path;
+	std::string netgen_path;
+	std::vector<detected_asic_pdk> available_pdks;
 
 	std::vector<std::string> available_targets;     // e.g. ["ice40", "generic"]
 	std::vector<std::string> available_smt_solvers; // e.g. ["bitwuzla", "yices", "z3"]
@@ -160,6 +179,12 @@ public:
 	// Detect EDA tool binaries installed on PATH (and optional configured sby_path).
 	// Set probe_versions=true to also query concise --version strings for core tools.
 	static fpga_system_tools detect_system_tools(std::string_view configured_sby_path = "", bool probe_versions = false);
+
+	// Discover installed open-source ASIC PDKs (sky130*, gf180mcu*, ihp-sg13g2) from standard
+	// environment variables (PDK_ROOT, CIEL_HOME, VOLARE_HOME, OPEN_PDKS_ROOT), ~/.ciel, ~/.volare,
+	// and /usr/share/pdk. Optional `extra_roots` are searched first (useful for tests/custom paths).
+	[[nodiscard]] static std::vector<detected_asic_pdk> detect_installed_pdks(
+	    std::span<const std::string> extra_roots = {});
 
 	// Auto-detect synthesizable RTL directory (checks "sv", "rtl", "src", or ".")
 	static std::string detect_sv_path(std::string_view project_root);

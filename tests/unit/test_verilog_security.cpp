@@ -2082,6 +2082,46 @@ void test_area_info_git_ref(const fs::path &tmp_dir)
 	assert(out.find("[Δ `+") != std::string::npos);
 }
 
+void test_asic_tool_and_pdk_detection(const fs::path &tmp_dir)
+{
+	const fs::path fake_ciel = tmp_dir / "fake_ciel";
+	const fs::path real_gf = fake_ciel / "ciel" / "gf180mcu" / "versions" / "deadbeef" / "gf180mcuD";
+	const fs::path fake_sky = fake_ciel / "sky130A";
+	const fs::path decoy = fake_ciel / "not_a_pdk";
+	std::error_code ec;
+	fs::remove_all(fake_ciel, ec);
+	fs::create_directories(real_gf / "libs.ref" / "gf180mcu_fd_sc_mcu7t5v0", ec);
+	fs::create_directories(real_gf / "libs.ref" / "gf180mcu_fd_ip_sram", ec);
+	fs::create_symlink(real_gf, fake_ciel / "gf180mcuD", ec);
+	fs::create_directories(fake_sky / "libs.ref" / "sky130_fd_sc_hd", ec);
+	fs::create_directories(decoy / "libs.ref" / "foo", ec);
+
+	std::vector<std::string> roots = {fake_ciel.string()};
+	auto pdks = verilog::fpga_project_settings::detect_installed_pdks(roots);
+
+	const verilog::detected_asic_pdk *gf = nullptr;
+	const verilog::detected_asic_pdk *sky = nullptr;
+	for (const auto &p : pdks) {
+		if (p.name == "gf180mcuD") gf = &p;
+		if (p.name == "sky130A") sky = &p;
+		assert(p.name != "not_a_pdk");
+	}
+	assert(gf != nullptr && gf->has_stdcells && gf->has_sram);
+	assert(sky != nullptr && sky->has_stdcells && !sky->has_sram);
+
+	// Verify format_summary renders OpenSTA and Installed ASIC PDKs cleanly
+	verilog::fpga_target_config cfg;
+	verilog::fpga_system_tools tools;
+	tools.opensta_path = "/usr/local/bin/sta";
+	tools.opensta_version = "3.2.0";
+	tools.available_pdks = {*gf, *sky};
+	const std::string md = verilog::fpga_project_settings::format_summary(cfg, tools, {});
+	assert(md.find("**OpenSTA (`sta`)**: `/usr/local/bin/sta` (3.2.0)") != std::string::npos);
+	assert(md.find("**Installed ASIC PDKs**:") != std::string::npos);
+	assert(md.find("`gf180mcuD` (stdcells, SRAM)") != std::string::npos);
+	assert(md.find("`sky130A` (stdcells)") != std::string::npos);
+}
+
 } // namespace
 
 int main()
@@ -2117,6 +2157,7 @@ int main()
 	test_parallel_update_timing(tmp_dir);
 	test_synth_file_pragmas(tmp_dir);
 	test_area_info_git_ref(tmp_dir);
+	test_asic_tool_and_pdk_detection(tmp_dir);
 
 	fs::remove_all(tmp_dir, ec);
 	std::cout << "All test_verilog_security tests passed!\n";

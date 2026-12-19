@@ -31,7 +31,15 @@ Extending this workflow to open-source ASIC PDKs enables two high-value workflow
 
 ## 2. Phased Implementation Architecture
 
-To keep complexity and maintenance bounded, ASIC support is split into four layers. TurboStar owns the **fast agent feedback loop, caching, progress streaming, and RTL source attribution**, while delegating PDK-specific physical implementation and signoff rules to **LibreLane** (OpenLane 2's community successor).
+To keep complexity and maintenance bounded, ASIC support is split into five layers (Phase 0–4). TurboStar owns the **discovery, fast agent feedback loop, caching, progress streaming, and RTL source attribution**, while delegating PDK-specific physical implementation and signoff rules to **LibreLane** (OpenLane 2's community successor).
+
+---
+
+### Phase 0: Open-ASIC Tool & PDK Detection (`verilog_project_settings` / `turbostar-verilog config`) *(Implemented)*
+
+- Probes `sta` / `opensta` (with `-version`), plus optional `openroad`, `librelane` / `openlane`, `magic`, and `netgen` in `fpga_project_settings::detect_system_tools()`.
+- Discovers installed open-source PDKs (`sky130*`, `gf180mcu*`, `ihp-sg13g2`) via `fpga_project_settings::detect_installed_pdks()`, scanning `$PDK_ROOT`, `$CIEL_HOME`, `$VOLARE_HOME`, `$OPEN_PDKS_ROOT`, `~/.ciel`, `~/.volare`, and `/usr/share/pdk` (following symlinks such as `~/.ciel/gf180mcuD`), and inspects `libs.ref/` for standard-cell and hard SRAM macro availability.
+- Reports OpenSTA, physical tools, and installed PDKs (grouped by root directory with `(stdcells, SRAM)` tags) in `verilog_project_settings` / `turbostar-verilog config`.
 
 ---
 

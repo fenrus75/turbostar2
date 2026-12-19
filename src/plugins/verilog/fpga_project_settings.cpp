@@ -3,6 +3,7 @@
 #include "fs_utils.h"
 
 #include <cctype>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <format>
@@ -569,6 +570,20 @@ fpga_system_tools fpga_project_settings::detect_system_tools(std::string_view co
 	tools.iverilog_path = find_eda_tool("iverilog");
 	tools.cocotb_config_path = find_eda_tool("cocotb-config");
 
+	// Open-source ASIC STA, PnR, & PDK ecosystem
+	tools.opensta_path = find_eda_tool("sta");
+	if (tools.opensta_path.empty()) {
+		tools.opensta_path = find_eda_tool("opensta");
+	}
+	tools.openroad_path = find_eda_tool("openroad");
+	tools.librelane_path = find_eda_tool("librelane");
+	if (tools.librelane_path.empty()) {
+		tools.librelane_path = find_eda_tool("openlane");
+	}
+	tools.magic_path = find_eda_tool("magic");
+	tools.netgen_path = find_eda_tool("netgen");
+	tools.available_pdks = detect_installed_pdks();
+
 	if (!tools.nextpnr_ice40_path.empty()) {
 		tools.available_targets.push_back("ice40");
 	}
@@ -595,9 +610,130 @@ fpga_system_tools fpga_project_settings::detect_system_tools(std::string_view co
 			tools.yosys_has_slang = yosys_supports_slang(tools.yosys_path);
 		}
 		tools.sby_version = probe_tool_version(tools.sby_path, "--version");
+		if (!tools.opensta_path.empty()) {
+			tools.opensta_version = probe_tool_version(tools.opensta_path, "-version");
+		}
 	}
 
 	return tools;
+}
+
+std::vector<detected_asic_pdk> fpga_project_settings::detect_installed_pdks(
+    std::span<const std::string> extra_roots)
+{
+	auto to_lower_str = [](std::string_view sv) -> std::string {
+		std::string s(sv);
+		for (char &c : s) {
+			c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+		}
+		return s;
+	};
+	auto is_known_pdk_name = [&](std::string_view name) -> bool {
+		const std::string low = to_lower_str(name);
+		return low.starts_with("sky130") || low.starts_with("gf180mcu") ||
+		       low.starts_with("ihp-sg13g2") || low.starts_with("ihp_sg13g2") ||
+		       low.starts_with("sg13g2");
+	};
+
+	std::vector<fs::path> candidate_roots;
+	auto add_root = [&](std::string_view untrusted_dir) {
+		if (untrusted_dir.empty() || !fs_utils::is_safe_for_ui(untrusted_dir)) {
+			return;
+		}
+		fs::path p(untrusted_dir);
+		std::error_code ec;
+		if (fs::exists(p, ec) && fs::is_directory(p, ec)) {
+			candidate_roots.push_back(std::move(p));
+		}
+	};
+
+	for (const auto &r : extra_roots) {
+		add_root(r);
+	}
+	for (const char *env_name : {"PDK_ROOT", "CIEL_HOME", "VOLARE_HOME", "OPEN_PDKS_ROOT"}) {
+		if (const char *untrusted_val = std::getenv(env_name); untrusted_val != nullptr && *untrusted_val != '\0') {
+			add_root(untrusted_val);
+		}
+	}
+	if (const char *untrusted_home = std::getenv("HOME"); untrusted_home != nullptr && *untrusted_home != '\0') {
+		if (fs_utils::is_safe_for_ui(untrusted_home)) {
+			fs::path home_p(untrusted_home);
+			add_root((home_p / ".ciel").string());
+			add_root((home_p / ".volare").string());
+		}
+	}
+	add_root("/usr/share/pdk");
+
+	std::map<std::string, detected_asic_pdk> found;
+	auto inspect_pdk_dir = [&](const fs::path &pdk_dir, const std::string &variant_name) {
+		if (found.contains(variant_name)) {
+			return;
+		}
+		std::error_code ec;
+		const fs::path libs_ref = pdk_dir / "libs.ref";
+		const fs::path libs_tech = pdk_dir / "libs.tech";
+		const bool has_libs_ref = fs::exists(libs_ref, ec) && fs::is_directory(libs_ref, ec);
+		ec.clear();
+		const bool has_libs_tech = fs::exists(libs_tech, ec) && fs::is_directory(libs_tech, ec);
+		ec.clear();
+		if (!has_libs_ref && !has_libs_tech) {
+			return;
+		}
+
+		detected_asic_pdk info;
+		info.name = variant_name;
+		info.path = pdk_dir.string();
+		if (has_libs_ref) {
+			for (const auto &entry : fs::directory_iterator(libs_ref, fs::directory_options::skip_permission_denied, ec)) {
+				if (!entry.is_directory(ec)) {
+					ec.clear();
+					continue;
+				}
+				const std::string sub = to_lower_str(entry.path().filename().string());
+				if (sub.find("_sc_") != std::string::npos || sub.find("stdcell") != std::string::npos) {
+					info.has_stdcells = true;
+				}
+				if (sub.find("sram") != std::string::npos) {
+					info.has_sram = true;
+				}
+			}
+		}
+		found.emplace(variant_name, std::move(info));
+	};
+
+	std::set<std::string> visited_roots;
+	for (const auto &root : candidate_roots) {
+		std::error_code ec;
+		fs::path canon = fs::weakly_canonical(root, ec);
+		const std::string key = ec ? root.string() : canon.string();
+		if (!visited_roots.insert(key).second) {
+			continue;
+		}
+		// Case 1: root itself is a PDK variant directory (e.g. PDK_ROOT=/opt/pdk/gf180mcuD)
+		const std::string root_name = root.filename().string();
+		if (is_known_pdk_name(root_name)) {
+			inspect_pdk_dir(root, root_name);
+		}
+		// Case 2: direct children (following symlinks, e.g. ~/.ciel/gf180mcuD -> ciel/gf180mcu/versions/.../gf180mcuD)
+		ec.clear();
+		for (const auto &entry : fs::directory_iterator(root, fs::directory_options::skip_permission_denied, ec)) {
+			const std::string child_name = entry.path().filename().string();
+			if (!is_known_pdk_name(child_name)) {
+				continue;
+			}
+			std::error_code dec;
+			if (fs::is_directory(entry.path(), dec)) {
+				inspect_pdk_dir(entry.path(), child_name);
+			}
+		}
+	}
+
+	std::vector<detected_asic_pdk> out;
+	out.reserve(found.size());
+	for (auto &[k, v] : found) {
+		out.push_back(std::move(v));
+	}
+	return out;
 }
 
 std::string fpga_project_settings::detect_sv_path(std::string_view project_root)
@@ -1007,6 +1143,52 @@ std::string fpga_project_settings::format_summary(const fpga_target_config &cfg,
 			opt_str += optional_tools[i];
 		}
 		md += std::format("- **Optional / Ecosystem Tools**: {}\n", opt_str);
+	}
+
+	// Open-source ASIC timing, physical implementation, and installed PDK summary
+	if (!tools.opensta_path.empty()) {
+		md += std::format("- **OpenSTA (`sta`)**: {}\n", fmt_tool_entry(tools.opensta_path, tools.opensta_version));
+	}
+	{
+		std::vector<std::string> asic_tools;
+		if (!tools.openroad_path.empty()) asic_tools.push_back(std::format("`openroad` (`{}`)", tools.openroad_path));
+		if (!tools.librelane_path.empty()) asic_tools.push_back(std::format("`librelane` (`{}`)", tools.librelane_path));
+		if (!tools.magic_path.empty()) asic_tools.push_back(std::format("`magic` (`{}`)", tools.magic_path));
+		if (!tools.netgen_path.empty()) asic_tools.push_back(std::format("`netgen` (`{}`)", tools.netgen_path));
+		if (!asic_tools.empty()) {
+			std::string joined;
+			for (size_t i = 0; i < asic_tools.size(); ++i) {
+				if (i > 0) joined += ", ";
+				joined += asic_tools[i];
+			}
+			md += std::format("- **ASIC Physical / Signoff Tools**: {}\n", joined);
+		}
+	}
+	if (!tools.available_pdks.empty()) {
+		// Group discovered PDK variants by parent root directory for compact, exact display
+		std::map<std::string, std::vector<const detected_asic_pdk *>> by_root;
+		for (const auto &pdk : tools.available_pdks) {
+			by_root[fs::path(pdk.path).parent_path().string()].push_back(&pdk);
+		}
+		std::string pdk_str;
+		bool first_root = true;
+		for (const auto &[root_dir, items] : by_root) {
+			if (!first_root) pdk_str += "; ";
+			first_root = false;
+			for (size_t i = 0; i < items.size(); ++i) {
+				if (i > 0) pdk_str += ", ";
+				const auto *p = items[i];
+				std::string caps;
+				if (p->has_stdcells && p->has_sram) caps = " (stdcells, SRAM)";
+				else if (p->has_stdcells) caps = " (stdcells)";
+				else if (p->has_sram) caps = " (SRAM)";
+				pdk_str += std::format("`{}`{}", p->name, caps);
+			}
+			if (!root_dir.empty()) {
+				pdk_str += std::format(" in `{}`", root_dir);
+			}
+		}
+		md += std::format("- **Installed ASIC PDKs**: {}\n", pdk_str);
 	}
 
 	// Emit concise remediation hints when core tools are missing
