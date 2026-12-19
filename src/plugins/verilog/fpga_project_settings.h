@@ -143,14 +143,16 @@ public:
 	struct liberty_cell_info {
 		double area_um2{0.0};
 		bool is_ff{false};
+		bool is_resettable_ff{false}; // True for FFs with async/sync clear/preset (e.g. dffrnq, dfrtp, dfstp)
 	};
 
 	/**
-	 * @brief Cached Liberty (.lib) cell area lookup table + reference NAND2 area for kGE calculation.
+	 * @brief Cached Liberty (.lib) cell area lookup table + reference NAND2/FF areas.
 	 */
 	struct liberty_area_table {
 		std::unordered_map<std::string, liberty_cell_info> cells;
 		double nand2_area_um2{0.0};
+		double min_ff_area_um2{0.0}; // Smallest DFF cell area in µm² (for estimating FF-array area penalty)
 		std::string corner_label;
 	};
 

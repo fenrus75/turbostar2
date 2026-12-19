@@ -919,8 +919,16 @@ const fpga_project_settings::liberty_area_table &fpga_project_settings::load_lib
 						const std::string low = to_lower_str(cur_cell);
 						if (low.find("dff") != std::string::npos || low.find("dfxtp") != std::string::npos ||
 						    low.find("dfrtp") != std::string::npos || low.find("dfstp") != std::string::npos ||
+						    low.find("dfbbp") != std::string::npos || low.find("dfrbp") != std::string::npos ||
 						    low.find("dlx") != std::string::npos || low.find("latq") != std::string::npos) {
 							info.is_ff = true;
+							if (low.find("dffrn") != std::string::npos || low.find("dffrs") != std::string::npos ||
+							    low.find("dffsn") != std::string::npos || low.find("dfrtp") != std::string::npos ||
+							    low.find("dfstp") != std::string::npos || low.find("dfbbp") != std::string::npos ||
+							    low.find("dfrbp") != std::string::npos || low.find("dfsbp") != std::string::npos ||
+							    low.find("sdff") != std::string::npos) {
+								info.is_resettable_ff = true;
+							}
 						}
 					}
 				}
@@ -939,6 +947,10 @@ const fpga_project_settings::liberty_area_table &fpga_project_settings::load_lib
 								    (table.nand2_area_um2 <= 0.0 || val < table.nand2_area_um2)) {
 									table.nand2_area_um2 = val;
 								}
+								if (table.cells[cur_cell].is_ff &&
+								    (table.min_ff_area_um2 <= 0.0 || val < table.min_ff_area_um2)) {
+									table.min_ff_area_um2 = val;
+								}
 							}
 						} catch (...) {
 						}
@@ -949,6 +961,10 @@ const fpga_project_settings::liberty_area_table &fpga_project_settings::load_lib
 					                        (sv[5] == '(' || sv[5] == ' ' || sv[5] == '\t')))) {
 						table.cells[cur_cell].is_ff = true;
 					}
+				}
+			} else if (!cur_cell.empty() && brace_depth == cell_depth + 2 && table.cells[cur_cell].is_ff) {
+				if (sv.starts_with("clear") || sv.starts_with("preset")) {
+					table.cells[cur_cell].is_resettable_ff = true;
 				}
 			}
 

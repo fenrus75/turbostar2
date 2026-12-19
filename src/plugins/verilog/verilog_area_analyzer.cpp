@@ -481,6 +481,7 @@ bool verilog_area_analyzer::analyze_mapped_netlist(const nlohmann::json &netlist
 		out_report.is_asic = true;
 		out_report.liberty_corner = lib_table->corner_label;
 		out_report.nand2_area_um2 = lib_table->nand2_area_um2;
+		out_report.min_ff_area_um2 = lib_table->min_ff_area_um2;
 		const std::string lt = to_lower_copy(out_report.target);
 		if (lt == "gf180mcu" || lt == "gf180") {
 			out_report.die_budget_mm2 = 19.7;
@@ -542,8 +543,13 @@ bool verilog_area_analyzer::analyze_mapped_netlist(const nlohmann::json &netlist
 					s.area_um2 += lib_cell->area_um2;
 					if (lib_cell->is_ff) {
 						++s.ffs;
+						s.seq_area_um2 += lib_cell->area_um2;
+						if (lib_cell->is_resettable_ff) {
+							++s.resettable_ffs;
+						}
 					} else {
-						++s.luts; // Keep comb cell count in luts for LUT/FF & hotspot compatibility
+						++s.luts; // Keep comb cell count in luts for Comb/FF & hotspot compatibility
+						s.comb_area_um2 += lib_cell->area_um2;
 					}
 					return;
 				}
@@ -704,6 +710,7 @@ void verilog_area_analyzer::analyze_pre_abc_smells(const nlohmann::json &pre_abc
 	// Yosys abc9 strips `src` attributes from mapped LUT4 cells; later normalized per instance to
 	// actual post-flatten mapped LUT4 totals so estimates never inflate past real hardware area.
 	std::map<std::string, std::map<std::pair<std::string, int>, double>> inst_pre_abc_lut_est;
+	std::map<std::pair<std::string, int>, size_t> pre_abc_ff_est;
 
 	// Track which instances (and whether the design overall) mapped hard DSP blocks so `$mul`
 	// cells that map to MULT18X18D/DSP48E1/SB_MAC16 do not get falsely billed as LUT4s.
@@ -899,6 +906,9 @@ void verilog_area_analyzer::analyze_pre_abc_smells(const nlohmann::json &pre_abc
 			if (ctype == "$sdff" || ctype == "$sdffe" || ctype == "$adff" || ctype == "$adffe" ||
 			    ctype == "$dff" || ctype == "$dffe") {
 				const size_t width = parse_yosys_param_uint(params, "WIDTH", 0);
+				if (width > 0 && !src_file.empty() && src_line > 0) {
+					pre_abc_ff_est[{src_file, src_line}] += width;
+				}
 				if (width >= 256) {
 					std::string reason;
 					if (ctype == "$sdff" || ctype == "$sdffe") {
@@ -1033,6 +1043,17 @@ void verilog_area_analyzer::analyze_pre_abc_smells(const nlohmann::json &pre_abc
 			}
 			hs.weighted_luts = std::max(hs.weighted_luts, est);
 		}
+		// Merge pre-ABC FF bit counts when mapped FFs lost `src` (common after dfflibmap on ASIC)
+		for (const auto &[loc, ff_bits] : pre_abc_ff_est) {
+			auto &hs = merged[loc];
+			if (hs.file.empty()) {
+				hs.file = loc.first;
+				hs.line = loc.second;
+			}
+			if (hs.ffs == 0) {
+				hs.ffs = ff_bits;
+			}
+		}
 		io_report.hotspots.clear();
 		io_report.hotspots.reserve(merged.size());
 		for (auto &[loc, hs] : merged) {
@@ -1041,8 +1062,13 @@ void verilog_area_analyzer::analyze_pre_abc_smells(const nlohmann::json &pre_abc
 			}
 		}
 		std::sort(io_report.hotspots.begin(), io_report.hotspots.end(),
-		          [](const rtl_line_area_hotspot &a, const rtl_line_area_hotspot &b) {
-			          if (std::abs(a.weighted_luts - b.weighted_luts) > 0.01) {
+		          [is_asic = io_report.is_asic](const rtl_line_area_hotspot &a, const rtl_line_area_hotspot &b) {
+			          if (is_asic) {
+				          // On ASIC, 1 DFF is ~4.5x the area of a typical comb gate: rank by combined weight.
+				          const double wa = a.weighted_luts + 4.5 * static_cast<double>(a.ffs);
+				          const double wb = b.weighted_luts + 4.5 * static_cast<double>(b.ffs);
+				          if (std::abs(wa - wb) > 0.01) return wa > wb;
+			          } else if (std::abs(a.weighted_luts - b.weighted_luts) > 0.01) {
 				          return a.weighted_luts > b.weighted_luts;
 			          }
 			          if (a.ffs != b.ffs) return a.ffs > b.ffs;
@@ -1222,7 +1248,9 @@ std::string render_report_markdown(const area_analysis_report &report,
 		if (total_kge > 0.0) {
 			md << std::format(" | **Gate Equiv**: **{:.2f} kGE**", total_kge);
 		}
-		md << std::format(" | **StdCells**: **{}** | **FFs**: **{}**", t.stdcells, t.ffs);
+		const double tot_seq_pct = (t.area_um2 > 0.0) ? (100.0 * t.seq_area_um2 / t.area_um2) : 0.0;
+		md << std::format(" | **Comb / Seq**: `{:.1f}` / `{:.1f} µm²` (`{:.1f}%` Seq) | **StdCells**: **{}** | **FFs**: **{}**",
+		                  t.comb_area_um2, t.seq_area_um2, tot_seq_pct, t.stdcells, t.ffs);
 		if (t.delta_ffs.has_value()) {
 			md << std::format(" [Δ `{}`]", format_delta_cell(t.delta_ffs, false));
 		}
@@ -1244,24 +1272,30 @@ std::string render_report_markdown(const area_analysis_report &report,
 			md << "### 1. Per-Instance Area Breakdown (Standard Cells, Post-Flatten)\n\n";
 			md << "| Instance | Area (µm²) | Δ µm² | % Total";
 			if (report.nand2_area_um2 > 0.0) md << " | kGE";
-			md << " | StdCells | FFs | Δ FFs | CtrlSets |\n";
+			md << " | Comb µm² | Seq µm² | % Seq | StdCells | FFs | Δ FFs | RstFF% |\n";
 			md << "|---|---:|---:|---:";
 			if (report.nand2_area_um2 > 0.0) md << "|---:";
-			md << "|---:|---:|---:|---:|\n";
+			md << "|---:|---:|---:|---:|---:|---:|---:|\n";
 
 			const size_t shown = std::min(report.instances.size(), max_instances);
 			for (size_t i = 0; i < shown; ++i) {
 				const auto &inst = report.instances[i];
 				const double pct = (t.area_um2 > 0.0) ? (100.0 * inst.area_um2 / t.area_um2) : 0.0;
+				const double seq_pct = (inst.area_um2 > 0.0) ? (100.0 * inst.seq_area_um2 / inst.area_um2) : 0.0;
+				const std::string rst_pct =
+				    (inst.ffs > 0)
+				        ? std::format("{:.0f}%", 100.0 * static_cast<double>(inst.resettable_ffs) /
+				                                     static_cast<double>(inst.ffs))
+				        : std::string("—");
 				md << std::format("| `{}` | {:.1f} | {} | {:.1f}%",
 				                  inst.instance_name, inst.area_um2,
 				                  fmt_delta_um2(inst.delta_area_um2, inst.is_new), pct);
 				if (report.nand2_area_um2 > 0.0) {
 					md << std::format(" | {:.2f}", inst.area_um2 / report.nand2_area_um2 / 1000.0);
 				}
-				md << std::format(" | {} | {} | {} | {} |\n",
-				                  inst.stdcells, inst.ffs, format_delta_cell(inst.delta_ffs, inst.is_new),
-				                  inst.control_sets);
+				md << std::format(" | {:.1f} | {:.1f} | {:.1f}% | {} | {} | {} | {} |\n",
+				                  inst.comb_area_um2, inst.seq_area_um2, seq_pct,
+				                  inst.stdcells, inst.ffs, format_delta_cell(inst.delta_ffs, inst.is_new), rst_pct);
 			}
 			if (report.instances.size() > shown) {
 				md << std::format("\n*({} additional smaller instances omitted — see full report in `{}`)*\n",
@@ -1393,9 +1427,12 @@ std::string render_report_markdown(const area_analysis_report &report,
 
 	std::vector<std::string> smell_bullets;
 
-	// 3a. Giant $pmux crossbars (highest priority)
-	for (size_t i = 0; i < std::min(report.pmux_smells.size(), pmux_cap); ++i) {
+	// 3a. Giant $pmux crossbars (highest priority; scale noise floor on large designs)
+	const size_t pmux_min_est = (t.luts > 5000) ? 100 : 0;
+	size_t pmux_added = 0;
+	for (size_t i = 0; i < report.pmux_smells.size() && pmux_added < pmux_cap; ++i) {
 		const auto &pm = report.pmux_smells[i];
+		if (pm.est_luts < pmux_min_est) continue;
 		std::string loc = pm.file.empty() ? "" : std::format(" at `{}:{}`", pm.file, pm.line);
 		std::string snip = pm.snippet.empty() ? "" : std::format(" — `{}`", pm.snippet);
 		std::string mult = pm.count > 1 ? std::format("{}× `$pmux`, ", pm.count) : "";
@@ -1403,6 +1440,7 @@ std::string render_report_markdown(const area_analysis_report &report,
 		    "**Giant `$pmux` Crossbar**: `{}` ({}{}-bit × {}-way, ~{} {}){}{}",
 		    pm.instance, mult, pm.width, pm.choices, pm.est_luts,
 		    report.is_asic ? "est. comb" : "est. LUTs", loc, snip));
+		++pmux_added;
 	}
 
 	// 3b. Missed RAM inference / ASIC FF-array hints
@@ -1412,9 +1450,15 @@ std::string render_report_markdown(const area_analysis_report &report,
 		std::string dim = rm.depth > 1 ? std::format("{}×{} ({} bits)", rm.depth, rm.width, rm.total_bits)
 		                               : std::format("{} bits", rm.total_bits);
 		if (report.is_asic) {
+			std::string area_est;
+			if (report.min_ff_area_um2 > 0.0) {
+				const double est_um2 = static_cast<double>(rm.total_bits) * report.min_ff_area_um2;
+				area_est = (est_um2 >= 100000.0) ? std::format(" → ~{:.3f} mm² of FFs", est_um2 / 1e6)
+				                                 : std::format(" → ~{:.0f} µm² of FFs", est_um2);
+			}
 			smell_bullets.push_back(std::format(
-			    "**Large FF Array (Consider SRAM Macro)**: `{}` `{}` [{}]{} — ASIC has no auto-inferred BRAM; replace with a PDK SRAM macro or DFFRAM to avoid huge FF area.",
-			    rm.instance, rm.name, dim, loc));
+			    "**Large FF Array (Consider SRAM Macro / Latch RF)**: `{}` `{}` [{}{}]{} — ASIC has no auto-inferred BRAM; convert to sync-read SRAM macro or latch-based RF.",
+			    rm.instance, rm.name, dim, area_est, loc));
 		} else {
 			smell_bullets.push_back(std::format(
 			    "**Missed RAM Inference**: `{}` `{}` [{}]{} — {}",
@@ -1422,7 +1466,7 @@ std::string render_report_markdown(const area_analysis_report &report,
 		}
 	}
 
-	// 3c. Module-level Mux/Crossbar-Heavy & Control-Set Fragmentation
+	// 3c. Module-level Mux/Crossbar-Heavy, ASIC Resettable FF Overhead, & FPGA Control-Set Fragmentation
 	size_t mod_added = 0;
 	for (const auto &inst : report.instances) {
 		if (mod_added >= mod_cap) break;
@@ -1439,8 +1483,16 @@ std::string render_report_markdown(const area_analysis_report &report,
 			++mod_added;
 		}
 		if (mod_added >= mod_cap) break;
-		// Control-set slice packing is an FPGA-specific constraint (skip on ASIC standard cells)
-		if (!report.is_asic && inst.control_sets >= 16) {
+		if (report.is_asic) {
+			if (inst.resettable_ffs >= 256 && inst.ffs > 0 &&
+			    static_cast<double>(inst.resettable_ffs) >= 0.5 * static_cast<double>(inst.ffs)) {
+				smell_bullets.push_back(std::format(
+				    "**Resettable Datapath FFs**: `{}` has **{}/{} resettable FFs** ({:.0f}%) — dropping reset on datapath storage saves ~15–25% FF area on ASIC.",
+				    inst.instance_name, inst.resettable_ffs, inst.ffs,
+				    100.0 * static_cast<double>(inst.resettable_ffs) / static_cast<double>(inst.ffs)));
+				++mod_added;
+			}
+		} else if (inst.control_sets >= 16) {
 			smell_bullets.push_back(std::format(
 			    "**Control-Set Fragmentation**: `{}` has **{} unique `(clk, rst, ce)` control sets** — consolidating reset/enable signals improves slice packing.",
 			    inst.instance_name, inst.control_sets));
