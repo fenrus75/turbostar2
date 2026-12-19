@@ -271,6 +271,7 @@ std::unordered_map<std::string, cell_rtl_info> build_cell_rtl_map(
 			const auto &nobj = it.value();
 			if (!nobj.is_object() || !nobj.contains("bits") || !nobj["bits"].is_array()) continue;
 			const std::string bus = clean_yosys_net_name(nname);
+			const bool is_mem_transp = (nname.find("emulate_transparency") != std::string::npos);
 			const bool is_user_bus = !bus.empty() && bus.front() != '$' && bus.find("$auto$") == std::string::npos &&
 			                         bus.find("$abc$") == std::string::npos;
 			const bool is_hidden = (nobj.value("hide_name", 0) != 0) || !is_user_bus;
@@ -278,6 +279,17 @@ std::unordered_map<std::string, cell_rtl_info> build_cell_rtl_map(
 			if (nobj.contains("attributes") && nobj["attributes"].is_object() &&
 			    nobj["attributes"].contains("src") && nobj["attributes"]["src"].is_string()) {
 				loc = first_src_loc(nobj["attributes"]["src"].get<std::string>(), project_root);
+			}
+			std::string synthetic_label;
+			if (is_mem_transp) {
+				std::string prefix = bus;
+				if (size_t dot = prefix.find(".$"); dot != std::string::npos) {
+					prefix = prefix.substr(0, dot);
+				} else if (prefix.starts_with("$")) {
+					prefix.clear();
+				}
+				synthetic_label = prefix.empty() ? "<sram_transparency_ff>"
+				                                 : std::format("{}.<sram_transparency_ff>", prefix);
 			}
 			const auto &bits = nobj["bits"];
 			for (size_t bi = 0; bi < bits.size(); ++bi) {
@@ -292,6 +304,10 @@ std::unordered_map<std::string, cell_rtl_info> build_cell_rtl_map(
 					cur.bus_name = bus;
 					cur.signal_name = (bits.size() > 1) ? std::format("{}[{}]", bus, bi) : bus;
 					cur.hidden = is_hidden;
+				} else if (is_mem_transp && cur.bus_name.empty()) {
+					cur.bus_name = synthetic_label;
+					cur.signal_name = synthetic_label;
+					cur.hidden = true;
 				}
 			}
 		}
@@ -923,13 +939,17 @@ bool opensta_timing_analyzer::synthesize_and_analyze(
 		for (auto &path : raw_paths) {
 			std::string sink_bus;
 			if (const auto *sp = lookup_cell(path.startpoint); sp != nullptr && !sp->signal_name.empty()) {
-				path.startpoint = sp->signal_name;
+				path.startpoint = (sp->src_line > 0)
+				                      ? std::format("{} ({}:{})", sp->signal_name, sp->src_file, sp->src_line)
+				                      : sp->signal_name;
 			} else {
 				path.startpoint = clean_yosys_net_name(normalize_sta_cell_name(path.startpoint));
 			}
 			if (const auto *ep = lookup_cell(path.endpoint); ep != nullptr && !ep->signal_name.empty()) {
 				sink_bus = ep->bus_name;
-				path.endpoint = ep->signal_name;
+				path.endpoint = (ep->src_line > 0)
+				                    ? std::format("{} ({}:{})", ep->signal_name, ep->src_file, ep->src_line)
+				                    : ep->signal_name;
 			} else {
 				path.endpoint = clean_yosys_net_name(normalize_sta_cell_name(path.endpoint));
 				sink_bus = path.endpoint;
