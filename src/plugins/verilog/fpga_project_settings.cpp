@@ -123,11 +123,26 @@ bool fpga_project_settings::is_valid_verilog_identifier(std::string_view untrust
 	return true;
 }
 
+bool fpga_project_settings::is_asic_target(std::string_view target) noexcept
+{
+	auto eq_ci = [](std::string_view a, std::string_view b) noexcept {
+		if (a.size() != b.size()) return false;
+		for (size_t i = 0; i < a.size(); ++i) {
+			if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i]))) {
+				return false;
+			}
+		}
+		return true;
+	};
+	return eq_ci(target, "gf180mcu") || eq_ci(target, "gf180") || eq_ci(target, "sky130") ||
+	       eq_ci(target, "ihp_sg13g2") || eq_ci(target, "ihp-sg13g2") || eq_ci(target, "sg13g2");
+}
+
 bool fpga_project_settings::is_valid_target(std::string_view untrusted_target) noexcept
 {
 	return untrusted_target == "ice40" || untrusted_target == "ecp5" || untrusted_target == "generic" ||
 	       untrusted_target == "xilinx" || untrusted_target == "xc7" || untrusted_target == "artix7" ||
-	       untrusted_target == "gowin";
+	       untrusted_target == "gowin" || is_asic_target(untrusted_target);
 }
 
 bool fpga_project_settings::format_safe_device_flag(std::string_view untrusted_device,
@@ -432,6 +447,29 @@ bool fpga_project_settings::verilator_supports_covergroups(std::string_view veri
 
 std::string fpga_project_settings::build_yosys_fpga_synth_script(const yosys_synth_options &opts)
 {
+	// Open-source ASIC Liberty standard-cell synthesis (gf180mcu, sky130, ihp_sg13g2)
+	if (is_asic_target(opts.target)) {
+		if (opts.quoted_liberty_file.empty()) {
+			return "";
+		}
+		const std::string top_opt = opts.top_module.empty() ? "" : std::format(" -top {}", opts.top_module);
+		// Generic Yosys `synth` keeps hierarchy by default and accepts `-flatten` (not `-noflatten`).
+		const std::string flat_opt = opts.no_flatten ? "" : " -flatten";
+		const std::string extra_opt = opts.safe_yosys_args.empty() ? "" : std::format(" {}", opts.safe_yosys_args);
+		const std::string abc_d = (opts.clock_period_ps > 0.0) ? std::format(" -D {:.0f}", opts.clock_period_ps) : "";
+		const std::string core = std::format(
+		    "synth{}{}{}; dfflibmap -liberty {}; abc -liberty {}{}; opt_clean",
+		    flat_opt, extra_opt, top_opt, opts.quoted_liberty_file, opts.quoted_liberty_file, abc_d);
+		if (opts.quoted_out_json.empty()) {
+			return core;
+		}
+		if (opts.no_flatten) {
+			return std::format("{}; flatten; opt_clean; {}write_json {}",
+			                   core, opts.run_check ? "check; " : "", opts.quoted_out_json);
+		}
+		return std::format("{}; {}write_json {}", core, opts.run_check ? "check; " : "", opts.quoted_out_json);
+	}
+
 	std::string_view synth_cmd;
 	std::string_view map_luts_replacement;
 	std::string_view resume_label = "map_cells:";
@@ -736,6 +774,203 @@ std::vector<detected_asic_pdk> fpga_project_settings::detect_installed_pdks(
 	return out;
 }
 
+std::string fpga_project_settings::resolve_asic_liberty_file(
+    std::string_view target,
+    std::string_view configured_liberty,
+    std::span<const std::string> extra_pdk_roots)
+{
+	std::error_code ec;
+	if (!configured_liberty.empty()) {
+		fs::path cp(configured_liberty);
+		if (fs::exists(cp, ec) && fs::is_regular_file(cp, ec)) {
+			return cp.string();
+		}
+		ec.clear();
+	}
+
+	auto to_lower_str = [](std::string_view sv) -> std::string {
+		std::string s(sv);
+		for (char &c : s) {
+			c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+		}
+		return s;
+	};
+	const std::string low_tgt = to_lower_str(target);
+	const auto pdks = detect_installed_pdks(extra_pdk_roots);
+
+	// Helper to pick the best typical-corner .lib inside a lib/ directory
+	auto pick_best_lib = [&](const fs::path &lib_dir, std::span<const std::string_view> preferred_substrs) -> std::string {
+		if (!fs::exists(lib_dir, ec) || !fs::is_directory(lib_dir, ec)) {
+			ec.clear();
+			return "";
+		}
+		std::vector<fs::path> libs;
+		for (const auto &entry : fs::directory_iterator(lib_dir, fs::directory_options::skip_permission_denied, ec)) {
+			if (entry.is_regular_file(ec) && entry.path().extension() == ".lib") {
+				libs.push_back(entry.path());
+			}
+			ec.clear();
+		}
+		if (libs.empty()) return "";
+		std::sort(libs.begin(), libs.end());
+		for (std::string_view sub : preferred_substrs) {
+			for (const auto &p : libs) {
+				if (to_lower_str(p.filename().string()).find(sub) != std::string::npos) {
+					return p.string();
+				}
+			}
+		}
+		return libs.front().string();
+	};
+
+	auto find_pdk_by_pref = [&](std::span<const std::string_view> variant_order) -> const detected_asic_pdk * {
+		for (std::string_view want : variant_order) {
+			for (const auto &p : pdks) {
+				if (to_lower_str(p.name) == want) return &p;
+			}
+		}
+		return nullptr;
+	};
+
+	if (low_tgt == "gf180mcu" || low_tgt == "gf180") {
+		static constexpr std::string_view kGfOrder[] = {"gf180mcud", "gf180mcuc", "gf180mcub", "gf180mcua"};
+		static constexpr std::string_view kGfLibs[] = {"tt_025c_5v00", "tt_025c_3v30", "tt_"};
+		if (const auto *pdk = find_pdk_by_pref(kGfOrder)) {
+			for (const char *sc : {"gf180mcu_fd_sc_mcu7t5v0", "gf180mcu_fd_sc_mcu9t5v0"}) {
+				std::string hit = pick_best_lib(fs::path(pdk->path) / "libs.ref" / sc / "lib", kGfLibs);
+				if (!hit.empty()) return hit;
+			}
+		}
+	} else if (low_tgt == "sky130") {
+		static constexpr std::string_view kSkyOrder[] = {"sky130a", "sky130b"};
+		static constexpr std::string_view kSkyLibs[] = {"tt_025c_1v80", "tt_"};
+		if (const auto *pdk = find_pdk_by_pref(kSkyOrder)) {
+			for (const char *sc : {"sky130_fd_sc_hd", "sky130_fd_sc_hs", "sky130_fd_sc_ms"}) {
+				std::string hit = pick_best_lib(fs::path(pdk->path) / "libs.ref" / sc / "lib", kSkyLibs);
+				if (!hit.empty()) return hit;
+			}
+		}
+	} else if (low_tgt == "ihp_sg13g2" || low_tgt == "ihp-sg13g2" || low_tgt == "sg13g2") {
+		static constexpr std::string_view kIhpOrder[] = {"ihp-sg13g2", "ihp_sg13g2", "sg13g2"};
+		static constexpr std::string_view kIhpLibs[] = {"typ_1p20v_25c", "typ_"};
+		if (const auto *pdk = find_pdk_by_pref(kIhpOrder)) {
+			std::string hit = pick_best_lib(fs::path(pdk->path) / "libs.ref" / "sg13g2_stdcell" / "lib", kIhpLibs);
+			if (!hit.empty()) return hit;
+		}
+	}
+	return "";
+}
+
+const fpga_project_settings::liberty_area_table &fpga_project_settings::load_liberty_area_table(
+    std::string_view liberty_path)
+{
+	static std::mutex cache_mu;
+	static std::map<std::string, liberty_area_table> cache;
+	static const liberty_area_table kEmpty;
+
+	if (liberty_path.empty()) {
+		return kEmpty;
+	}
+	std::string key(liberty_path);
+	{
+		std::lock_guard<std::mutex> lock(cache_mu);
+		if (auto it = cache.find(key); it != cache.end()) {
+			return it->second;
+		}
+	}
+
+	liberty_area_table table;
+	table.corner_label = fs::path(key).stem().string();
+	std::ifstream ifs{key};
+	if (ifs.is_open()) {
+		auto to_lower_str = [](std::string_view sv) -> std::string {
+			std::string s(sv);
+			for (char &c : s) {
+				c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+			}
+			return s;
+		};
+
+		std::string line;
+		std::string cur_cell;
+		int brace_depth = 0;
+		int cell_depth = -1;
+		while (std::getline(ifs, line)) {
+			// Track cell ("name") { ... } declarations at library top level
+			std::string_view sv(line);
+			while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) {
+				sv.remove_prefix(1);
+			}
+			if (cur_cell.empty() && sv.starts_with("cell")) {
+				size_t lp = sv.find('(');
+				size_t rp = (lp != std::string_view::npos) ? sv.find(')', lp + 1) : std::string_view::npos;
+				if (lp != std::string_view::npos && rp != std::string_view::npos) {
+					std::string_view cname = sv.substr(lp + 1, rp - lp - 1);
+					while (!cname.empty() && (cname.front() == ' ' || cname.front() == '\t' || cname.front() == '"')) {
+						cname.remove_prefix(1);
+					}
+					while (!cname.empty() && (cname.back() == ' ' || cname.back() == '\t' || cname.back() == '"')) {
+						cname.remove_suffix(1);
+					}
+					if (!cname.empty()) {
+						cur_cell = std::string(cname);
+						cell_depth = brace_depth;
+						auto &info = table.cells[cur_cell];
+						const std::string low = to_lower_str(cur_cell);
+						if (low.find("dff") != std::string::npos || low.find("dfxtp") != std::string::npos ||
+						    low.find("dfrtp") != std::string::npos || low.find("dfstp") != std::string::npos ||
+						    low.find("dlx") != std::string::npos || low.find("latq") != std::string::npos) {
+							info.is_ff = true;
+						}
+					}
+				}
+			} else if (!cur_cell.empty() && brace_depth == cell_depth + 1) {
+				if (sv.starts_with("area")) {
+					size_t colon = sv.find(':');
+					if (colon != std::string_view::npos) {
+						std::string_view num = sv.substr(colon + 1);
+						while (!num.empty() && (num.front() == ' ' || num.front() == '\t')) num.remove_prefix(1);
+						try {
+							const double val = std::stod(std::string(num));
+							if (val > 0.0) {
+								table.cells[cur_cell].area_um2 = val;
+								const std::string low = to_lower_str(cur_cell);
+								if (low.find("nand2") != std::string::npos &&
+								    (table.nand2_area_um2 <= 0.0 || val < table.nand2_area_um2)) {
+									table.nand2_area_um2 = val;
+								}
+							}
+						} catch (...) {
+						}
+					}
+				} else if (sv.starts_with("ff") || sv.starts_with("latch")) {
+					if (sv.size() >= 3 && (sv[2] == '(' || sv[2] == ' ' || sv[2] == '\t' ||
+					                       (sv.starts_with("latch") && sv.size() >= 6 &&
+					                        (sv[5] == '(' || sv[5] == ' ' || sv[5] == '\t')))) {
+						table.cells[cur_cell].is_ff = true;
+					}
+				}
+			}
+
+			for (char c : line) {
+				if (c == '{') {
+					++brace_depth;
+				} else if (c == '}') {
+					--brace_depth;
+					if (!cur_cell.empty() && brace_depth <= cell_depth) {
+						cur_cell.clear();
+						cell_depth = -1;
+					}
+				}
+			}
+		}
+	}
+
+	std::lock_guard<std::mutex> lock(cache_mu);
+	auto [it, inserted] = cache.emplace(std::move(key), std::move(table));
+	return it->second;
+}
+
 std::string fpga_project_settings::detect_sv_path(std::string_view project_root)
 {
 	fs::path root(project_root.empty() ? "." : project_root);
@@ -893,6 +1128,9 @@ bool fpga_project_settings::load_from_project(std::string_view project_root, fpg
 	if (fpga.contains("no_abc9") && fpga["no_abc9"].is_boolean()) {
 		out_cfg.no_abc9 = fpga["no_abc9"].get<bool>();
 	}
+	if (fpga.contains("liberty_file") && fpga["liberty_file"].is_string()) {
+		out_cfg.liberty_file = fpga["liberty_file"].get<std::string>();
+	}
 	return true;
 }
 
@@ -967,6 +1205,9 @@ bool fpga_project_settings::save_to_project(std::string_view project_root, const
 	if (cfg.no_abc9 || fpga_obj.contains("no_abc9")) {
 		fpga_obj["no_abc9"] = cfg.no_abc9;
 	}
+	if (!cfg.liberty_file.empty()) {
+		fpga_obj["liberty_file"] = cfg.liberty_file;
+	}
 
 	j["fpga"] = fpga_obj;
 
@@ -1033,6 +1274,9 @@ std::string fpga_project_settings::format_summary(const fpga_target_config &cfg,
 	}
 	if (cfg.no_abc9) {
 		md += "- **Classic ABC LUT Mapping (`no_abc9`)**: `true` (splits `synth_<target>` around `map_luts` to use `abc -lut` instead of `abc9`)\n";
+	}
+	if (!cfg.liberty_file.empty()) {
+		md += std::format("- **Liberty File (`liberty_file`)**: `{}`\n", cfg.liberty_file);
 	}
 
 	auto fmt_tool_entry = [](std::string_view path, std::string_view version) -> std::string {

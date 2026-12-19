@@ -41,11 +41,14 @@ struct instance_area_stats {
 	size_t lutrams{0}; // Distributed LUTRAMs (TRELLIS_DPR16X4, TRELLIS_RAM16X2, RAM32M/64M)
 	size_t dsps{0};
 	size_t other_cells{0};
+	size_t stdcells{0};     // Total ASIC standard cells (populated when liberty_path is provided)
+	double area_um2{0.0};   // Silicon area in µm² (populated when liberty_path is provided)
 	size_t control_sets{0}; // Unique (clk, rst, ce) tuples among FFs in this instance
 
 	// Optional deltas vs. previous cached run
 	std::optional<int64_t> delta_luts;
 	std::optional<int64_t> delta_ffs;
+	std::optional<double> delta_area_um2;
 	bool is_new{false};
 
 	[[nodiscard]] double lut_ff_ratio() const noexcept
@@ -114,6 +117,11 @@ struct area_analysis_report {
 
 	bool has_previous{false};
 	std::string baseline_label; // e.g. "previous run" or "HEAD (a1b2c3d)"
+	bool is_asic{false};        // True when analyzed against an ASIC Liberty (.lib) standard-cell library
+	std::string liberty_corner; // Liberty corner stem (e.g. "gf180mcu_fd_sc_mcu7t5v0__tt_025C_5v00")
+	double nand2_area_um2{0.0}; // Reference NAND2 cell area in µm² for kGE calculation
+	double die_budget_mm2{0.0}; // Reference shuttle die area in mm² (e.g. 19.7 for wafer.space GF180)
+	std::string die_budget_label;
 	bool ran_smell_pass{false};
 	bool hotspots_from_pre_abc{false}; // True when LUT4 cell/net src was stripped by abc9 and Section 2 uses pre-ABC RTLIL LUT estimates
 };
@@ -129,19 +137,21 @@ public:
 	                                                                 std::string_view device);
 
 	// Analyze a post-synthesis mapped Yosys JSON netlist (Phase 1: per-instance table,
-	// LUT/FF ratio, control-set diversity, per-line RTL hotspots).
+	// LUT/FF ratio, control-set diversity, per-line RTL hotspots; optional ASIC Liberty area).
 	static bool analyze_mapped_netlist(const nlohmann::json &netlist_json,
 	                                   std::string_view module_name,
 	                                   std::string_view project_root,
 	                                   area_analysis_report &out_report,
-	                                   std::string &out_error);
+	                                   std::string &out_error,
+	                                   std::string_view liberty_path = "");
 
 	// Convenience overload reading the mapped JSON netlist from disk.
 	static bool analyze_mapped_netlist_file(std::string_view json_path,
 	                                        std::string_view module_name,
 	                                        std::string_view project_root,
 	                                        area_analysis_report &out_report,
-	                                        std::string &out_error);
+	                                        std::string &out_error,
+	                                        std::string_view liberty_path = "");
 
 	// Analyze a pre-ABC Yosys RTLIL JSON dump (Phase 2: giant $pmux crossbars & missed RAM hints).
 	static void analyze_pre_abc_smells(const nlohmann::json &pre_abc_json,

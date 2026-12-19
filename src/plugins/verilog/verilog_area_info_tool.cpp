@@ -141,6 +141,9 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 	std::string synth_yosys_bin;
 	std::string synth_target_mod;
 	std::string synth_safe_yosys_args;
+	std::string synth_quoted_liberty;
+	std::string synth_liberty_path;
+	double synth_clock_period_ps{0.0};
 	std::string synth_slang_param_flags;
 	std::string synth_chparam_cmds;
 	std::string synth_scan_dir;
@@ -297,6 +300,27 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 			chparam_cmds += std::format("; chparam -set {} {} {}", pk, pv, target_mod);
 		}
 
+		std::string liberty_path;
+		std::string quoted_liberty;
+		const double clock_period_ps = (cfg.freq_mhz > 0.0) ? (1e6 / cfg.freq_mhz) : 0.0;
+		if (verilog::fpga_project_settings::is_asic_target(effective_target)) {
+			liberty_path = verilog::fpga_project_settings::resolve_asic_liberty_file(effective_target, cfg.liberty_file);
+			if (liberty_path.empty()) {
+				out_summary = std::format("No Liberty .lib found for ASIC target '{}'", effective_target);
+				set_failure(ctx, out_summary);
+				return std::format(
+				    "Error: No standard-cell Liberty (.lib) file found for ASIC target `{}`. "
+				    "Install the PDK (e.g. via `ciel` into `~/.ciel/` or set `$PDK_ROOT`) or configure `fpga.liberty_file` in `turbostar.json`.",
+				    effective_target);
+			}
+			std::string qlib_err;
+			if (!verilog::fpga_project_settings::quote_yosys_path(liberty_path, quoted_liberty, qlib_err)) {
+				out_summary = qlib_err;
+				set_failure(ctx, qlib_err);
+				return std::format("Error: {}", qlib_err);
+			}
+		}
+
 		// Helper: synthesize `src_list` for `target_mod` into `out_json_path` (OOC parallel + cached when
 		// effective_no_flatten=true, falling back to single-shot Yosys for leaf/flat modules).
 		auto run_mapped_synth = [&](const std::vector<std::string> &src_list,
@@ -336,6 +360,8 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 				        .top_module = target_mod,
 				        .out_json_path = out_json_path.string(),
 				        .safe_yosys_args = safe_yosys_args,
+				        .quoted_liberty_file = quoted_liberty,
+				        .clock_period_ps = clock_period_ps,
 				        .parameters = args_.parameters,
 				        .no_abc9 = effective_no_abc9,
 				        .run_check = false,
@@ -366,6 +392,8 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 				    .top_module = target_mod,
 				    .quoted_out_json = q_out_json,
 				    .safe_yosys_args = safe_yosys_args,
+				    .quoted_liberty_file = quoted_liberty,
+				    .clock_period_ps = clock_period_ps,
 				    .no_flatten = effective_no_flatten,
 				    .no_abc9 = effective_no_abc9,
 				    .run_check = false,
@@ -417,6 +445,9 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 		synth_yosys_bin = yosys_bin;
 		synth_target_mod = target_mod;
 		synth_safe_yosys_args = safe_yosys_args;
+		synth_quoted_liberty = quoted_liberty;
+		synth_liberty_path = liberty_path;
+		synth_clock_period_ps = clock_period_ps;
 		synth_slang_param_flags = slang_param_flags;
 		synth_chparam_cmds = chparam_cmds;
 		synth_scan_dir = scan_root.string();
@@ -427,7 +458,7 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 		// Parse mapped netlist (Phase 1)
 		std::string parse_err;
 		if (!verilog::verilog_area_analyzer::analyze_mapped_netlist_file(
-		        mapped_json.string(), target_mod, project_root, report, parse_err)) {
+		        mapped_json.string(), target_mod, project_root, report, parse_err, liberty_path)) {
 			out_summary = parse_err;
 			set_failure(ctx, parse_err);
 			return std::format("Error: {}", parse_err);
@@ -465,6 +496,9 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 	// Annotate display module name with active parameter overrides (e.g. "mem_subsystem #(NUM_SLOTS=8)")
 	// and isolate per-parameter-set delta snapshots so NUM_SLOTS=8 doesn't skew deltas against NUM_SLOTS=4.
 	std::string snap_tag = sanitize_tag(report.module_name);
+	if (report.is_asic) {
+		snap_tag += "_" + sanitize_tag(effective_target);
+	}
 	if (!args_.parameters.empty()) {
 		std::string p_list;
 		for (const auto &[pk, pv] : args_.parameters) {
@@ -618,6 +652,8 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 				        .top_module = synth_target_mod,
 				        .out_json_path = base_mapped_json.string(),
 				        .safe_yosys_args = synth_safe_yosys_args,
+				        .quoted_liberty_file = synth_quoted_liberty,
+				        .clock_period_ps = synth_clock_period_ps,
 				        .parameters = args_.parameters,
 				        .no_abc9 = synth_no_abc9,
 				        .run_check = false,
@@ -662,6 +698,8 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 				    .top_module = synth_target_mod,
 				    .quoted_out_json = q_base_json,
 				    .safe_yosys_args = synth_safe_yosys_args,
+				    .quoted_liberty_file = synth_quoted_liberty,
+				    .clock_period_ps = synth_clock_period_ps,
 				    .no_flatten = synth_no_flatten,
 				    .no_abc9 = synth_no_abc9,
 				    .run_check = false,
@@ -705,7 +743,8 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 			base_report.capacity = report.capacity;
 			std::string base_parse_err;
 			if (!verilog::verilog_area_analyzer::analyze_mapped_netlist_file(
-			        base_mapped_json.string(), synth_target_mod, gold_tree.string(), base_report, base_parse_err)) {
+			        base_mapped_json.string(), synth_target_mod, gold_tree.string(), base_report, base_parse_err,
+			        synth_liberty_path)) {
 				out_summary = base_parse_err;
 				set_failure(ctx, base_parse_err);
 				return std::format("Error: Failed to parse baseline area netlist at `{}`: {}", baseline_label,
@@ -740,8 +779,13 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 	}
 
 	out_ok = true;
-	out_summary = std::format("Area info {}: {} LUTs, {} FFs",
-	                          report.module_name, report.totals.luts, report.totals.ffs);
+	if (report.is_asic) {
+		out_summary = std::format("ASIC area {}: {:.1f} µm² ({} cells, {} FFs)",
+		                          report.module_name, report.totals.area_um2, report.totals.stdcells, report.totals.ffs);
+	} else {
+		out_summary = std::format("Area info {}: {} LUTs, {} FFs",
+		                          report.module_name, report.totals.luts, report.totals.ffs);
+	}
 	return verilog::verilog_area_analyzer::format_summary_markdown(
 	    report, args_.top_instances, args_.top_lines, /*max_smells=*/5, "system://verilog/area.md", vfs_per_mod);
 }

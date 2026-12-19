@@ -1,4 +1,5 @@
 #include "plugins/verilog/verilog_area_analyzer.h"
+#include "plugins/verilog/fpga_project_settings.h"
 #include "fs_utils.h"
 
 #include <algorithm>
@@ -218,6 +219,10 @@ std::string extract_instance_prefix(std::string_view name)
 	if (name.front() == '\\') {
 		name.remove_prefix(1);
 	}
+	// Yosys `flatten` prefixes anonymous/auto cells inside submodule instances as `$flatten\u_alu.$abc$...`
+	if (name.starts_with("$flatten\\")) {
+		name.remove_prefix(9);
+	}
 	// Yosys abc9 sometimes names cells `$abc$12345$u_alu.foo`
 	if (name.starts_with("$abc$")) {
 		size_t second_dollar = name.find('$', 5);
@@ -396,7 +401,8 @@ bool verilog_area_analyzer::analyze_mapped_netlist(const nlohmann::json &netlist
                                                    std::string_view module_name,
                                                    std::string_view project_root,
                                                    area_analysis_report &out_report,
-                                                   std::string &out_error)
+                                                   std::string &out_error,
+                                                   std::string_view liberty_path)
 {
 	if (!netlist_json.is_object() || !netlist_json.contains("modules") || !netlist_json["modules"].is_object()) {
 		out_error = "Invalid Yosys JSON netlist: missing 'modules' object";
@@ -469,24 +475,52 @@ bool verilog_area_analyzer::analyze_mapped_netlist(const nlohmann::json &netlist
 	out_report.totals = instance_area_stats{};
 	out_report.totals.instance_name = "TOTAL";
 
+	const fpga_project_settings::liberty_area_table *lib_table = nullptr;
+	if (!liberty_path.empty()) {
+		lib_table = &fpga_project_settings::load_liberty_area_table(liberty_path);
+		out_report.is_asic = true;
+		out_report.liberty_corner = lib_table->corner_label;
+		out_report.nand2_area_um2 = lib_table->nand2_area_um2;
+		const std::string lt = to_lower_copy(out_report.target);
+		if (lt == "gf180mcu" || lt == "gf180") {
+			out_report.die_budget_mm2 = 19.7;
+			out_report.die_budget_label = "wafer.space GF180 (19.7 mm²)";
+		} else if (lt == "sky130") {
+			out_report.die_budget_mm2 = 10.0;
+			out_report.die_budget_label = "Caravel SKY130 (10.0 mm²)";
+		} else if (lt == "ihp_sg13g2" || lt == "ihp-sg13g2" || lt == "sg13g2") {
+			out_report.die_budget_mm2 = 4.0;
+			out_report.die_budget_label = "IHP SG13G2 MPW (4.0 mm²)";
+		}
+	}
+
 	if (mod.contains("cells") && mod["cells"].is_object()) {
 		for (const auto &[cname, cobj] : mod["cells"].items()) {
 			if (!cobj.is_object() || !cobj.contains("type") || !cobj["type"].is_string()) {
 				continue;
 			}
 			const std::string ctype = cobj["type"].get<std::string>();
-			const cell_category cat = classify_cell_type(ctype);
+			const fpga_project_settings::liberty_cell_info *lib_cell = nullptr;
+			if (lib_table != nullptr) {
+				if (auto lit = lib_table->cells.find(ctype); lit != lib_table->cells.end()) {
+					lib_cell = &lit->second;
+				}
+			}
+			const cell_category cat = (lib_cell != nullptr)
+			                              ? (lib_cell->is_ff ? cell_category::ff : cell_category::other)
+			                              : classify_cell_type(ctype);
 			if (cat == cell_category::ignore) {
 				continue;
 			}
 
 			// Determine instance prefix:
 			// 1) cell name prefix (exact in OOC mode and for FFs/BRAMs/DSPs/carries in flat mode)
-			// 2) output net wire prefix (for anonymous $abc$ LUTs in flat mode)
+			// 2) output net wire prefix (for anonymous $abc$ LUTs / standard cells in flat mode)
 			// 3) "(top glue)"
 			std::string inst = extract_instance_prefix(cname);
 			if (inst.empty() && cobj.contains("connections") && cobj["connections"].is_object()) {
-				const int out_net = get_pin_net_id(cobj["connections"], {"Z", "O", "Y", "Q", "S0", "S1", "COUT"});
+				const int out_net =
+				    get_pin_net_id(cobj["connections"], {"Z", "ZN", "O", "Y", "X", "Q", "QN", "S0", "S1", "COUT"});
 				if (out_net >= 0) {
 					if (auto it = net_to_inst.find(out_net); it != net_to_inst.end()) {
 						inst = it->second;
@@ -503,6 +537,16 @@ bool verilog_area_analyzer::analyze_mapped_netlist(const nlohmann::json &netlist
 			}
 
 			auto bump = [&](instance_area_stats &s) {
+				if (lib_cell != nullptr) {
+					++s.stdcells;
+					s.area_um2 += lib_cell->area_um2;
+					if (lib_cell->is_ff) {
+						++s.ffs;
+					} else {
+						++s.luts; // Keep comb cell count in luts for LUT/FF & hotspot compatibility
+					}
+					return;
+				}
 				switch (cat) {
 				case cell_category::lut: ++s.luts; break;
 				case cell_category::ff: ++s.ffs; break;
@@ -580,7 +624,10 @@ bool verilog_area_analyzer::analyze_mapped_netlist(const nlohmann::json &netlist
 		out_report.instances.push_back(std::move(st));
 	}
 	std::sort(out_report.instances.begin(), out_report.instances.end(),
-	          [](const instance_area_stats &a, const instance_area_stats &b) {
+	          [is_asic = out_report.is_asic](const instance_area_stats &a, const instance_area_stats &b) {
+		          if (is_asic && std::abs(a.area_um2 - b.area_um2) > 1e-3) {
+			          return a.area_um2 > b.area_um2;
+		          }
 		          if (a.luts != b.luts) return a.luts > b.luts;
 		          if (a.ffs != b.ffs) return a.ffs > b.ffs;
 		          return a.instance_name < b.instance_name;
@@ -617,7 +664,8 @@ bool verilog_area_analyzer::analyze_mapped_netlist_file(std::string_view json_pa
                                                         std::string_view module_name,
                                                         std::string_view project_root,
                                                         area_analysis_report &out_report,
-                                                        std::string &out_error)
+                                                        std::string &out_error,
+                                                        std::string_view liberty_path)
 {
 	std::ifstream in{std::string(json_path)};
 	if (!in.is_open()) {
@@ -631,7 +679,7 @@ bool verilog_area_analyzer::analyze_mapped_netlist_file(std::string_view json_pa
 		out_error = std::format("Failed to parse mapped netlist JSON '{}': {}", json_path, e.what());
 		return false;
 	}
-	return analyze_mapped_netlist(j, module_name, project_root, out_report, out_error);
+	return analyze_mapped_netlist(j, module_name, project_root, out_report, out_error, liberty_path);
 }
 
 void verilog_area_analyzer::analyze_pre_abc_smells(const nlohmann::json &pre_abc_json,
@@ -1057,6 +1105,9 @@ bool verilog_area_analyzer::apply_snapshot_file(std::string_view snapshot_path,
 				io_report.totals.delta_ffs =
 				    static_cast<int64_t>(io_report.totals.ffs) - static_cast<int64_t>(pt["ffs"].get<size_t>());
 			}
+			if (pt.contains("area_um2") && pt["area_um2"].is_number()) {
+				io_report.totals.delta_area_um2 = io_report.totals.area_um2 - pt["area_um2"].get<double>();
+			}
 			if (prev.contains("instances") && prev["instances"].is_object()) {
 				const auto &pinst = prev["instances"];
 				for (auto &inst : io_report.instances) {
@@ -1066,10 +1117,14 @@ bool verilog_area_analyzer::apply_snapshot_file(std::string_view snapshot_path,
 						                  static_cast<int64_t>(pi.value("luts", size_t{0}));
 						inst.delta_ffs = static_cast<int64_t>(inst.ffs) -
 						                 static_cast<int64_t>(pi.value("ffs", size_t{0}));
+						if (pi.contains("area_um2") && pi["area_um2"].is_number()) {
+							inst.delta_area_um2 = inst.area_um2 - pi["area_um2"].get<double>();
+						}
 						inst.is_new = false;
 					} else {
 						inst.delta_luts.reset();
 						inst.delta_ffs.reset();
+						inst.delta_area_um2.reset();
 						inst.is_new = true;
 					}
 				}
@@ -1100,12 +1155,16 @@ void verilog_area_analyzer::save_snapshot_file(std::string_view snapshot_path,
 	    {"muxes", report.totals.muxes},
 	    {"brams", report.totals.brams},
 	    {"dsps", report.totals.dsps},
+	    {"stdcells", report.totals.stdcells},
+	    {"area_um2", report.totals.area_um2},
 	};
 	nlohmann::json inst_obj = nlohmann::json::object();
 	for (const auto &inst : report.instances) {
 		inst_obj[inst.instance_name] = {
 		    {"luts", inst.luts},
 		    {"ffs", inst.ffs},
+		    {"stdcells", inst.stdcells},
+		    {"area_um2", inst.area_um2},
 		};
 	}
 	cur["instances"] = std::move(inst_obj);
@@ -1140,79 +1199,151 @@ std::string render_report_markdown(const area_analysis_report &report,
 	const auto &t = report.totals;
 	const auto &cap = report.capacity;
 
-	md << std::format("## FPGA Area Analysis: `{}`", report.module_name);
-	if (!report.target.empty()) {
-		md << std::format(" ({}", report.target);
-		if (!cap.label.empty()) {
-			md << std::format(" / {}", cap.label);
-		} else if (!report.device.empty()) {
-			md << std::format(" / {}", report.device);
+	if (report.is_asic) {
+		md << std::format("## ASIC Area Analysis: `{}` ({}", report.module_name, report.target);
+		if (!report.liberty_corner.empty()) {
+			md << std::format(" / `{}`", report.liberty_corner);
 		}
-		md << ")";
-	}
-	md << "\n\n";
+		md << ")\n\n";
 
-	// Headline utilization summary
-	md << std::format("- **LUTs**: **{}**", t.luts);
-	if (cap.luts > 0) md << std::format(" / {} ({})", cap.luts, format_pct(t.luts, cap.luts));
-	if (t.delta_luts.has_value()) md << std::format(" [Δ `{}`]", format_delta_cell(t.delta_luts, false));
+		const double total_mm2 = t.area_um2 / 1e6;
+		const double total_kge = (report.nand2_area_um2 > 0.0) ? (t.area_um2 / report.nand2_area_um2 / 1000.0) : 0.0;
+		auto fmt_delta_um2 = [](const std::optional<double> &d, bool is_new) -> std::string {
+			if (is_new) return "NEW";
+			if (!d.has_value()) return "—";
+			if (std::abs(*d) < 0.05) return "0";
+			return std::format("{:+.1f}", *d);
+		};
 
-	md << std::format(" | **FFs**: **{}**", t.ffs);
-	if (cap.ffs > 0) md << std::format(" / {} ({})", cap.ffs, format_pct(t.ffs, cap.ffs));
-	if (t.delta_ffs.has_value()) md << std::format(" [Δ `{}`]", format_delta_cell(t.delta_ffs, false));
-
-	md << std::format(" | **LUT/FF**: `{:.1f}` | **Control Sets**: `{}`\n", t.lut_ff_ratio(), t.control_sets);
-
-	md << std::format("- **Carry**: `{}` | **Mux (PFUMX/L6MUX)**: `{}` | **BRAM**: `{}`",
-	                  t.carries, t.muxes, t.brams);
-	if (cap.brams > 0) md << std::format(" / {} ({})", cap.brams, format_pct(t.brams, cap.brams));
-	if (t.lutrams > 0) md << std::format(" | **LUTRAM**: `{}`", t.lutrams);
-	md << std::format(" | **DSP**: `{}`", t.dsps);
-	if (cap.dsps > 0) md << std::format(" / {} ({})", cap.dsps, format_pct(t.dsps, cap.dsps));
-	if (report.has_previous && !report.baseline_label.empty()) {
-		md << std::format(" | **Δ Baseline**: `{}`", report.baseline_label);
-	}
-	md << "\n\n";
-
-	// 1. Per-Instance Hierarchical Table (Post-Flatten)
-	const bool show_lutram = (t.lutrams > 0);
-	if (!report.instances.empty()) {
-		md << "### 1. Per-Instance Area Breakdown (Post-Flatten Net Cost)\n\n";
-		md << "| Instance | LUTs | Δ LUTs | % Total";
-		if (cap.luts > 0) md << " | % Dev";
-		md << " | FFs | Δ FFs | Carry | Mux | BRAM";
-		if (show_lutram) md << " | LUTRAM";
-		md << " | DSP | LUT/FF | CtrlSets |\n";
-		md << "|---|---:|---:|---:";
-		if (cap.luts > 0) md << "|---:";
-		md << "|---:|---:|---:|---:|---:";
-		if (show_lutram) md << "|---:";
-		md << "|---:|---:|---:|\n";
-
-		const size_t shown = std::min(report.instances.size(), max_instances);
-		for (size_t i = 0; i < shown; ++i) {
-			const auto &inst = report.instances[i];
-			md << std::format("| `{}` | {} | {} | {}",
-			                  inst.instance_name, inst.luts,
-			                  format_delta_cell(inst.delta_luts, inst.is_new),
-			                  format_pct(inst.luts, t.luts));
-			if (cap.luts > 0) {
-				md << std::format(" | {}", format_pct(inst.luts, cap.luts));
-			}
-			md << std::format(" | {} | {} | {} | {} | {}",
-			                  inst.ffs, format_delta_cell(inst.delta_ffs, inst.is_new),
-			                  inst.carries, inst.muxes, inst.brams);
-			if (show_lutram) {
-				md << std::format(" | {}", inst.lutrams);
-			}
-			md << std::format(" | {} | {:.1f} | {} |\n",
-			                  inst.dsps, inst.lut_ff_ratio(), inst.control_sets);
+		md << std::format("- **Silicon Area**: **{:.1f} µm²** (`{:.4f} mm²`)", t.area_um2, total_mm2);
+		if (t.delta_area_um2.has_value()) {
+			md << std::format(" [Δ `{} µm²`]", fmt_delta_um2(t.delta_area_um2, false));
 		}
-		if (report.instances.size() > shown) {
-			md << std::format("\n*({} additional smaller instances omitted — see full report in `{}`)*\n",
-			                  report.instances.size() - shown, vfs_report_path);
+		if (total_kge > 0.0) {
+			md << std::format(" | **Gate Equiv**: **{:.2f} kGE**", total_kge);
+		}
+		md << std::format(" | **StdCells**: **{}** | **FFs**: **{}**", t.stdcells, t.ffs);
+		if (t.delta_ffs.has_value()) {
+			md << std::format(" [Δ `{}`]", format_delta_cell(t.delta_ffs, false));
 		}
 		md << "\n";
+
+		// Shuttle die budget & Tiny Tapeout tile estimate (~16,000 µm² per tile, @ 60% target density = 9,600 µm² stdcell area)
+		const double tt_tiles = t.area_um2 / (16000.0 * 0.60);
+		md << std::format("- **Shuttle Fit**: ~`{:.2f}` Tiny Tapeout tiles (@60% density)", tt_tiles);
+		if (report.die_budget_mm2 > 0.0) {
+			const double die_pct = 100.0 * (total_mm2 / 0.60) / report.die_budget_mm2;
+			md << std::format(" | `{:.2f}%` of {} (@60% density)", die_pct, report.die_budget_label);
+		}
+		if (report.has_previous && !report.baseline_label.empty()) {
+			md << std::format(" | **Δ Baseline**: `{}`", report.baseline_label);
+		}
+		md << "\n\n";
+
+		if (!report.instances.empty()) {
+			md << "### 1. Per-Instance Area Breakdown (Standard Cells, Post-Flatten)\n\n";
+			md << "| Instance | Area (µm²) | Δ µm² | % Total";
+			if (report.nand2_area_um2 > 0.0) md << " | kGE";
+			md << " | StdCells | FFs | Δ FFs | CtrlSets |\n";
+			md << "|---|---:|---:|---:";
+			if (report.nand2_area_um2 > 0.0) md << "|---:";
+			md << "|---:|---:|---:|---:|\n";
+
+			const size_t shown = std::min(report.instances.size(), max_instances);
+			for (size_t i = 0; i < shown; ++i) {
+				const auto &inst = report.instances[i];
+				const double pct = (t.area_um2 > 0.0) ? (100.0 * inst.area_um2 / t.area_um2) : 0.0;
+				md << std::format("| `{}` | {:.1f} | {} | {:.1f}%",
+				                  inst.instance_name, inst.area_um2,
+				                  fmt_delta_um2(inst.delta_area_um2, inst.is_new), pct);
+				if (report.nand2_area_um2 > 0.0) {
+					md << std::format(" | {:.2f}", inst.area_um2 / report.nand2_area_um2 / 1000.0);
+				}
+				md << std::format(" | {} | {} | {} | {} |\n",
+				                  inst.stdcells, inst.ffs, format_delta_cell(inst.delta_ffs, inst.is_new),
+				                  inst.control_sets);
+			}
+			if (report.instances.size() > shown) {
+				md << std::format("\n*({} additional smaller instances omitted — see full report in `{}`)*\n",
+				                  report.instances.size() - shown, vfs_report_path);
+			}
+			md << "\n";
+		}
+	} else {
+		md << std::format("## FPGA Area Analysis: `{}`", report.module_name);
+		if (!report.target.empty()) {
+			md << std::format(" ({}", report.target);
+			if (!cap.label.empty()) {
+				md << std::format(" / {}", cap.label);
+			} else if (!report.device.empty()) {
+				md << std::format(" / {}", report.device);
+			}
+			md << ")";
+		}
+		md << "\n\n";
+
+		// Headline utilization summary
+		md << std::format("- **LUTs**: **{}**", t.luts);
+		if (cap.luts > 0) md << std::format(" / {} ({})", cap.luts, format_pct(t.luts, cap.luts));
+		if (t.delta_luts.has_value()) md << std::format(" [Δ `{}`]", format_delta_cell(t.delta_luts, false));
+
+		md << std::format(" | **FFs**: **{}**", t.ffs);
+		if (cap.ffs > 0) md << std::format(" / {} ({})", cap.ffs, format_pct(t.ffs, cap.ffs));
+		if (t.delta_ffs.has_value()) md << std::format(" [Δ `{}`]", format_delta_cell(t.delta_ffs, false));
+
+		md << std::format(" | **LUT/FF**: `{:.1f}` | **Control Sets**: `{}`\n", t.lut_ff_ratio(), t.control_sets);
+
+		md << std::format("- **Carry**: `{}` | **Mux (PFUMX/L6MUX)**: `{}` | **BRAM**: `{}`",
+		                  t.carries, t.muxes, t.brams);
+		if (cap.brams > 0) md << std::format(" / {} ({})", cap.brams, format_pct(t.brams, cap.brams));
+		if (t.lutrams > 0) md << std::format(" | **LUTRAM**: `{}`", t.lutrams);
+		md << std::format(" | **DSP**: `{}`", t.dsps);
+		if (cap.dsps > 0) md << std::format(" / {} ({})", cap.dsps, format_pct(t.dsps, cap.dsps));
+		if (report.has_previous && !report.baseline_label.empty()) {
+			md << std::format(" | **Δ Baseline**: `{}`", report.baseline_label);
+		}
+		md << "\n\n";
+
+		// 1. Per-Instance Hierarchical Table (Post-Flatten)
+		const bool show_lutram = (t.lutrams > 0);
+		if (!report.instances.empty()) {
+			md << "### 1. Per-Instance Area Breakdown (Post-Flatten Net Cost)\n\n";
+			md << "| Instance | LUTs | Δ LUTs | % Total";
+			if (cap.luts > 0) md << " | % Dev";
+			md << " | FFs | Δ FFs | Carry | Mux | BRAM";
+			if (show_lutram) md << " | LUTRAM";
+			md << " | DSP | LUT/FF | CtrlSets |\n";
+			md << "|---|---:|---:|---:";
+			if (cap.luts > 0) md << "|---:";
+			md << "|---:|---:|---:|---:|---:";
+			if (show_lutram) md << "|---:";
+			md << "|---:|---:|---:|\n";
+
+			const size_t shown = std::min(report.instances.size(), max_instances);
+			for (size_t i = 0; i < shown; ++i) {
+				const auto &inst = report.instances[i];
+				md << std::format("| `{}` | {} | {} | {}",
+				                  inst.instance_name, inst.luts,
+				                  format_delta_cell(inst.delta_luts, inst.is_new),
+				                  format_pct(inst.luts, t.luts));
+				if (cap.luts > 0) {
+					md << std::format(" | {}", format_pct(inst.luts, cap.luts));
+				}
+				md << std::format(" | {} | {} | {} | {} | {}",
+				                  inst.ffs, format_delta_cell(inst.delta_ffs, inst.is_new),
+				                  inst.carries, inst.muxes, inst.brams);
+				if (show_lutram) {
+					md << std::format(" | {}", inst.lutrams);
+				}
+				md << std::format(" | {} | {:.1f} | {} |\n",
+				                  inst.dsps, inst.lut_ff_ratio(), inst.control_sets);
+			}
+			if (report.instances.size() > shown) {
+				md << std::format("\n*({} additional smaller instances omitted — see full report in `{}`)*\n",
+				                  report.instances.size() - shown, vfs_report_path);
+			}
+			md << "\n";
+		}
 	}
 
 	// 2. Per-Line RTL Hotspots

@@ -2,6 +2,7 @@
 
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 #include <span>
 #include <optional>
@@ -26,6 +27,7 @@ struct fpga_target_config {
 	int port_depth_goal{20};             // Max port-boundary LUT depth before showing exact count (0 = always exact)
 	bool no_flatten{false};              // Keep module hierarchy during Yosys abc9 synthesis (-noflatten) to avoid giant AIGs
 	bool no_abc9{false};                 // Replace abc9 with classic abc -lut {4,6} by splitting synth_<target> around map_luts
+	std::string liberty_file;            // Optional explicit standard-cell .lib path for ASIC targets (auto-resolved if empty)
 	std::string active_config_file; // Source file path loaded from or written to
 };
 
@@ -121,9 +123,39 @@ public:
 	// Blocks shell/Yosys injection characters (;, !, spaces, quotes, $, /, ..).
 	static bool is_valid_verilog_identifier(std::string_view untrusted_ident) noexcept;
 
-	// Validate an FPGA target architecture name against the supported allowlist
-	// ("ice40", "ecp5", "generic", "xilinx", "gowin").
+	// Validate an FPGA or open-ASIC target architecture name against the supported allowlist
+	// ("ice40", "ecp5", "generic", "xilinx", "xc7", "artix7", "gowin", "gf180mcu", "gf180", "sky130", "ihp_sg13g2").
 	static bool is_valid_target(std::string_view untrusted_target) noexcept;
+
+	// Return true if target is an open-source ASIC PDK target ("gf180mcu", "gf180", "sky130", "ihp_sg13g2", "ihp-sg13g2", "sg13g2").
+	static bool is_asic_target(std::string_view target) noexcept;
+
+	// Resolve a standard-cell Liberty (.lib) file for an ASIC target (honoring configured_liberty if present,
+	// otherwise auto-selecting a typical-corner .lib from detect_installed_pdks()).
+	[[nodiscard]] static std::string resolve_asic_liberty_file(
+	    std::string_view target,
+	    std::string_view configured_liberty = "",
+	    std::span<const std::string> extra_pdk_roots = {});
+
+	/**
+	 * @brief Per-cell area and sequential classification parsed from a Liberty (.lib) file.
+	 */
+	struct liberty_cell_info {
+		double area_um2{0.0};
+		bool is_ff{false};
+	};
+
+	/**
+	 * @brief Cached Liberty (.lib) cell area lookup table + reference NAND2 area for kGE calculation.
+	 */
+	struct liberty_area_table {
+		std::unordered_map<std::string, liberty_cell_info> cells;
+		double nand2_area_um2{0.0};
+		std::string corner_label;
+	};
+
+	// Parse (and cache in memory per path) cell areas and FF flags from a Liberty (.lib) file.
+	[[nodiscard]] static const liberty_area_table &load_liberty_area_table(std::string_view liberty_path);
 
 	// Validate and shell-escape a single nextpnr device flag (e.g. "hx8k" -> "'--hx8k'", "--up5k" -> "'--up5k'").
 	static bool format_safe_device_flag(std::string_view untrusted_device, std::string &out_escaped, std::string &out_error);
@@ -161,13 +193,15 @@ public:
 	 * @brief Parameters for constructing a Yosys FPGA target synthesis pipeline.
 	 */
 	struct yosys_synth_options {
-		std::string_view target;          // "ecp5", "ice40", "gowin", "xc7", "artix7", "xilinx"
-		std::string_view top_module;      // Validated top module name (empty omits -top)
-		std::string_view quoted_out_json; // Already quoted output JSON path (from quote_yosys_path)
-		std::string_view safe_yosys_args; // Already validated extra args (from format_safe_yosys_args)
-		bool no_flatten{false};           // Pass -noflatten during LUT mapping, then flatten; opt_clean before write_json
-		bool no_abc9{false};              // Split around map_luts and run classic abc -lut {4,6} instead of abc9
-		bool run_check{false};            // Run Yosys `check` pass (used by verilog_compile)
+		std::string_view target;              // "ecp5", "ice40", "gowin", "xc7", "gf180mcu", "sky130", "ihp_sg13g2"
+		std::string_view top_module;          // Validated top module name (empty omits -top)
+		std::string_view quoted_out_json;     // Already quoted output JSON path (from quote_yosys_path)
+		std::string_view safe_yosys_args{};   // Already validated extra args (from format_safe_yosys_args)
+		std::string_view quoted_liberty_file{}; // Already quoted .lib path (required for ASIC targets)
+		double clock_period_ps{0.0};          // Optional target clock period in ps for ASIC `abc -D`
+		bool no_flatten{false};               // Pass -noflatten during mapping, then flatten; opt_clean before write_json
+		bool no_abc9{false};                  // Split around map_luts and run classic abc -lut {4,6} instead of abc9
+		bool run_check{false};                // Run Yosys `check` pass (used by verilog_compile)
 	};
 
 	// Build the Yosys synthesis script fragment for a supported FPGA target.

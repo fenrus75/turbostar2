@@ -1264,11 +1264,31 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 	const auto file_pragmas = verilog::fpga_project_settings::parse_synth_pragmas_for_module(target_mod, active_sources);
 	const bool effective_no_flatten = args_.no_flatten.value_or(file_pragmas.no_flatten.value_or(cfg.no_flatten));
 	const bool effective_no_abc9 = args_.no_abc9.value_or(file_pragmas.no_abc9.value_or(cfg.no_abc9));
+	std::string quoted_liberty_file;
+	double clock_period_ps = (cfg.freq_mhz > 0.0) ? (1e6 / cfg.freq_mhz) : 0.0;
+	if (verilog::fpga_project_settings::is_asic_target(cfg.target)) {
+		std::string lib_path =
+		    verilog::fpga_project_settings::resolve_asic_liberty_file(cfg.target, cfg.liberty_file);
+		if (lib_path.empty()) {
+			set_failure(ctx, "ASIC Liberty .lib not found");
+			return std::format(
+			    "Error: No standard-cell Liberty (.lib) file found for ASIC target `{}`. "
+			    "Install the PDK (e.g. via `ciel` into `~/.ciel/` or set `$PDK_ROOT`) or set `fpga.liberty_file` in `turbostar.json`.",
+			    cfg.target);
+		}
+		std::string qlib_err;
+		if (!verilog::fpga_project_settings::quote_yosys_path(lib_path, quoted_liberty_file, qlib_err)) {
+			set_failure(ctx, qlib_err);
+			return std::format("Error: {}", qlib_err);
+		}
+	}
 	std::string synth_pass = verilog::fpga_project_settings::build_yosys_fpga_synth_script({
 	    .target = cfg.target,
 	    .top_module = target_mod,
 	    .quoted_out_json = safe_synth_json,
 	    .safe_yosys_args = safe_yosys_args,
+	    .quoted_liberty_file = quoted_liberty_file,
+	    .clock_period_ps = clock_period_ps,
 	    .no_flatten = effective_no_flatten,
 	    .no_abc9 = effective_no_abc9,
 	    .run_check = true,
@@ -1309,6 +1329,8 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 		        .top_module = target_mod,
 		        .out_json_path = synth_json.string(),
 		        .safe_yosys_args = safe_yosys_args,
+		        .quoted_liberty_file = quoted_liberty_file,
+		        .clock_period_ps = clock_period_ps,
 		        .no_abc9 = effective_no_abc9,
 		        .run_check = true,
 		        .timeout_sec = args_.timeout_sec,

@@ -316,6 +316,8 @@ bool yosys_ooc_synthesizer::synthesize(const yosys_ooc_options &opts, yosys_ooc_
 	    .top_module = opts.top_module,
 	    .quoted_out_json = "",
 	    .safe_yosys_args = opts.safe_yosys_args,
+	    .quoted_liberty_file = opts.quoted_liberty_file,
+	    .clock_period_ps = opts.clock_period_ps,
 	    .no_flatten = false,
 	    .no_abc9 = opts.no_abc9,
 	    .run_check = false,
@@ -535,8 +537,9 @@ bool yosys_ooc_synthesizer::synthesize(const yosys_ooc_options &opts, yosys_ooc_
 			}
 		}
 		std::string key_material = std::format(
-		    "v2|{}|{}|{}|{}|{}\n",
-		    yosys_ver, opts.target, opts.safe_yosys_args, opts.no_abc9 ? "noabc9" : "abc9", m);
+		    "v2|{}|{}|{}|{}|{}|{:.0f}|{}\n",
+		    yosys_ver, opts.target, opts.safe_yosys_args, opts.no_abc9 ? "noabc9" : "abc9",
+		    opts.quoted_liberty_file, opts.clock_period_ps, m);
 		for (const auto &sm : subtree) {
 			key_material += sm;
 			key_material.push_back('=');
@@ -710,6 +713,8 @@ bool yosys_ooc_synthesizer::synthesize(const yosys_ooc_options &opts, yosys_ooc_
 						    .top_module = job.mod_name,
 						    .quoted_out_json = "",
 						    .safe_yosys_args = opts.safe_yosys_args,
+						    .quoted_liberty_file = opts.quoted_liberty_file,
+						    .clock_period_ps = opts.clock_period_ps,
 						    .no_flatten = false,
 						    .no_abc9 = opts.no_abc9,
 						    .run_check = false,
@@ -837,6 +842,8 @@ bool yosys_ooc_synthesizer::synthesize(const yosys_ooc_options &opts, yosys_ooc_
 	    .top_module = opts.top_module,
 	    .quoted_out_json = "",
 	    .safe_yosys_args = opts.safe_yosys_args,
+	    .quoted_liberty_file = opts.quoted_liberty_file,
+	    .clock_period_ps = opts.clock_period_ps,
 	    .no_flatten = true,
 	    .no_abc9 = opts.no_abc9,
 	    .run_check = false,

@@ -662,7 +662,7 @@ int main(int argc, char **argv)
 	bool area_flat = false;
 	bool area_no_abc9 = false;
 	sub_area->add_option("module,-m,--module", area_module, "Target RTL module name (default: top_module)");
-	sub_area->add_option("-t,--target", area_target, "Optional FPGA target override (ecp5, ice40, xc7, gowin, generic)");
+	sub_area->add_option("-t,--target", area_target, "Optional FPGA or ASIC target override (ecp5, ice40, xc7, gowin, generic, gf180mcu, sky130, ihp_sg13g2)");
 	sub_area->add_option("--git-ref", area_git_ref, "Optional git revision/ref (e.g. HEAD, HEAD~1) to diff Δ LUTs/FFs against");
 	sub_area->add_option("-n,--netlist", area_netlist, "Inspect an existing Yosys JSON netlist without re-synthesizing");
 	sub_area->add_option("-P,--param", area_params, "Verilog parameter override KEY=VAL (repeatable)");

@@ -2120,6 +2120,66 @@ void test_asic_tool_and_pdk_detection(const fs::path &tmp_dir)
 	assert(md.find("**Installed ASIC PDKs**:") != std::string::npos);
 	assert(md.find("`gf180mcuD` (stdcells, SRAM)") != std::string::npos);
 	assert(md.find("`sky130A` (stdcells)") != std::string::npos);
+
+	// Test ASIC target validation, Liberty resolver, Liberty area parser, and ASIC area report
+	assert(verilog::fpga_project_settings::is_asic_target("gf180mcu"));
+	assert(verilog::fpga_project_settings::is_asic_target("sky130"));
+	assert(verilog::fpga_project_settings::is_asic_target("ihp_sg13g2"));
+	assert(verilog::fpga_project_settings::is_valid_target("gf180mcu"));
+
+	const fs::path fake_lib = real_gf / "libs.ref" / "gf180mcu_fd_sc_mcu7t5v0" / "lib" /
+	                          "gf180mcu_fd_sc_mcu7t5v0__tt_025C_5v00.lib";
+	write_text_file(fake_lib,
+	                "library (gf180) {\n"
+	                "  cell (gf180mcu_fd_sc_mcu7t5v0__nand2_1) {\n"
+	                "    area : 22.0;\n"
+	                "  }\n"
+	                "  cell (gf180mcu_fd_sc_mcu7t5v0__dffq_1) {\n"
+	                "    area : 88.0;\n"
+	                "    ff (IQ, IQN) { clocked_on : \"CLK\"; }\n"
+	                "  }\n"
+	                "}\n");
+	const std::string resolved_lib = verilog::fpga_project_settings::resolve_asic_liberty_file("gf180mcu", "", roots);
+	assert(resolved_lib == (fake_ciel / "gf180mcuD" / "libs.ref" / "gf180mcu_fd_sc_mcu7t5v0" / "lib" /
+	                        "gf180mcu_fd_sc_mcu7t5v0__tt_025C_5v00.lib").string());
+
+	const auto &lib_tbl = verilog::fpga_project_settings::load_liberty_area_table(resolved_lib);
+	assert(lib_tbl.cells.contains("gf180mcu_fd_sc_mcu7t5v0__nand2_1"));
+	assert(std::abs(lib_tbl.nand2_area_um2 - 22.0) < 1e-6);
+	assert(lib_tbl.cells.at("gf180mcu_fd_sc_mcu7t5v0__dffq_1").is_ff);
+
+	const std::string asic_ys = verilog::fpga_project_settings::build_yosys_fpga_synth_script({
+	    .target = "gf180mcu",
+	    .top_module = "core",
+	    .quoted_out_json = "\"out.json\"",
+	    .quoted_liberty_file = "\"lib.lib\"",
+	    .clock_period_ps = 10000.0,
+	});
+	assert(asic_ys.find("dfflibmap -liberty \"lib.lib\"") != std::string::npos);
+	assert(asic_ys.find("abc -liberty \"lib.lib\" -D 10000") != std::string::npos);
+
+	nlohmann::json asic_netlist = {
+	    {"modules", {
+	        {"core", {
+	            {"cells", {
+	                {"u_alu.c0", {{"type", "gf180mcu_fd_sc_mcu7t5v0__nand2_1"}}},
+	                {"u_alu.c1", {{"type", "gf180mcu_fd_sc_mcu7t5v0__nand2_1"}}},
+	                {"u_alu.ff0", {{"type", "gf180mcu_fd_sc_mcu7t5v0__dffq_1"}}},
+	            }}
+	        }}
+	    }}
+	};
+	verilog::area_analysis_report ar;
+	ar.target = "gf180mcu";
+	std::string aerr;
+	assert(verilog::verilog_area_analyzer::analyze_mapped_netlist(asic_netlist, "core", tmp_dir.string(), ar, aerr, resolved_lib));
+	assert(ar.is_asic);
+	assert(std::abs(ar.totals.area_um2 - 132.0) < 1e-6);
+	assert(ar.totals.stdcells == 3 && ar.totals.ffs == 1);
+	const std::string asic_md = verilog::verilog_area_analyzer::format_summary_markdown(ar);
+	assert(asic_md.find("## ASIC Area Analysis: `core` (gf180mcu") != std::string::npos);
+	assert(asic_md.find("132.0 µm²") != std::string::npos);
+	assert(asic_md.find("wafer.space GF180 (19.7 mm²)") != std::string::npos);
 }
 
 } // namespace

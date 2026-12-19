@@ -38,7 +38,7 @@ nlohmann::json verilog_area_info_validator::get_parameters_schema() const
 			}},
 			{"target", {
 				{"type", "string"},
-				{"description", "Optional FPGA target override ('ecp5', 'ice40', 'xc7', 'artix7', 'gowin', 'generic'). Defaults to turbostar.json target."}
+				{"description", "Optional FPGA or open-ASIC target override ('ecp5', 'ice40', 'xc7', 'artix7', 'gowin', 'generic', 'gf180mcu', 'sky130', 'ihp_sg13g2'). Defaults to turbostar.json target."}
 			}},
 			{"git_ref", {
 				{"type", "string"},

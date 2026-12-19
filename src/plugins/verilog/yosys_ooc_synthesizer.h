@@ -29,10 +29,12 @@ struct yosys_ooc_options {
 	bool use_slang{false};
 	std::string_view yosys_inc_flags;
 	std::span<const std::string> source_files;
-	std::string_view target;          // "ecp5", "ice40", "gowin", "xc7", "artix7", "xilinx"
-	std::string_view top_module;      // Validated top module identifier
-	std::string_view out_json_path;   // Output flat JSON netlist path
-	std::string_view safe_yosys_args; // Already validated extra Yosys synth args
+	std::string_view target;              // "ecp5", "ice40", "gowin", "xc7", "gf180mcu", "sky130", "ihp_sg13g2"
+	std::string_view top_module;          // Validated top module identifier
+	std::string_view out_json_path;       // Output flat JSON netlist path
+	std::string_view safe_yosys_args;     // Already validated extra Yosys synth args
+	std::string_view quoted_liberty_file{}; // Already quoted .lib path (required for ASIC targets)
+	double clock_period_ps{0.0};          // Optional target clock period in ps for ASIC `abc -D`
 	std::map<std::string, std::string> parameters{}; // Optional validated Verilog parameter overrides (-G / chparam)
 	bool no_abc9{false};              // Split around map_luts to use classic abc -lut {4,6}
 	bool run_check{false};            // Run Yosys `check` + `stat` on final linked netlist
