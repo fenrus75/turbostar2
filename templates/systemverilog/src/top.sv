@@ -15,7 +15,7 @@ module top #(
     // 27-bit counter for clock division (~0.75 Hz on upper bits at 100MHz)
     logic [26:0] counter_reg;
 
-    always_ff @(posedge clk or negedge rst_n) begin
+    always_ff @(posedge clk) begin
         if (!rst_n) begin
             counter_reg <= 27'd0;
         end else begin
