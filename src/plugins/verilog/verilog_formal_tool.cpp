@@ -2875,8 +2875,22 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 	}
 
 	// 7. Format Markdown reports (compact inline + full report persisted to system://verilog/formal.md)
+	size_t pragma_depth_count = 0;
+	for (const auto &mo : outcomes) {
+		if (mo.depth_from_pragma) ++pragma_depth_count;
+	}
+	std::string depth_hdr;
+	if (!outcomes.empty() && pragma_depth_count == outcomes.size()) {
+		depth_hdr = (outcomes.size() == 1)
+		                ? std::format("depth={} (pragma)", outcomes.front().effective_depth)
+		                : std::format("depth=pragma, default {}", args_.depth);
+	} else if (pragma_depth_count > 0) {
+		depth_hdr = std::format("default depth={}", args_.depth);
+	} else {
+		depth_hdr = std::format("depth={}", args_.depth);
+	}
 	std::ostringstream header;
-	header << std::format("## Formal Verification Report (SymbiYosys `smtbmc {}`, depth={})\n\n", solver, args_.depth);
+	header << std::format("## Formal Verification Report (SymbiYosys `smtbmc {}`, {})\n\n", solver, depth_hdr);
 	header << std::format("*Config: auto-generated `.sby` (`{}`)*", use_slang ? "read_slang" : "read -sv -formal");
 	if (!args_.parameters.empty()) {
 		header << " — *Parameters: ";

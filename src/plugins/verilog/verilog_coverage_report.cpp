@@ -737,12 +737,32 @@ std::string verilog_coverage_report::format_summary_markdown(
 
 	if (!formal_covers.empty()) {
 		size_t hit_cnt = 0;
+		std::vector<const formal_coverpoint *> unhit_list;
 		for (const auto &fc : formal_covers) {
-			if (fc.hits > 0) ++hit_cnt;
+			if (fc.hits > 0) {
+				++hit_cnt;
+			} else {
+				unhit_list.push_back(&fc);
+			}
 		}
 		size_t missed_cnt = formal_covers.size() - hit_cnt;
 		out << std::format("\n- **Formal Coverpoints (`formal/`)**: {}/{} hit ({} unhit)\n",
 		                   hit_cnt, formal_covers.size(), missed_cnt);
+		if (!unhit_list.empty()) {
+			const size_t show_n = std::min<size_t>(unhit_list.size(), 5);
+			for (size_t i = 0; i < show_n; ++i) {
+				const auto *u = unhit_list[i];
+				if (!u->snippet.empty()) {
+					out << std::format("  - Unhit: `{}:{}` — `{}`\n", u->rel_file, u->line, u->snippet);
+				} else {
+					out << std::format("  - Unhit: `{}:{}` (`{}`)\n", u->rel_file, u->line, u->module_name);
+				}
+			}
+			if (unhit_list.size() > show_n) {
+				out << std::format("  - *(+{} more unhit — see `system://verilog/coverage.md`)*\n",
+				                   unhit_list.size() - show_n);
+			}
+		}
 	}
 
 	if (!covergroups.empty()) {

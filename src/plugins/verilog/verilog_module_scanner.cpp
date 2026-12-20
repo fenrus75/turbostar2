@@ -424,7 +424,7 @@ std::vector<std::string> verilog_module_scanner::stage_readmem_files(std::span<c
 		const char *end = clean_content.data() + clean_content.size();
 
 		while (start < end) {
-			auto match = ctre::search<R"re(\$readmem[hb]\s*\(\s*"([^"]+)")re">(start, end);
+			auto match = ctre::search<R"re(\$(?:readmem[hb]|fopen)\s*\(\s*"([^"]+)")re">(start, end);
 			if (!match) {
 				break;
 			}

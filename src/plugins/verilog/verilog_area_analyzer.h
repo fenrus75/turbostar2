@@ -52,6 +52,7 @@ struct instance_area_stats {
 	// Optional deltas vs. previous cached run
 	std::optional<int64_t> delta_luts;
 	std::optional<int64_t> delta_ffs;
+	std::optional<int64_t> delta_muxes;
 	std::optional<double> delta_area_um2;
 	bool is_new{false};
 

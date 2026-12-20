@@ -6,6 +6,7 @@
 #include "plugins/verilog/fpga_project_settings.h"
 #include "plugins/verilog/netlist_graph_analyzer.h"
 #include "plugins/verilog/nextpnr_timing_analyzer.h"
+#include "plugins/verilog/vcd_parser.h"
 #include "plugins/verilog/vcd_parser_cache.h"
 #include "plugins/verilog/vcd_search_validator.h"
 #include "plugins/verilog/vcd_signal_labels_validator.h"
@@ -70,6 +71,7 @@ void test_readmem_sandbox_blocks_ancestor_and_symlink_escape(const fs::path &san
 	const fs::path sibling_secret = sandbox_base / "sibling_repo" / "secret.hex";
 	const fs::path project_root = sandbox_base / "project";
 	const fs::path good_init = project_root / "data" / "init.hex";
+	const fs::path good_vec = project_root / "tb" / "vectors" / "vec.txt";
 	const fs::path evil_symlink = project_root / "data" / "evil_link.hex";
 	const fs::path rom_sv = project_root / "src" / "rom.sv";
 	const fs::path work_dir = project_root / "work";
@@ -77,6 +79,7 @@ void test_readmem_sandbox_blocks_ancestor_and_symlink_escape(const fs::path &san
 	write_text_file(outside_secret, "DEADBEEF\n");
 	write_text_file(sibling_secret, "CAFEBABE\n");
 	write_text_file(good_init, "01234567\n");
+	write_text_file(good_vec, "1.0 2.0 3.0\n");
 
 	std::error_code ec;
 	fs::create_directories(work_dir, ec);
@@ -89,25 +92,28 @@ void test_readmem_sandbox_blocks_ancestor_and_symlink_escape(const fs::path &san
 		"  logic [31:0] m1 [0:3];\n"
 		"  logic [31:0] m2 [0:3];\n"
 		"  logic [31:0] m3 [0:3];\n"
+		"  int fd;\n"
 		"  initial begin\n"
 		"    $readmemh(\"data/init.hex\", m0);\n"
 		"    $readmemh(\"secret_outside.hex\", m1);\n"
 		"    $readmemh(\"sibling_repo/secret.hex\", m2);\n"
 		"    $readmemh(\"data/evil_link.hex\", m3);\n"
+		"    fd = $fopen(\"tb/vectors/vec.txt\", \"r\");\n"
 		"  end\n"
 		"endmodule\n");
 
 	std::vector<std::string> sources{rom_sv.string()};
 	auto staged = verilog::verilog_module_scanner::stage_readmem_files(sources, work_dir, project_root);
 
-	// Legitimate in-project file must be staged
+	// Legitimate in-project $readmemh and $fopen files must be staged
 	assert(fs::exists(work_dir / "data" / "init.hex"));
+	assert(fs::exists(work_dir / "tb" / "vectors" / "vec.txt"));
 
 	// Files outside project_root MUST NOT be staged via ancestor walk or symlink escape
 	assert(!fs::exists(work_dir / "secret_outside.hex"));
 	assert(!fs::exists(work_dir / "sibling_repo" / "secret.hex"));
 	assert(!fs::exists(work_dir / "data" / "evil_link.hex"));
-	assert(staged.size() == 1 && staged[0] == "data/init.hex");
+	assert(staged.size() == 2);
 }
 
 void test_fpga_settings_and_compile_reject_injection(const fs::path &sandbox_base)
@@ -2250,6 +2256,36 @@ void test_asic_tool_and_pdk_detection(const fs::path &tmp_dir)
 	assert(smd.find("ASIC Pre-PnR Static Timing Analysis (OpenSTA)") != std::string::npos);
 	assert(smd.find("321.54 MHz") != std::string::npos);
 	assert(smd.find("oai21_1") != std::string::npos);
+
+	// Verify VCD auto-clock detection rejects irregular data toggles on combinational TBs
+	// while still detecting genuinely periodic non-*clk* clocks.
+	{
+		const fs::path comb_vcd = tmp_dir / "comb_noclock.vcd";
+		const fs::path osc_vcd = tmp_dir / "osc_periodic.vcd";
+		write_text_file(comb_vcd,
+		                "$timescale 1ns $end\n"
+		                "$scope module tb $end\n"
+		                "$var wire 1 ! b_sign $end\n"
+		                "$upscope $end\n"
+		                "$enddefinitions $end\n"
+		                "#0\n0!\n#3\n1!\n#7\n0!\n#19\n1!\n#22\n0!\n#50\n1!\n#51\n0!\n#99\n1!\n#105\n0!\n");
+		verilog::vcd_parser p_comb;
+		std::string verr;
+		assert(p_comb.parse_all(comb_vcd.string(), verr));
+		assert(!p_comb.detect_clock().has_value());
+
+		write_text_file(osc_vcd,
+		                "$timescale 1ns $end\n"
+		                "$scope module tb $end\n"
+		                "$var wire 1 ! osc $end\n"
+		                "$upscope $end\n"
+		                "$enddefinitions $end\n"
+		                "#0\n0!\n#5\n1!\n#10\n0!\n#15\n1!\n#20\n0!\n#25\n1!\n#30\n0!\n#35\n1!\n#40\n0!\n");
+		verilog::vcd_parser p_osc;
+		assert(p_osc.parse_all(osc_vcd.string(), verr));
+		auto osc_clk = p_osc.detect_clock();
+		assert(osc_clk.has_value() && osc_clk->signal_name == "tb.osc" && osc_clk->period == 10);
+	}
 }
 
 } // namespace

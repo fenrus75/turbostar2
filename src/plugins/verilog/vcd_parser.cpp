@@ -686,17 +686,50 @@ std::optional<vcd_clock_info> vcd_parser::detect_clock() const
 		return analyze_clock(best_clock);
 	}
 
-	// Fallback to 1-bit signal with highest transition count
+	// Fallback to 1-bit signal with highest transition count ONLY if it is genuinely periodic
+	// (prevents combinational/clockless testbenches from picking a random toggling data bit as "clock").
+	auto is_periodic_clock = [](const std::vector<vcd_transition> &transitions) -> bool {
+		std::string last_val;
+		std::vector<uint64_t> posedges;
+		for (const auto &[time, val] : transitions) {
+			if (val == "1" && last_val == "0") {
+				posedges.push_back(time);
+			}
+			last_val = val;
+		}
+		if (posedges.size() < 4) {
+			return false;
+		}
+		std::vector<uint64_t> deltas;
+		deltas.reserve(posedges.size() - 1);
+		for (size_t i = 1; i < posedges.size(); ++i) {
+			deltas.push_back(posedges[i] - posedges[i - 1]);
+		}
+		std::vector<uint64_t> sorted_deltas = deltas;
+		std::nth_element(sorted_deltas.begin(), sorted_deltas.begin() + sorted_deltas.size() / 2, sorted_deltas.end());
+		const uint64_t median = sorted_deltas[sorted_deltas.size() / 2];
+		if (median == 0) {
+			return false;
+		}
+		size_t matching = 0;
+		for (uint64_t d : deltas) {
+			if (d == median) {
+				++matching;
+			}
+		}
+		return matching * 10 >= deltas.size() * 9; // >= 90% uniform period
+	};
+
 	for (const auto &sig : signals_) {
 		if (sig.bit_width != 1) continue;
 		auto it = id_transitions_.find(sig.id_code);
-		if (it != id_transitions_.end() && it->second.size() > max_toggles) {
+		if (it != id_transitions_.end() && it->second.size() > max_toggles && is_periodic_clock(it->second)) {
 			max_toggles = it->second.size();
 			best_clock = sig.full_name;
 		}
 	}
 
-	if (!best_clock.empty() && max_toggles >= 2) {
+	if (!best_clock.empty() && max_toggles >= 8) {
 		return analyze_clock(best_clock);
 	}
 

@@ -1165,6 +1165,10 @@ bool verilog_area_analyzer::apply_snapshot_file(std::string_view snapshot_path,
 				io_report.totals.delta_ffs =
 				    static_cast<int64_t>(io_report.totals.ffs) - static_cast<int64_t>(pt["ffs"].get<size_t>());
 			}
+			if (pt.contains("muxes") && pt["muxes"].is_number_unsigned()) {
+				io_report.totals.delta_muxes =
+				    static_cast<int64_t>(io_report.totals.muxes) - static_cast<int64_t>(pt["muxes"].get<size_t>());
+			}
 			if (pt.contains("area_um2") && pt["area_um2"].is_number()) {
 				io_report.totals.delta_area_um2 = io_report.totals.area_um2 - pt["area_um2"].get<double>();
 			}
@@ -1389,8 +1393,11 @@ std::string render_report_markdown(const area_analysis_report &report,
 
 		md << std::format(" | **LUT/FF**: `{:.1f}` | **Control Sets**: `{}`\n", t.lut_ff_ratio(), t.control_sets);
 
-		md << std::format("- **Carry**: `{}` | **Mux (PFUMX/L6MUX)**: `{}` | **BRAM**: `{}`",
-		                  t.carries, t.muxes, t.brams);
+		md << std::format("- **Carry**: `{}` | **Mux (PFUMX/L6MUX)**: `{}`", t.carries, t.muxes);
+		if (t.delta_muxes.has_value() && (t.muxes > 0 || *t.delta_muxes != 0)) {
+			md << std::format(" [Δ `{}`]", format_delta_cell(t.delta_muxes, false));
+		}
+		md << std::format(" | **BRAM**: `{}`", t.brams);
 		if (cap.brams > 0) md << std::format(" / {} ({})", cap.brams, format_pct(t.brams, cap.brams));
 		if (t.lutrams > 0) md << std::format(" | **LUTRAM**: `{}`", t.lutrams);
 		md << std::format(" | **DSP**: `{}`", t.dsps);

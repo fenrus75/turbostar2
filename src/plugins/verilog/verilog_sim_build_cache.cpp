@@ -555,10 +555,15 @@ sim_compile_result verilog_sim_build_cache::compile_or_join(const sim_compile_re
 		                         fs_utils::escape_shell_arg(ccache_dir.string()));
 	}
 
+	const std::string resolved_verilator = fs_utils::find_executable("verilator");
+	const std::string verilator_cmd = resolved_verilator.empty() ? std::string("verilator")
+	                                                             : fs_utils::escape_shell_arg(resolved_verilator);
+
 	std::string compile_cmd = std::format(
-		"cd {} && {} verilator --binary --assert --build-jobs {} --timing --trace --timescale 1ns/1ps -Wno-TIMESCALEMOD{} --Mdir {} --top-module {}",
+		"cd {} && {} {} --binary --assert --build-jobs {} --timing --trace --timescale 1ns/1ps -Wno-TIMESCALEMOD{} --Mdir {} --top-module {}",
 		fs_utils::escape_shell_arg(req.project_root),
 		ccache_env,
+		verilator_cmd,
 		std::max<size_t>(1, req.build_jobs),
 		req.enable_coverage ? " --coverage-line --coverage-toggle --coverage-user" : "",
 		fs_utils::escape_shell_arg(req.mdir.string()),
