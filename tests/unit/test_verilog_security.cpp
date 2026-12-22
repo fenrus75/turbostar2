@@ -2286,6 +2286,91 @@ void test_asic_tool_and_pdk_detection(const fs::path &tmp_dir)
 		auto osc_clk = p_osc.detect_clock();
 		assert(osc_clk.has_value() && osc_clk->signal_name == "tb.osc" && osc_clk->period == 10);
 	}
+
+	// Verify Missed RAM Inference smell ignores unrelated scalar registers sharing a single
+	// always_ff block, while still flagging real indexed FF arrays (e.g. regs_q[0..7]).
+	{
+		const fs::path fadd_sv = tmp_dir / "src" / "x87_fadd.sv";
+		const fs::path stack_sv = tmp_dir / "src" / "x87_stack.sv";
+		write_text_file(fadd_sv, "module x87_fadd;\n  always_ff @(posedge clk) begin\n  end\nendmodule\n");
+		write_text_file(stack_sv, "module x87_stack;\n  logic [63:0] regs_q [0:7];\nendmodule\n");
+
+		nlohmann::json fadd_cells = nlohmann::json::object();
+		nlohmann::json fadd_nets = nlohmann::json::object();
+		const std::vector<std::pair<std::string, size_t>> scalars = {
+		    {"op_a_q", 80}, {"op_b_q", 80}, {"sum_q", 64}, {"res_q", 80},
+		    {"exp_q", 16},  {"man_q", 64},  {"rnd_q", 12}, {"guard_q", 16},
+		};
+		int bit_id = 2;
+		for (size_t i = 0; i < scalars.size(); ++i) {
+			nlohmann::json bits = nlohmann::json::array();
+			for (size_t b = 0; b < scalars[i].second; ++b) bits.push_back(bit_id++);
+			fadd_nets[scalars[i].first] = {{"bits", bits}};
+			fadd_cells[std::format("$procdff${}", i)] = {
+			    {"type", "$sdff"},
+			    {"parameters", {{"WIDTH", std::format("{:032b}", scalars[i].second)}}},
+			    {"attributes", {{"src", std::format("{}:2.3", fadd_sv.string())}}},
+			    {"connections", {{"Q", bits}}},
+			};
+		}
+
+		nlohmann::json stack_cells = nlohmann::json::object();
+		nlohmann::json stack_nets = nlohmann::json::object();
+		for (size_t i = 0; i < 8; ++i) {
+			nlohmann::json bits = nlohmann::json::array();
+			for (size_t b = 0; b < 64; ++b) bits.push_back(bit_id++);
+			stack_nets[std::format("regs_q[{}]", i)] = {{"bits", bits}};
+			stack_cells[std::format("$procdff$s{}", i)] = {
+			    {"type", "$sdff"},
+			    {"parameters", {{"WIDTH", std::format("{:032b}", 64)}}},
+			    {"attributes", {{"src", std::format("{}:2.3", stack_sv.string())}}},
+			    {"connections", {{"Q", bits}}},
+			};
+		}
+
+		nlohmann::json pre_abc = {
+		    {"modules", {
+		        {"x87_fadd$x87_core.u_fadd", {{"cells", fadd_cells}, {"netnames", fadd_nets}}},
+		        {"x87_stack$x87_core.u_stack", {{"cells", stack_cells}, {"netnames", stack_nets}}},
+		    }}
+		};
+		verilog::area_analysis_report ram_rep;
+		ram_rep.module_name = "x87_core";
+		verilog::verilog_area_analyzer::analyze_pre_abc_smells(pre_abc, "x87_core", tmp_dir.string(), ram_rep);
+
+		// Must NOT flag u_fadd's heterogeneous scalar always_ff block, MUST flag u_stack.regs_q!
+		bool saw_fadd = false;
+		bool saw_stack_regs = false;
+		for (const auto &rs : ram_rep.ram_smells) {
+			if (rs.instance == "u_fadd") saw_fadd = true;
+			if (rs.instance == "u_stack" && rs.depth == 8 && rs.width == 64 && rs.total_bits == 512) {
+				saw_stack_regs = true;
+			}
+		}
+		assert(!saw_fadd);
+		assert(saw_stack_regs);
+	}
+
+	// Verify collect_sby_staged_files keeps symlink destination paths lexically relative (no `/../`)
+	{
+		const fs::path base = tmp_dir / "sby_staged_symlinks";
+		std::error_code ec;
+		fs::remove_all(base, ec);
+		const fs::path hex_file = base / "repo" / "src" / "x87_cordic_atan.hex";
+		const fs::path stage_dir = base / "cache" / "sby_formal" / "mod_x87_cordic";
+		write_text_file(hex_file, "12345678\n");
+		fs::create_directories(stage_dir / "src", ec);
+		const fs::path sby_file = stage_dir / "x87_cordic.sby";
+		write_text_file(sby_file, "[options]\nmode bmc\n");
+		fs::create_symlink(hex_file, stage_dir / "src" / "x87_cordic_atan.hex", ec);
+		assert(!ec);
+
+		auto entries = tools::verilog_formal_tool::collect_sby_staged_files(stage_dir, sby_file);
+		assert(entries.size() == 1);
+		assert(entries[0].first == "src/x87_cordic_atan.hex");
+		assert(entries[0].first.find("..") == std::string::npos);
+		assert(entries[0].second == fs::weakly_canonical(hex_file).string());
+	}
 }
 
 } // namespace

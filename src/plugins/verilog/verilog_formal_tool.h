@@ -133,6 +133,12 @@ class verilog_formal_tool : public agentlib::llm_tool_action
 	                                                         std::string_view module_name,
 	                                                         std::span<const std::string> tasks);
 
+	// Collect staged $readmem/$fopen data files under `stage_dir` as (sby_dest_rel, canonical_src)
+	// pairs without dereferencing symlinks into `/../` relative paths (which SymbiYosys rejects).
+	static std::vector<std::pair<std::string, std::string>> collect_sby_staged_files(
+	    const std::filesystem::path &stage_dir,
+	    const std::filesystem::path &exclude_file = {});
+
       private:
 	std::string execute_with_handle(agentlib::tool_context &ctx,
 	                                agentlib::background_task_handle &handle,

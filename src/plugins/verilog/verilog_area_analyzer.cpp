@@ -794,7 +794,47 @@ void verilog_area_analyzer::analyze_pre_abc_smells(const nlohmann::json &pre_abc
 			}
 		}
 
-		// Group wide FF banks by base register array name to detect uninferred RAMs
+		// Build bit_id -> user net name map so flattened FF array detection distinguishes true
+		// indexed arrays (e.g. `regs_q[0..7]`) from unrelated scalar registers in one `always_ff`.
+		std::unordered_map<int, std::string> bit_to_net_name;
+		if (mobj.contains("netnames") && mobj["netnames"].is_object()) {
+			const auto &nets = mobj["netnames"];
+			for (auto nit = nets.begin(); nit != nets.end(); ++nit) {
+				const auto &nname = nit.key();
+				const auto &nobj = nit.value();
+				if (!nobj.is_object() || !nobj.contains("bits") || !nobj["bits"].is_array()) continue;
+				if (nobj.value("hide_name", 0) != 0) continue;
+				if (nname.empty() || nname.front() == '$' || nname.find("$auto$") != std::string::npos) continue;
+				std::string clean_n = nname;
+				if (clean_n.starts_with("\\")) clean_n.erase(clean_n.begin());
+				for (const auto &b : nobj["bits"]) {
+					if (b.is_number_integer()) {
+						bit_to_net_name.try_emplace(b.get<int>(), clean_n);
+					}
+				}
+			}
+		}
+
+		// Extract base array name when a signal is explicitly indexed (`regs_q[0]`, `mem(3)`),
+		// returning empty string for ordinary scalar registers (`op_a_q`, `sum_q`).
+		auto extract_indexed_array_base = [](std::string_view net_name) -> std::string {
+			if (net_name.size() < 4) return {};
+			const char close_ch = net_name.back();
+			if (close_ch != ']' && close_ch != ')') return {};
+			const char open_ch = (close_ch == ']') ? '[' : '(';
+			const size_t open_pos = net_name.rfind(open_ch);
+			if (open_pos == std::string_view::npos || open_pos == 0 || open_pos + 1 >= net_name.size() - 1) {
+				return {};
+			}
+			for (size_t i = open_pos + 1; i + 1 < net_name.size(); ++i) {
+				if (!std::isdigit(static_cast<unsigned char>(net_name[i]))) {
+					return {};
+				}
+			}
+			return std::string(net_name.substr(0, open_pos));
+		};
+
+		// Group wide FF banks by indexed array name + uniform width to detect uninferred RAMs
 		struct ff_array_accum {
 			std::string instance;
 			std::string name;
@@ -952,12 +992,39 @@ void verilog_area_analyzer::analyze_pre_abc_smells(const nlohmann::json &pre_abc
 					    .snippet = loader.get_line(src_file, src_line),
 					});
 				} else if (width >= 8 && !src_file.empty() && src_line > 0) {
-					// Group per-element array FFs originating from the same RTL line (e.g. for-loop reset of regfile)
-					std::string key = std::format("{}|{}:{}", inst, src_file, src_line);
+					// Look up the FF's Q output net name to distinguish real indexed FF arrays
+					// (`regs_q[0..7]`) from unrelated scalar registers sharing one `always_ff` block.
+					std::string q_net;
+					if (cobj.contains("connections") && cobj["connections"].is_object() &&
+					    cobj["connections"].contains("Q") && cobj["connections"]["Q"].is_array() &&
+					    !cobj["connections"]["Q"].empty() && cobj["connections"]["Q"][0].is_number_integer()) {
+						if (auto qit = bit_to_net_name.find(cobj["connections"]["Q"][0].get<int>());
+						    qit != bit_to_net_name.end()) {
+							q_net = qit->second;
+						}
+					}
+					std::string arr_base = extract_indexed_array_base(q_net);
+					if (!q_net.empty() && arr_base.empty()) {
+						// Named scalar register (e.g. `op_a_q`, `sum_q`) — not an unpacked array.
+						continue;
+					}
+					if (arr_base.empty()) {
+						// Anonymous fallback: avoid lumping heterogeneous scalar regs on an `always_ff` header line.
+						const std::string snip = loader.get_line(src_file, src_line);
+						if (snip.starts_with("always_ff") || snip.starts_with("always @") || snip.starts_with("always@")) {
+							continue;
+						}
+					}
+					// Group by (instance, array_base or file:line, uniform element width)
+					std::string key = !arr_base.empty()
+					                      ? std::format("{}|arr:{}|w:{}", inst, arr_base, width)
+					                      : std::format("{}|{}:{}|w:{}", inst, src_file, src_line, width);
 					auto &acc = ff_arrays[key];
 					if (acc.instance.empty()) {
 						acc.instance = inst;
-						acc.name = std::format("FF bank @ {}:{}", fs::path(src_file).filename().string(), src_line);
+						acc.name = !arr_base.empty()
+						               ? arr_base
+						               : std::format("FF bank @ {}:{}", fs::path(src_file).filename().string(), src_line);
 						acc.width_per_elem = width;
 						acc.file = src_file;
 						acc.line = src_line;

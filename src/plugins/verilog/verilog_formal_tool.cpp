@@ -1520,6 +1520,52 @@ verilog_formal_tool::scoped_formal_task_lock verilog_formal_tool::acquire_formal
 	return guard;
 }
 
+std::vector<std::pair<std::string, std::string>> verilog_formal_tool::collect_sby_staged_files(
+    const fs::path &stage_dir,
+    const fs::path &exclude_file)
+{
+	std::vector<std::pair<std::string, std::string>> out;
+	std::error_code ec;
+	if (!fs::exists(stage_dir, ec) || !fs::is_directory(stage_dir, ec)) {
+		return out;
+	}
+	for (const auto &entry : fs::recursive_directory_iterator(stage_dir, ec)) {
+		if (ec) {
+			ec.clear();
+			continue;
+		}
+		if (!entry.is_regular_file(ec) || ec) {
+			ec.clear();
+			continue;
+		}
+		if (!exclude_file.empty() && entry.path() == exclude_file) {
+			continue;
+		}
+		// Use lexically_relative so staged symlinks keep their relative path inside `stage_dir`
+		// (e.g. `src/x87_cordic_atan.hex`) instead of dereferencing to `../../../../...`.
+		fs::path rel_data = entry.path().lexically_relative(stage_dir);
+		if (rel_data.empty() || rel_data.is_absolute()) {
+			continue;
+		}
+		bool has_parent = false;
+		for (const auto &comp : rel_data) {
+			if (comp == "..") {
+				has_parent = true;
+				break;
+			}
+		}
+		if (has_parent) {
+			continue;
+		}
+		fs::path src_canon = fs::weakly_canonical(entry.path(), ec);
+		std::string src_str = (!ec && !src_canon.empty()) ? src_canon.string() : entry.path().string();
+		ec.clear();
+		out.emplace_back(rel_data.generic_string(), std::move(src_str));
+	}
+	std::sort(out.begin(), out.end());
+	return out;
+}
+
 bool verilog_formal_tool::validate_runtime(const agentlib::tool_context &/*ctx*/, std::string &/*out_error*/) const
 {
 	return true;
@@ -1956,14 +2002,8 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 				for (const auto &[sname, src_path] : staged_files) {
 					sf << std::format("{} {}\n", sname, src_path);
 				}
-				for (const auto &entry : fs::recursive_directory_iterator(readmem_dir, lec)) {
-					if (entry.is_regular_file(lec)) {
-						fs::path rrel = fs::relative(entry.path(), readmem_dir, lec);
-						if (!lec && !rrel.empty()) {
-							sf << std::format("{} {}\n", rrel.generic_string(), entry.path().string());
-						}
-					}
-					lec.clear();
+				for (const auto &[dest_rel, src_abs] : collect_sby_staged_files(readmem_dir)) {
+					sf << std::format("{} {}\n", dest_rel, src_abs);
 				}
 			}
 
@@ -2608,15 +2648,9 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 				sf << fs::weakly_canonical(src, lec).string() << "\n";
 				lec.clear();
 			}
-			// Include staged $readmem data files (relative to mod_work) so SBY copies them into <task>/src/
-			for (const auto &entry : fs::recursive_directory_iterator(mod_work, lec)) {
-				if (entry.is_regular_file(lec) && entry.path() != sby_file) {
-					fs::path rel_data = fs::relative(entry.path(), mod_work, lec);
-					if (!lec && !rel_data.empty()) {
-						sf << std::format("{} {}\n", rel_data.generic_string(), entry.path().string());
-					}
-					lec.clear();
-				}
+			// Include staged $readmem data files (lexically relative to mod_work) so SBY copies them into <task>/src/
+			for (const auto &[dest_rel, src_abs] : collect_sby_staged_files(mod_work, sby_file)) {
+				sf << std::format("{} {}\n", dest_rel, src_abs);
 			}
 		}
 
