@@ -67,6 +67,11 @@ struct sby_module_outcome {
 	std::optional<int> pragma_depth;
 	std::vector<sby_task_outcome> tasks;
 	std::string raw_error;
+	std::string sby_script_text;
+	std::string full_sby_log;
+	std::string loop_diag_md;
+	std::string prep_summary;
+	std::string preserved_workdir_uri;
 	double elapsed_sec{0.0};
 	bool timed_out{false};
 };
@@ -1566,6 +1571,297 @@ std::vector<std::pair<std::string, std::string>> verilog_formal_tool::collect_sb
 	return out;
 }
 
+std::pair<std::string, std::string> verilog_formal_tool::parse_smt2_logic_loop_target(std::string_view sby_output)
+{
+	if (auto m = ctre::search<R"(Found logic loop in module ([^\s!]+)!\s*See cell ([^\s\r\n]+))">(sby_output)) {
+		std::string mod = m.get<1>().to_string();
+		std::string cell = m.get<2>().to_string();
+		while (!cell.empty() && (cell.back() == '.' || cell.back() == ',' || cell.back() == ';')) {
+			cell.pop_back();
+		}
+		if (!mod.empty() && !cell.empty()) {
+			return {std::move(mod), std::move(cell)};
+		}
+	}
+	return {};
+}
+
+namespace
+{
+
+std::string_view extract_diag_section(std::string_view text, std::string_view marker, std::string_view next_marker)
+{
+	const size_t start = text.find(marker);
+	if (start == std::string_view::npos) {
+		return {};
+	}
+	size_t body = start + marker.size();
+	if (body < text.size() && text[body] == '\r') ++body;
+	if (body < text.size() && text[body] == '\n') ++body;
+	if (next_marker.empty()) {
+		return text.substr(body);
+	}
+	const size_t end = text.find(next_marker, body);
+	return (end == std::string_view::npos) ? text.substr(body) : text.substr(body, end - body);
+}
+
+std::string clean_yosys_id_comment(std::string_view line)
+{
+	// Yosys 0.71+ emits `connect \A $priv@123  # \A \u_stack.wr_phys_idx` — prefer the readable RHS after `#`.
+	if (size_t hash = line.find("  # "); hash != std::string_view::npos) {
+		return trim_line_snippet(line.substr(hash + 4));
+	}
+	return trim_line_snippet(line);
+}
+
+std::string summarize_prep_stat_section(std::string_view stat_text)
+{
+	size_t dffs = 0;
+	size_t mems = 0;
+	size_t muxes = 0;
+	size_t checks = 0;
+	size_t anyconsts = 0;
+	size_t total_cells = 0;
+
+	size_t pos = 0;
+	while (pos < stat_text.size()) {
+		size_t nl = stat_text.find('\n', pos);
+		std::string_view line = (nl == std::string_view::npos) ? stat_text.substr(pos) : stat_text.substr(pos, nl - pos);
+		pos = (nl == std::string_view::npos) ? stat_text.size() : (nl + 1);
+		if (auto cm = ctre::search<R"(^\s*(\d+)\s+cells\b)">(line)) {
+			try { total_cells = std::stoull(cm.get<1>().to_string()); } catch (...) {}
+			continue;
+		}
+		if (auto tm = ctre::search<R"(^\s*(\d+)\s+(\$[A-Za-z0-9_]+))">(line)) {
+			size_t cnt = 0;
+			try { cnt = std::stoull(tm.get<1>().to_string()); } catch (...) {}
+			std::string_view ctype = tm.get<2>().to_view();
+			if (ctype == "$dff" || ctype == "$sdff" || ctype == "$adff" || ctype == "$dffe" ||
+			    ctype == "$sdffe" || ctype == "$adffe" || ctype == "$dffsr" || ctype == "$dffsre" ||
+			    ctype == "$ff") {
+				dffs += cnt;
+			} else if (ctype == "$mem_v2" || ctype == "$mem") {
+				mems += cnt;
+			} else if (ctype == "$mux" || ctype == "$pmux" || ctype == "$bmux" || ctype == "$demux") {
+				muxes += cnt;
+			} else if (ctype == "$check" || ctype == "$assert" || ctype == "$cover" || ctype == "$assume") {
+				checks += cnt;
+			} else if (ctype == "$anyconst" || ctype == "$anyseq") {
+				anyconsts += cnt;
+			}
+		}
+	}
+	if (total_cells == 0 && dffs == 0 && mems == 0 && muxes == 0 && checks == 0 && anyconsts == 0) {
+		return {};
+	}
+	std::string out = std::format("total={} cells (`$dff*`={}, `$mem_v2`={}, `$mux*`={}, `$check`={}",
+	                              total_cells, dffs, mems, muxes, checks);
+	if (anyconsts > 0) {
+		out += std::format(", `$anyconst/$anyseq`={}", anyconsts);
+	}
+	out += ")";
+	return out;
+}
+
+} // namespace
+
+std::string verilog_formal_tool::format_smt2_loop_diagnostics(std::string_view module_name,
+                                                              std::string_view cell_name,
+                                                              std::string_view yosys_diag_output,
+                                                              std::string_view project_root)
+{
+	const std::string_view cell_sec = extract_diag_section(yosys_diag_output, "=== CELL_DUMP ===", "=== MEM_V2_DUMP ===");
+	const std::string_view mem_sec = extract_diag_section(yosys_diag_output, "=== MEM_V2_DUMP ===", "=== PREP_STAT ===");
+	const std::string_view stat_sec = extract_diag_section(yosys_diag_output, "=== PREP_STAT ===", "=== TRUE_SCC ===");
+	const std::string_view true_scc_sec = extract_diag_section(yosys_diag_output, "=== TRUE_SCC ===", "=== ALL_SCC ===");
+	const std::string_view all_scc_sec = extract_diag_section(yosys_diag_output, "=== ALL_SCC ===", "");
+
+	// Parse target cell type, src, and port connections
+	std::string cell_type;
+	std::string cell_src;
+	std::vector<std::string> cell_conns;
+	{
+		size_t pos = 0;
+		while (pos < cell_sec.size()) {
+			size_t nl = cell_sec.find('\n', pos);
+			std::string_view line = (nl == std::string_view::npos) ? cell_sec.substr(pos) : cell_sec.substr(pos, nl - pos);
+			pos = (nl == std::string_view::npos) ? cell_sec.size() : (nl + 1);
+			if (auto sm = ctre::search<R"re(attribute\s+\\src\s+"([^"]+)")re">(line)) {
+				if (cell_src.empty()) {
+					cell_src = sm.get<1>().to_string();
+					if (!project_root.empty()) {
+						// Trim any trailing `|...` and make path relative when possible
+						if (size_t bar = cell_src.find('|'); bar != std::string::npos) {
+							cell_src = cell_src.substr(0, bar);
+						}
+						if (size_t col = cell_src.rfind(':'); col != std::string::npos) {
+							std::string rel = fs_utils::make_relative_to_project(cell_src.substr(0, col), std::string(project_root));
+							cell_src = rel + cell_src.substr(col);
+						}
+					}
+				}
+			} else if (auto cm = ctre::search<R"(^\s*cell\s+(\S+)\s+(.+)$)">(line)) {
+				cell_type = cm.get<1>().to_string();
+				std::string rest = clean_yosys_id_comment(cm.get<2>().to_view());
+				if (size_t sp = rest.find(' '); cell_type.starts_with("$pub@") && sp != std::string::npos) {
+					cell_type = rest.substr(0, sp);
+				}
+			} else if (line.find("connect ") != std::string_view::npos && cell_conns.size() < 12) {
+				std::string cleaned = clean_yosys_id_comment(line);
+				if (cleaned.starts_with("connect ")) cleaned.erase(0, 8);
+				cell_conns.push_back(std::move(cleaned));
+			}
+		}
+	}
+
+	// Parse true SCC count (`bmuxmap; demuxmap; scc`)
+	int true_scc_count = -1;
+	std::vector<std::string> true_scc_lines;
+	{
+		size_t pos = 0;
+		while (pos < true_scc_sec.size()) {
+			size_t nl = true_scc_sec.find('\n', pos);
+			std::string_view line = (nl == std::string_view::npos) ? true_scc_sec.substr(pos) : true_scc_sec.substr(pos, nl - pos);
+			pos = (nl == std::string_view::npos) ? true_scc_sec.size() : (nl + 1);
+			if (auto m = ctre::search<R"(Found (\d+) SCCs)">(line)) {
+				try { true_scc_count = std::stoi(m.get<1>().to_string()); } catch (...) {}
+			} else if (line.find("Found an SCC") != std::string_view::npos ||
+			           line.find("  cell ") != std::string_view::npos ||
+			           line.find("  wire ") != std::string_view::npos) {
+				if (true_scc_lines.size() < 16) {
+					true_scc_lines.push_back(clean_yosys_id_comment(line));
+				}
+			}
+		}
+	}
+
+	// Parse $mem_v2 cells (MEMID / hdlname, RD_PORTS, WR_PORTS, RD_ADDR, src)
+	struct mem_v2_info {
+		std::string name;
+		std::string src;
+		std::string rd_ports;
+		std::string wr_ports;
+		std::string rd_addr;
+	};
+	std::vector<mem_v2_info> mems;
+	{
+		mem_v2_info cur;
+		bool in_mem = false;
+		size_t pos = 0;
+		while (pos < mem_sec.size()) {
+			size_t nl = mem_sec.find('\n', pos);
+			std::string_view line = (nl == std::string_view::npos) ? mem_sec.substr(pos) : mem_sec.substr(pos, nl - pos);
+			pos = (nl == std::string_view::npos) ? mem_sec.size() : (nl + 1);
+			if (auto sm = ctre::search<R"re(attribute\s+\\src\s+"([^"]+)")re">(line)) {
+				if (!in_mem) cur.src = sm.get<1>().to_string();
+			} else if (auto hm = ctre::search<R"re(attribute\s+\\hdlname\s+"([^"]+)")re">(line)) {
+				if (!in_mem) cur.name = hm.get<1>().to_string();
+			} else if (line.find("cell $mem_v2 ") != std::string_view::npos ||
+			           line.find("# \\$mem_v2") != std::string_view::npos) {
+				in_mem = true;
+			} else if (in_mem) {
+				if (auto mm = ctre::search<R"re(parameter\s+\\MEMID\s+"([^"]+)")re">(line)) {
+					if (cur.name.empty()) cur.name = mm.get<1>().to_string();
+				} else if (auto rp = ctre::search<R"(parameter\s+\\RD_PORTS\s+(\d+))">(line)) {
+					cur.rd_ports = rp.get<1>().to_string();
+				} else if (auto wp = ctre::search<R"(parameter\s+\\WR_PORTS\s+(\d+))">(line)) {
+					cur.wr_ports = wp.get<1>().to_string();
+				} else if (line.find("connect \\RD_ADDR ") != std::string_view::npos) {
+					cur.rd_addr = clean_yosys_id_comment(line);
+					if (cur.rd_addr.starts_with("connect \\RD_ADDR ")) {
+						cur.rd_addr.erase(0, 17);
+					}
+				} else if (trim_line_snippet(line) == "end") {
+					if (!cur.name.empty() || !cur.rd_ports.empty()) {
+						if (cur.name.starts_with("\\")) cur.name.erase(cur.name.begin());
+						mems.push_back(std::move(cur));
+					}
+					cur = mem_v2_info{};
+					in_mem = false;
+				}
+			}
+		}
+	}
+
+	// Parse `scc -all_cell_types` cycle hints (captures $mem_v2 cells participating in the write_smt2 cycle)
+	std::vector<std::string> all_scc_lines;
+	{
+		size_t pos = 0;
+		while (pos < all_scc_sec.size()) {
+			size_t nl = all_scc_sec.find('\n', pos);
+			std::string_view line = (nl == std::string_view::npos) ? all_scc_sec.substr(pos) : all_scc_sec.substr(pos, nl - pos);
+			pos = (nl == std::string_view::npos) ? all_scc_sec.size() : (nl + 1);
+			if (line.find("Found an SCC") != std::string_view::npos ||
+			    line.find("$mem_v2") != std::string_view::npos ||
+			    line.find(cell_name) != std::string_view::npos) {
+				if (all_scc_lines.size() < 10) {
+					all_scc_lines.push_back(clean_yosys_id_comment(line));
+				}
+			}
+		}
+	}
+
+	std::ostringstream md;
+	md << std::format("\n#### Automatic `smt2` Logic-Loop Diagnosis (`{}` / cell `{}`)\n", module_name, cell_name);
+	if (!cell_type.empty() || !cell_src.empty()) {
+		md << std::format("- **Failing Cell (`{}`)**: type `{}`", cell_name, cell_type.empty() ? "unknown" : cell_type);
+		if (!cell_src.empty()) {
+			md << std::format(" at `{}`", cell_src);
+		}
+		md << "\n";
+	}
+	if (!cell_conns.empty()) {
+		md << "- **Connected Signals**: ";
+		for (size_t i = 0; i < cell_conns.size(); ++i) {
+			if (i > 0) md << ", ";
+			md << std::format("`{}`", cell_conns[i]);
+		}
+		md << "\n";
+	}
+	const std::string prep_sum = summarize_prep_stat_section(stat_sec);
+	if (!prep_sum.empty()) {
+		md << std::format("- **`prep` Cell Summary**: {}\n", prep_sum);
+	}
+
+	if (true_scc_count == 0) {
+		md << "- **True Combinational Loop Check (`bmuxmap; demuxmap; scc`)**: **0 SCCs** — *No true combinational loop exists!* "
+		      "This is a **`write_smt2` false loop** (commonly caused by a multi-port `$mem_v2` cell where one async read port "
+		      "feeds another port's address/write/enable signals, since `write_smt2` treats all ports of a `$mem_v2` as a single vertex).\n";
+		if (!mems.empty()) {
+			md << "- **`$mem_v2` Memories in Module**:\n";
+			const size_t show_m = std::min<size_t>(mems.size(), 6);
+			for (size_t i = 0; i < show_m; ++i) {
+				const auto &m = mems[i];
+				md << std::format("  - `{}` (RD_PORTS={}, WR_PORTS={}",
+				                  m.name.empty() ? "$mem_v2" : m.name,
+				                  m.rd_ports.empty() ? "?" : m.rd_ports,
+				                  m.wr_ports.empty() ? "?" : m.wr_ports);
+				if (!m.src.empty()) md << std::format(", src=`{}`", m.src);
+				if (!m.rd_addr.empty()) md << std::format(", `RD_ADDR`=`{}`", m.rd_addr);
+				md << ")\n";
+			}
+		}
+		if (!all_scc_lines.empty()) {
+			md << "- **Dependency Cycle (`scc -all_cell_types`)**: ";
+			for (size_t i = 0; i < all_scc_lines.size(); ++i) {
+				if (i > 0) md << "; ";
+				md << std::format("`{}`", all_scc_lines[i]);
+			}
+			md << "\n";
+		}
+		md << "- **Fix Hint**: Hoist the `$mem_v2` address/write-index expression outside branches that depend on another async read port "
+		      "of the same array, OR prevent `$mem_v2` collection on small register arrays (use a packed array `logic [N-1:0][W-1:0]` "
+		      "or `(* logic_memory *)`).\n";
+	} else if (true_scc_count > 0) {
+		md << std::format("- **True Combinational Loop Check (`bmuxmap; demuxmap; scc`)**: **{} real SCC(s) found**:\n",
+		                  true_scc_count);
+		for (const auto &l : true_scc_lines) {
+			md << std::format("  - `{}`\n", l);
+		}
+	}
+	return md.str();
+}
+
 bool verilog_formal_tool::validate_runtime(const agentlib::tool_context &/*ctx*/, std::string &/*out_error*/) const
 {
 	return true;
@@ -2585,12 +2881,18 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 		fs::create_directories(mod_work, lec);
 		struct scoped_mod_work_cleanup {
 			fs::path dir;
+			bool keep{false};
 			~scoped_mod_work_cleanup()
 			{
-				std::error_code cec;
-				fs::remove_all(dir, cec);
+				if (!keep && !dir.empty()) {
+					std::error_code cec;
+					fs::remove_all(dir, cec);
+				}
 			}
-		} mod_work_cleanup{mod_work};
+		} mod_work_cleanup{mod_work, args_.keep_workdir};
+		if (args_.keep_workdir) {
+			mout.preserved_workdir_uri = std::format("tmp://sby_formal/{}", mod_work.filename().string());
+		}
 
 		// Stage $readmemh/$readmemb data files referenced by transitive RTL
 		verilog::verilog_module_scanner::stage_readmem_files(mod_sources, mod_work, root_path);
@@ -2604,10 +2906,11 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 			lec.clear();
 		}
 
-		// 4. Generate .sby file
+		// 4. Generate .sby file (also retain script text & Yosys prep command for error diagnostics)
 		fs::path sby_file = mod_work / std::format("{}.sby", mod);
+		std::string diag_yosys_read_cmd;
 		{
-			std::ofstream sf(sby_file, std::ios::binary | std::ios::trunc);
+			std::ostringstream sf;
 			sf << "[tasks]\n";
 			for (const auto &t : task_list) {
 				sf << t << "\n";
@@ -2622,8 +2925,15 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 
 			sf << "\n[script]\n";
 			std::string file_args;
+			std::string abs_file_args;
 			for (const auto &src : mod_sources) {
 				file_args += " " + fs::path(src).filename().string();
+				std::string qsrc, qerr;
+				fs::path csrc = fs::weakly_canonical(src, lec);
+				lec.clear();
+				if (verilog::fpga_project_settings::quote_yosys_path(csrc.string(), qsrc, qerr)) {
+					abs_file_args += " " + qsrc;
+				}
 			}
 			const auto inc_dirs = verilog::fpga_project_settings::collect_include_dirs(
 			    project_root, cfg.sv_path, mod_sources);
@@ -2635,10 +2945,14 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 				}
 				sf << "plugin -i slang\n";
 				sf << std::format("read_slang --single-unit{}{} --top {} -DFORMAL{}\n", inc_flags, param_args, mod, file_args);
+				diag_yosys_read_cmd = std::format("read_slang --single-unit{}{} --top {} -DFORMAL{}",
+				                                  inc_flags, param_args, mod, abs_file_args);
 			} else {
 				sf << std::format("read -sv -formal{}{}\n", inc_flags, file_args);
+				diag_yosys_read_cmd = std::format("read -sv -formal{}{}", inc_flags, abs_file_args);
 				for (const auto &[pk, pv] : args_.parameters) {
 					sf << std::format("chparam -set {} {} {}\n", pk, pv, mod);
+					diag_yosys_read_cmd += std::format("; chparam -set {} {} {}", pk, pv, mod);
 				}
 			}
 			sf << std::format("prep -top {}\n", mod);
@@ -2652,6 +2966,9 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 			for (const auto &[dest_rel, src_abs] : collect_sby_staged_files(mod_work, sby_file)) {
 				sf << std::format("{} {}\n", dest_rel, src_abs);
 			}
+			mout.sby_script_text = sf.str();
+			std::ofstream sf_out(sby_file, std::ios::binary | std::ios::trunc);
+			sf_out << mout.sby_script_text;
 		}
 
 		// 5. Execute sby (run multiple tasks such as bmc/prove + cover concurrently since each
@@ -2690,22 +3007,32 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 				);
 				task_outs[ti] = fs_utils::execute_command_sync(cmd, mod_timeout, [&handle]() { return handle.is_cancelled(); });
 			};
-			std::vector<std::thread> task_threads;
-			task_threads.reserve(task_list.size() - 1);
-			for (size_t ti = 1; ti < task_list.size(); ++ti) {
-				task_threads.emplace_back([&, ti]() {
-					auto extra_slot = agentlib::background_task_manager::get_instance().acquire_worker_slot(handle);
-					if (!extra_slot.acquired()) {
-						return;
+			// Only fan out inner task threads for single-module runs; during multi-module runs,
+			// outer module threads already hold worker slots, so acquiring nested slots here can
+			// starve/stall `bmc+cover` / `prove+cover` / `all`.
+			if (target_modules.size() == 1) {
+				std::vector<std::thread> task_threads;
+				task_threads.reserve(task_list.size() - 1);
+				for (size_t ti = 1; ti < task_list.size(); ++ti) {
+					task_threads.emplace_back([&, ti]() {
+						auto extra_slot = agentlib::background_task_manager::get_instance().acquire_worker_slot(handle);
+						if (!extra_slot.acquired()) {
+							return;
+						}
+						run_one_task(ti);
+					});
+				}
+				// Reuse caller's existing worker slot for task 0
+				run_one_task(0);
+				for (auto &th : task_threads) {
+					if (th.joinable()) {
+						th.join();
 					}
+				}
+			} else {
+				for (size_t ti = 0; ti < task_list.size(); ++ti) {
+					if (handle.is_cancelled()) break;
 					run_one_task(ti);
-				});
-			}
-			// Reuse caller's existing worker slot for task 0
-			run_one_task(0);
-			for (auto &th : task_threads) {
-				if (th.joinable()) {
-					th.join();
 				}
 			}
 			for (const auto &tout : task_outs) {
@@ -2820,6 +3147,7 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 		}
 
 		bool any_error = false;
+		bool any_non_pass = false;
 		for (const auto &t : task_list) {
 			auto &to = task_map[t];
 			std::sort(to.covers.begin(), to.covers.end(), [](const sby_cover_result &a, const sby_cover_result &b) {
@@ -2827,6 +3155,7 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 				return a.line < b.line;
 			});
 			if (to.status == "ERROR") any_error = true;
+			if (to.status != "PASS") any_non_pass = true;
 			mout.tasks.push_back(std::move(to));
 		}
 		if (any_error && mout.raw_error.empty() && !sby_out.empty()) {
@@ -2838,6 +3167,65 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 			mout.raw_error = sby_out.substr(tail_start);
 			if (!mout.raw_error.empty() && mout.raw_error.back() != '\n') {
 				mout.raw_error += '\n';
+			}
+		}
+
+		// Capture full failing log (generated .sby + SBY stdout + per-task logfile.txt) before mod_work cleanup
+		if (any_non_pass) {
+			std::ostringstream log_buf;
+			log_buf << "=== Generated SBY Script (" << mod << ".sby) ===\n" << mout.sby_script_text << "\n";
+			log_buf << "=== SymbiYosys Output ===\n" << sby_out << "\n";
+			for (const auto &t : task_list) {
+				fs::path lf = mod_work / std::format("run_{}", t) / std::format("{}_{}", mod, t) / "logfile.txt";
+				if (!fs::is_regular_file(lf, lec)) {
+					lec.clear();
+					lf = mod_work / std::format("{}_{}", mod, t) / "logfile.txt";
+				}
+				if (fs::is_regular_file(lf, lec)) {
+					std::ifstream ifs(lf);
+					std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+					constexpr size_t kMaxTaskLog = 128 * 1024;
+					if (content.size() > kMaxTaskLog) {
+						content = "... (truncated) ...\n" + content.substr(content.size() - kMaxTaskLog);
+					}
+					log_buf << std::format("\n=== Task '{}' logfile.txt ===\n{}\n", t, content);
+					if (mout.prep_summary.empty()) {
+						mout.prep_summary = summarize_prep_stat_section(content);
+					}
+				}
+				lec.clear();
+			}
+			mout.full_sby_log = log_buf.str();
+
+			// Automatic ~1s Yosys loop-diagnosis pass on `smt2: ERROR: Found logic loop in module <M>! See cell <C>`
+			if (any_error && !diag_yosys_read_cmd.empty()) {
+				auto [loop_mod, loop_cell] = parse_smt2_logic_loop_target(sby_out);
+				if (!loop_mod.empty() && !loop_cell.empty() &&
+				    ctre::match<R"(^[A-Za-z0-9_$.\\:]+$)">(loop_cell) &&
+				    verilog::fpga_project_settings::is_valid_verilog_identifier(loop_mod)) {
+					std::string yosys_bin = find_tool_with_prefix(sby_dir, "yosys");
+					if (yosys_bin.empty()) yosys_bin = fs_utils::find_executable("yosys");
+					if (!yosys_bin.empty()) {
+						std::string diag_script = std::format(
+						    "{}; prep -top {}; "
+						    "log === CELL_DUMP ===; dump {}; "
+						    "log === MEM_V2_DUMP ===; select t:$mem_v2; dump; select -clear; "
+						    "log === PREP_STAT ===; stat -top {}; "
+						    "log === TRUE_SCC ===; bmuxmap; demuxmap; scc; "
+						    "log === ALL_SCC ===; scc -all_cell_types",
+						    diag_yosys_read_cmd, loop_mod, loop_cell, loop_mod);
+						std::string diag_cmd = std::format(
+						    "cd {} && {}{} -p {} 2>&1",
+						    fs_utils::escape_shell_arg(mod_work.string()),
+						    fs_utils::escape_shell_arg(yosys_bin),
+						    use_slang ? " -m slang" : "",
+						    fs_utils::escape_shell_arg(diag_script));
+						std::string diag_out = fs_utils::execute_command_sync(
+						    diag_cmd, 30, [&handle]() { return handle.is_cancelled(); });
+						mout.loop_diag_md = format_smt2_loop_diagnostics(loop_mod, loop_cell, diag_out, project_root);
+						mout.full_sby_log += "\n=== Automatic Yosys Logic-Loop Diagnostic Output ===\n" + diag_out + "\n";
+					}
+				}
 			}
 		}
 		return mout;
@@ -3149,17 +3537,43 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 			}
 		}
 
+		std::string mod_src = mo.module_name;
+		if (auto it = mod_to_file.find(mo.module_name); it != mod_to_file.end()) {
+			mod_src = it->second;
+		}
+		std::string formal_log_uri;
+		if (!mo.full_sby_log.empty()) {
+			formal_log_uri = verilog::verilog_design_vfs::write_sidecar(
+			    root_path.string(), mod_src, "formal.log", mo.full_sby_log);
+		}
+
 		if (!mo.raw_error.empty()) {
 			std::string err_sec = std::format("\n#### SBY Error Output (`{}`)\n```\n{}```\n", mo.module_name, mo.raw_error);
 			report << err_sec;
 			full_report << err_sec;
 		}
+		if (!mo.loop_diag_md.empty()) {
+			report << mo.loop_diag_md;
+			full_report << mo.loop_diag_md;
+		} else if (!mo.prep_summary.empty() && !mo.full_sby_log.empty()) {
+			std::string psum = std::format("- **`prep` Cell Summary (`{}`)**: {}\n", mo.module_name, mo.prep_summary);
+			report << psum;
+			full_report << psum;
+		}
+		if (!formal_log_uri.empty()) {
+			std::string log_hint = std::format(
+			    "- **Full `.sby` & Failing Log**: `{}` *(read via `fs_read_lines`)*\n", formal_log_uri);
+			report << log_hint;
+			full_report << log_hint;
+		}
+		if (!mo.preserved_workdir_uri.empty()) {
+			std::string wd_hint = std::format(
+			    "- **Retained SBY Workdir (`keep_workdir=true`)**: `{}`\n", mo.preserved_workdir_uri);
+			report << wd_hint;
+			full_report << wd_hint;
+		}
 
 		// Persist per-module formal report to system://verilog/design/<rel_dir>/<stem>.formal.md
-		std::string mod_src = mo.module_name;
-		if (auto it = mod_to_file.find(mo.module_name); it != mod_to_file.end()) {
-			mod_src = it->second;
-		}
 		std::string full_so_far = full_report.str();
 		std::string mod_detail = (mod_full_start <= full_so_far.size()) ? full_so_far.substr(mod_full_start) : "";
 		std::string per_mod_doc =
@@ -3170,6 +3584,12 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 		    mod_summary_rows[mo.module_name] + mod_detail;
 		formal_sidecar_uris.push_back(
 		    verilog::verilog_design_vfs::write_sidecar(root_path.string(), mod_src, "formal.md", per_mod_doc));
+	}
+
+	// Remove empty sby_formal directory unless keep_workdir was requested
+	if (!args_.keep_workdir) {
+		std::error_code rm_ec;
+		fs::remove(formal_work_root, rm_ec);
 	}
 
 	// Persist full report to <project_tmp>/verilog_formal.md for system://verilog/formal.md

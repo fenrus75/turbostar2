@@ -20,9 +20,11 @@ std::string verilog_formal_validator::get_description() const
 	       "`// formal: depth=N timeout=T solver=S mode=M` comment pragmas inside `formal/*_props.sv` "
 	       "(overridden by explicit tool arguments). Automatically resolves transitive submodules, stages `$readmem` data "
 	       "files, supports parameter overrides (`parameters`), auto-detects SMT solvers (`bitwuzla`, `yices`, `z3`), "
-	       "reports per-module timing, flags vacuity risks and unchecked output ports, writes full details to "
-	       "`system://verilog/formal.md` / `system://verilog/formal_mutation.md`, and copies counterexample VCDs for "
-	       "immediate `vcd_wave` inspection.";
+	       "reports per-module timing, flags vacuity risks and unchecked output ports, automatically diagnoses "
+	       "`smt2` logic loops (distinguishing true combinational loops from `$mem_v2` false loops), persists "
+	       "failing `.sby` scripts & full logs to `system://verilog/design/<dir>/<mod>.formal.log`, writes full "
+	       "details to `system://verilog/formal.md` / `system://verilog/formal_mutation.md`, and copies "
+	       "counterexample VCDs for immediate `vcd_wave` inspection.";
 }
 
 nlohmann::json verilog_formal_validator::get_parameters_schema() const
@@ -96,6 +98,10 @@ nlohmann::json verilog_formal_validator::get_parameters_schema() const
 			{"include_unverified", {
 				{"type", "boolean"},
 				{"description", "When true, project-wide mode='mutate' (with module omitted) also mutates RTL modules that have no formal/*_props.sv binding (default: false, skipping prop-less wrappers like 'top' unless explicitly requested via module='...')."}
+			}},
+			{"keep_workdir", {
+				{"type", "boolean"},
+				{"description", "When true, retain the temporary SymbiYosys working directory under `tmp://sby_formal/` after completion for inspecting generated `.sby`, `prep` netlists, and SMT2 files (default: false; failing `.sby` and full logs are always preserved to `system://verilog/design/<dir>/<mod>.formal.log`)."}
 			}}
 		}},
 		{"required", nlohmann::json::array()}
@@ -119,7 +125,8 @@ std::unordered_map<std::string, std::string> verilog_formal_validator::get_custo
 		{"ref", "git_ref"},
 		{"rev", "git_ref"},
 		{"commit", "git_ref"},
-		{"base_ref", "git_ref"}
+		{"base_ref", "git_ref"},
+		{"KeepWorkdir", "keep_workdir"}
 	};
 }
 
@@ -258,6 +265,10 @@ bool verilog_formal_validator::validate_args_impl(const nlohmann::json &untruste
 
 	if (untrusted_args.contains("include_unverified") && untrusted_args["include_unverified"].is_boolean()) {
 		args_.include_unverified = untrusted_args["include_unverified"].get<bool>();
+	}
+
+	if (untrusted_args.contains("keep_workdir") && untrusted_args["keep_workdir"].is_boolean()) {
+		args_.keep_workdir = untrusted_args["keep_workdir"].get<bool>();
 	}
 
 	return true;

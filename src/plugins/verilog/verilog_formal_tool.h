@@ -37,6 +37,7 @@ struct verilog_formal_args {
 	bool include_submodules{false};             // When true, also mutate child submodules that have their own *_props.sv or unit TBs
 	std::string level{"quick"};                 // Max testbench tier for Stage-3 sim screening in mode="mutate"/"gaps" ("quick", "comprehensive", "extreme")
 	bool include_unverified{false};             // When true, project-wide mode="mutate" also includes RTL modules without formal/*_props.sv
+	bool keep_workdir{false};                   // When true, retain SBY working directory under tmp://sby_formal/ for debugging
 };
 
 // Optional per-module overrides parsed from `// formal: key=value ...` comment pragmas in formal/*_props.sv.
@@ -138,6 +139,17 @@ class verilog_formal_tool : public agentlib::llm_tool_action
 	static std::vector<std::pair<std::string, std::string>> collect_sby_staged_files(
 	    const std::filesystem::path &stage_dir,
 	    const std::filesystem::path &exclude_file = {});
+
+	// Detect `smt2: ERROR: Found logic loop in module <M>! See cell <C>` in SBY output.
+	// Returns (module_name, cell_name) if matched, or empty pair if not present.
+	static std::pair<std::string, std::string> parse_smt2_logic_loop_target(std::string_view sby_output);
+
+	// Format a structured Markdown loop-diagnosis block from the sectioned Yosys diagnostic log
+	// (`=== CELL_DUMP ===`, `=== MEM_V2_DUMP ===`, `=== PREP_STAT ===`, `=== TRUE_SCC ===`, `=== ALL_SCC ===`).
+	static std::string format_smt2_loop_diagnostics(std::string_view module_name,
+	                                                std::string_view cell_name,
+	                                                std::string_view yosys_diag_output,
+	                                                std::string_view project_root);
 
       private:
 	std::string execute_with_handle(agentlib::tool_context &ctx,

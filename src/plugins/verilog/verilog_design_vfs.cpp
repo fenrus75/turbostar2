@@ -138,7 +138,7 @@ struct sidecar_freshness {
 // to recover the project-relative RTL stem (e.g. `src/alu_mod`).
 std::string strip_sidecar_suffix(std::string_view safe_sub)
 {
-	for (std::string_view suf : {".formal.md", ".mutation.md", ".coverage.md", ".toggles.md", ".gate_toggles.md", ".area.md", ".synthesis.log"}) {
+	for (std::string_view suf : {".formal.md", ".formal.log", ".mutation.md", ".coverage.md", ".toggles.md", ".gate_toggles.md", ".area.md", ".synthesis.log"}) {
 		if (safe_sub.ends_with(suf) && safe_sub.size() > suf.size()) {
 			return std::string(safe_sub.substr(0, safe_sub.size() - suf.size()));
 		}
@@ -180,7 +180,7 @@ sidecar_freshness inspect_sidecar_freshness(const fs::path &proj_root,
 			std::string rel = stem + ext;
 			check_src(proj_root / rel, rel);
 		}
-		if (safe_sub.ends_with(".formal.md") || safe_sub.ends_with(".mutation.md")) {
+		if (safe_sub.ends_with(".formal.md") || safe_sub.ends_with(".formal.log") || safe_sub.ends_with(".mutation.md")) {
 			std::string mod_name = fs::path(stem).filename().string();
 			std::string props_rel = std::format("formal/{}_props.sv", mod_name);
 			check_src(proj_root / props_rel, props_rel);
@@ -1085,7 +1085,7 @@ void verilog_design_vfs::register_vfs_subtree()
 	turbostar::system_vfs_provider::register_extension_registrar([](turbostar::system_vfs_provider &provider) {
 		provider.register_description(
 		    "verilog/design",
-		    "Mirrored RTL design hierarchy holding per-module formal (.formal.md), mutation (.mutation.md), "
+		    "Mirrored RTL design hierarchy holding per-module formal (.formal.md, .formal.log), mutation (.mutation.md), "
 		    "coverage (.coverage.md), synthesis log (.synthesis.log), and FSM starter template (.mermaid.template) sidecars.");
 
 		turbostar::dynamic_subtree_handler handler;
@@ -1304,6 +1304,7 @@ void verilog_design_vfs::register_vfs_subtree()
 							size_t lines = static_cast<size_t>(std::count(content.begin(), content.end(), '\n')) + 1;
 							std::string desc = "Persisted per-module Verilog verification report";
 							if (rel_s.ends_with(".formal.md")) desc = "Per-module SymbiYosys formal verification report";
+							else if (rel_s.ends_with(".formal.log")) desc = "Per-module SymbiYosys failing .sby script and full solver/prep log";
 							else if (rel_s.ends_with(".mutation.md")) desc = "Per-module formal/sim mutation coverage report";
 							else if (rel_s.ends_with(".coverage.md")) desc = "Per-module Verilator line/port coverage report";
 							else if (rel_s.ends_with(".toggles.md")) desc = "Per-module RTL switching-activity / toggle-rate report";

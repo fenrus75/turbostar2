@@ -2371,6 +2371,65 @@ void test_asic_tool_and_pdk_detection(const fs::path &tmp_dir)
 		assert(entries[0].first.find("..") == std::string::npos);
 		assert(entries[0].second == fs::weakly_canonical(hex_file).string());
 	}
+
+	// Verify automatic smt2 logic-loop target parsing & true vs. $mem_v2 false-loop diagnosis
+	{
+		auto [lmod, lcell] = tools::verilog_formal_tool::parse_smt2_logic_loop_target(
+		    "SBY 16:31:47 [x87_core_bmc] smt2: ERROR: Found logic loop in module x87_core! See cell $41.\n");
+		assert(lmod == "x87_core");
+		assert(lcell == "$41");
+
+		const std::string false_loop_diag =
+		    "=== CELL_DUMP ===\n"
+		    "  attribute \\src \"src/x87_stack.sv:88.12\"\n"
+		    "  cell $add $41\n"
+		    "    connect \\A \\u_stack.top_q\n"
+		    "    connect \\B \\stk_wr_idx\n"
+		    "    connect \\Y \\u_stack.wr_phys_idx\n"
+		    "  end\n"
+		    "=== MEM_V2_DUMP ===\n"
+		    "  attribute \\src \"src/x87_stack.sv:24.5\"\n"
+		    "  attribute \\hdlname \"u_stack tags_n_q\"\n"
+		    "  cell $mem_v2 $mem$tags_n_q\n"
+		    "    parameter \\MEMID \"\\u_stack.tags_n_q\"\n"
+		    "    parameter \\RD_PORTS 13\n"
+		    "    parameter \\WR_PORTS 16\n"
+		    "    connect \\RD_ADDR \\u_stack.wr_phys_idx\n"
+		    "  end\n"
+		    "=== PREP_STAT ===\n"
+		    "   420 cells\n"
+		    "    12   $sdff\n"
+		    "     2   $mem_v2\n"
+		    "    40   $mux\n"
+		    "     6   $check\n"
+		    "=== TRUE_SCC ===\n"
+		    "Found 0 SCCs in module x87_core.\n"
+		    "=== ALL_SCC ===\n"
+		    "Found an SCC: $41, $mem$tags_n_q\n";
+		const std::string diag_md = tools::verilog_formal_tool::format_smt2_loop_diagnostics(
+		    "x87_core", "$41", false_loop_diag, tmp_dir.string());
+		assert(diag_md.find("type `$add`") != std::string::npos);
+		assert(diag_md.find("src/x87_stack.sv:88.12") != std::string::npos);
+		assert(diag_md.find("write_smt2` false loop") != std::string::npos);
+		assert(diag_md.find("u_stack tags_n_q") != std::string::npos);
+		assert(diag_md.find("RD_PORTS=13, WR_PORTS=16") != std::string::npos);
+		assert(diag_md.find("$mem_v2`=2") != std::string::npos);
+
+		const std::string true_loop_diag =
+		    "=== CELL_DUMP ===\n"
+		    "  cell $mux $99\n"
+		    "  end\n"
+		    "=== MEM_V2_DUMP ===\n"
+		    "=== PREP_STAT ===\n"
+		    "=== TRUE_SCC ===\n"
+		    "Found an SCC: $99, $100\n"
+		    "Found 1 SCCs in module bad_mod.\n"
+		    "=== ALL_SCC ===\n";
+		const std::string tdiag = tools::verilog_formal_tool::format_smt2_loop_diagnostics(
+		    "bad_mod", "$99", true_loop_diag, tmp_dir.string());
+		assert(tdiag.find("1 real SCC(s) found") != std::string::npos);
+		assert(tdiag.find("Found an SCC: $99, $100") != std::string::npos);
+	}
 }
 
 } // namespace
