@@ -2430,6 +2430,66 @@ void test_asic_tool_and_pdk_detection(const fs::path &tmp_dir)
 		assert(tdiag.find("1 real SCC(s) found") != std::string::npos);
 		assert(tdiag.find("Found an SCC: $99, $100") != std::string::npos);
 	}
+
+	// Verify multi-level max_depth per-instance breakdown (#6) and enclosing `case` line annotation on $pmux (#8)
+	{
+		nlohmann::json nested_netlist = {
+		    {"modules", {
+		        {"x87_core", {
+		            {"cells", {
+		                {"$flatten\\u_fadd.$flatten\\u_denorm.$abc$1", {{"type", "LUT4"}}},
+		                {"$flatten\\u_fadd.$flatten\\u_denorm.$abc$2", {{"type", "LUT4"}}},
+		                {"$flatten\\u_fadd.$flatten\\u_round.$abc$3", {{"type", "LUT4"}}},
+		                {"$flatten\\u_fadd.$abc$4", {{"type", "LUT4"}}},
+		            }}
+		        }}
+		    }}
+		};
+		verilog::area_analysis_report r_d1, r_d2;
+		std::string merr;
+		assert(verilog::verilog_area_analyzer::analyze_mapped_netlist(nested_netlist, "x87_core", tmp_dir.string(), r_d1, merr, "", 1));
+		assert(r_d1.instances.size() == 1 && r_d1.instances[0].instance_name == "u_fadd" && r_d1.instances[0].luts == 4);
+
+		assert(verilog::verilog_area_analyzer::analyze_mapped_netlist(nested_netlist, "x87_core", tmp_dir.string(), r_d2, merr, "", 2));
+		bool saw_denorm = false, saw_round = false, saw_fadd_glue = false;
+		for (const auto &inst : r_d2.instances) {
+			if (inst.instance_name == "u_fadd.u_denorm" && inst.luts == 2) saw_denorm = true;
+			if (inst.instance_name == "u_fadd.u_round" && inst.luts == 1) saw_round = true;
+			if (inst.instance_name == "u_fadd" && inst.luts == 1) saw_fadd_glue = true;
+		}
+		assert(saw_denorm && saw_round && saw_fadd_glue);
+
+		const fs::path case_sv = tmp_dir / "src" / "x87_core_case.sv";
+		write_text_file(case_sv,
+		                "module x87_core;\n"
+		                "  always_comb begin\n"
+		                "    unique case (cmd)\n"
+		                "      CMD_FADD: res = a;\n"
+		                "      CMD_FSQRT: begin\n"
+		                "        res = b;\n"
+		                "      end\n"
+		                "    endcase\n"
+		                "  end\n"
+		                "endmodule\n");
+		nlohmann::json pre_pmux = {
+		    {"modules", {
+		        {"x87_core", {
+		            {"cells", {
+		                {"$pmux$1", {
+		                    {"type", "$pmux"},
+		                    {"parameters", {{"WIDTH", std::format("{:032b}", 64)}, {"S_WIDTH", std::format("{:032b}", 8)}}},
+		                    {"attributes", {{"src", std::format("{}:5.7", case_sv.string())}}}
+		                }}
+		            }}
+		        }}
+		    }}
+		};
+		verilog::verilog_area_analyzer::analyze_pre_abc_smells(pre_pmux, "x87_core", tmp_dir.string(), r_d1);
+		assert(r_d1.pmux_smells.size() == 1);
+		assert(r_d1.pmux_smells[0].enclosing_case_line == 3);
+		const std::string pmd = verilog::verilog_area_analyzer::format_summary_markdown(r_d1);
+		assert(pmd.find("*(via `case` at line 3)*") != std::string::npos);
+	}
 }
 
 } // namespace

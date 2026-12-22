@@ -87,6 +87,7 @@ struct pmux_area_smell {
 	size_t est_luts{0};
 	std::string file;
 	int line{0};
+	int enclosing_case_line{0}; // Enclosing `case`/`unique case` line when `line` points to a case arm
 	std::string snippet;
 };
 
@@ -102,6 +103,7 @@ struct missed_ram_smell {
 	std::string reason;
 	std::string file;
 	int line{0};
+	int enclosing_case_line{0}; // Enclosing `case`/`unique case` line when `line` points to a case arm
 	std::string snippet;
 };
 
@@ -145,12 +147,14 @@ public:
 
 	// Analyze a post-synthesis mapped Yosys JSON netlist (Phase 1: per-instance table,
 	// LUT/FF ratio, control-set diversity, per-line RTL hotspots; optional ASIC Liberty area).
+	// `max_depth` controls instance hierarchy depth (1 = direct children, 2+ = nested instances).
 	static bool analyze_mapped_netlist(const nlohmann::json &netlist_json,
 	                                   std::string_view module_name,
 	                                   std::string_view project_root,
 	                                   area_analysis_report &out_report,
 	                                   std::string &out_error,
-	                                   std::string_view liberty_path = "");
+	                                   std::string_view liberty_path = "",
+	                                   size_t max_depth = 1);
 
 	// Convenience overload reading the mapped JSON netlist from disk.
 	static bool analyze_mapped_netlist_file(std::string_view json_path,
@@ -158,7 +162,8 @@ public:
 	                                        std::string_view project_root,
 	                                        area_analysis_report &out_report,
 	                                        std::string &out_error,
-	                                        std::string_view liberty_path = "");
+	                                        std::string_view liberty_path = "",
+	                                        size_t max_depth = 1);
 
 	// Analyze a pre-ABC Yosys RTLIL JSON dump (Phase 2: giant $pmux crossbars & missed RAM hints).
 	static void analyze_pre_abc_smells(const nlohmann::json &pre_abc_json,

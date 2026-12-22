@@ -659,6 +659,8 @@ int main(int argc, char **argv)
 	std::vector<std::string> area_params;
 	int area_top_instances = 15;
 	int area_top_lines = 10;
+	int area_max_depth = 1;
+	bool area_recursive = false;
 	bool area_no_smells = false;
 	bool area_flat = false;
 	bool area_no_abc9 = false;
@@ -669,6 +671,8 @@ int main(int argc, char **argv)
 	sub_area->add_option("-P,--param", area_params, "Verilog parameter override KEY=VAL (repeatable)");
 	sub_area->add_option("--top-instances", area_top_instances, "Max instances in inline summary table (default: 15)");
 	sub_area->add_option("--top-lines", area_top_lines, "Max RTL lines in inline summary table (default: 10)");
+	sub_area->add_option("--max-depth", area_max_depth, "Hierarchy depth for per-instance table (default: 1, range 1..6)");
+	sub_area->add_flag("--recursive", area_recursive, "Break down nested submodule instances (shorthand for --max-depth 4)");
 	sub_area->add_flag("--no-smells", area_no_smells, "Skip pre-ABC $pmux and missed-RAM smell pass");
 	sub_area->add_flag("--flat", area_flat, "Force flat synthesis instead of default OOC no_flatten=true");
 	sub_area->add_flag("--no-abc9", area_no_abc9, "Use classic abc -lut instead of abc9");
@@ -1233,6 +1237,8 @@ int main(int argc, char **argv)
 		if (!area_netlist.empty()) j["netlist"] = area_netlist;
 		j["top_instances"] = area_top_instances;
 		j["top_lines"] = area_top_lines;
+		if (area_recursive) j["recursive"] = true;
+		if (area_max_depth > 1) j["max_depth"] = area_max_depth;
 		if (area_no_smells) j["smells"] = false;
 		if (area_flat) j["no_flatten"] = false;
 		if (area_no_abc9) j["no_abc9"] = true;

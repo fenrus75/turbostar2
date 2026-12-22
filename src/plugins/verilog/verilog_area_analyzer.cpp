@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <ctre.hpp>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -208,41 +209,70 @@ std::vector<std::pair<std::string, int>> parse_src_locations(std::string_view sr
 	return out;
 }
 
-// Extract the top-level instance prefix from a flattened Yosys cell or net name.
+// Extract up to `max_depth` hierarchical instance prefixes from a flattened Yosys cell or net name.
 // Returns empty string if the name is anonymous ($abc$..., $auto$...) or top-level (no '.').
-std::string extract_instance_prefix(std::string_view name)
+std::string extract_instance_prefix(std::string_view name, size_t max_depth = 1)
 {
-	if (name.empty()) {
+	if (name.empty() || max_depth == 0) {
 		return "";
 	}
 	// Strip leading backslash if present
 	if (name.front() == '\\') {
 		name.remove_prefix(1);
 	}
-	// Yosys `flatten` prefixes anonymous/auto cells inside submodule instances as `$flatten\u_alu.$abc$...`
-	if (name.starts_with("$flatten\\")) {
-		name.remove_prefix(9);
+	// Strip nested `$flatten\` prefixes (e.g. `$flatten\u_fadd.$flatten\u_denorm.$abc$...`)
+	std::string clean;
+	clean.reserve(name.size());
+	for (size_t i = 0; i < name.size();) {
+		if (name.substr(i).starts_with("$flatten\\")) {
+			i += 9;
+			continue;
+		}
+		if (name[i] == '\\') {
+			++i;
+			continue;
+		}
+		clean.push_back(name[i++]);
 	}
+	std::string_view sv(clean);
 	// Yosys abc9 sometimes names cells `$abc$12345$u_alu.foo`
-	if (name.starts_with("$abc$")) {
-		size_t second_dollar = name.find('$', 5);
-		if (second_dollar != std::string_view::npos && second_dollar + 1 < name.size()) {
-			name.remove_prefix(second_dollar + 1);
+	if (sv.starts_with("$abc$")) {
+		size_t second_dollar = sv.find('$', 5);
+		if (second_dollar != std::string_view::npos && second_dollar + 1 < sv.size()) {
+			sv.remove_prefix(second_dollar + 1);
 		}
 	}
-	if (name.starts_with("$")) {
+	if (sv.starts_with("$")) {
 		return "";
 	}
-	size_t dot = name.find('.');
-	if (dot == std::string_view::npos || dot == 0) {
+	// Split on '.' and take up to `max_depth` leading non-internal hierarchy segments
+	// (always excluding the final leaf cell/wire segment).
+	std::vector<std::string_view> parts;
+	size_t pos = 0;
+	while (pos < sv.size()) {
+		size_t dot = sv.find('.', pos);
+		if (dot == std::string_view::npos) {
+			parts.push_back(sv.substr(pos));
+			break;
+		}
+		parts.push_back(sv.substr(pos, dot - pos));
+		pos = dot + 1;
+	}
+	if (parts.size() < 2) {
 		return "";
 	}
-	std::string_view prefix = name.substr(0, dot);
-	// Reject internal Yosys generated prefixes
-	if (prefix.starts_with("$")) {
-		return "";
+	const size_t limit = std::min(max_depth, parts.size() - 1);
+	std::string out;
+	for (size_t i = 0; i < limit; ++i) {
+		if (parts[i].empty() || parts[i].starts_with("$")) {
+			break;
+		}
+		if (!out.empty()) {
+			out.push_back('.');
+		}
+		out.append(parts[i]);
 	}
-	return std::string(prefix);
+	return out;
 }
 
 // Extract single-line trimmed RTL source snippet from a file (with caching across calls).
@@ -299,6 +329,46 @@ public:
 			s += "...";
 		}
 		return s;
+	}
+
+	// When Yosys attributes a `$pmux` to a case-arm label (e.g. `CMD_FSQRT: begin`), scan backward
+	// to find the enclosing `case`/`unique case`/`priority case` statement line number (0 if none).
+	int find_enclosing_case_line(const std::string &file, int line_num)
+	{
+		const std::string cur = get_line(file, line_num);
+		if (cur.empty()) return 0;
+		if (cur.find(':') == std::string::npos || cur.starts_with("case") ||
+		    cur.starts_with("unique case") || cur.starts_with("priority case") ||
+		    cur.starts_with("if") || cur.starts_with("else") || cur.starts_with("always") ||
+		    cur.starts_with("assign")) {
+			return 0;
+		}
+		auto it = cache_.find(file);
+		if (it == cache_.end()) return 0;
+		const auto &lines = it->second;
+		const int min_line = std::max(1, line_num - 200);
+		int nested_endcases = 0;
+		for (int ln = line_num - 1; ln >= min_line; --ln) {
+			const std::string t = trim_sv(lines[static_cast<size_t>(ln - 1)]);
+			if (t.empty() || t.starts_with("//")) continue;
+			if (t.starts_with("endcase")) {
+				++nested_endcases;
+				continue;
+			}
+			if (t.starts_with("always_comb") || t.starts_with("always_ff") ||
+			    t.starts_with("always @") || t.starts_with("always@") ||
+			    t.starts_with("module ") || t.starts_with("function ")) {
+				break;
+			}
+			if (ctre::search<R"(^(?:(?:unique|priority)\s+)?case[xz]?\s*\()">(t)) {
+				if (nested_endcases > 0) {
+					--nested_endcases;
+					continue;
+				}
+				return ln;
+			}
+		}
+		return 0;
 	}
 
 private:
@@ -402,7 +472,8 @@ bool verilog_area_analyzer::analyze_mapped_netlist(const nlohmann::json &netlist
                                                    std::string_view project_root,
                                                    area_analysis_report &out_report,
                                                    std::string &out_error,
-                                                   std::string_view liberty_path)
+                                                   std::string_view liberty_path,
+                                                   size_t max_depth)
 {
 	if (!netlist_json.is_object() || !netlist_json.contains("modules") || !netlist_json["modules"].is_object()) {
 		out_error = "Invalid Yosys JSON netlist: missing 'modules' object";
@@ -448,7 +519,7 @@ bool verilog_area_analyzer::analyze_mapped_netlist(const nlohmann::json &netlist
 			if (!nobj.is_object() || !nobj.contains("bits") || !nobj["bits"].is_array()) {
 				continue;
 			}
-			std::string pref = extract_instance_prefix(nname);
+			std::string pref = extract_instance_prefix(nname, max_depth);
 			std::string nsrc;
 			if (nobj.contains("attributes") && nobj["attributes"].is_object() &&
 			    nobj["attributes"].contains("src") && nobj["attributes"]["src"].is_string()) {
@@ -524,7 +595,7 @@ bool verilog_area_analyzer::analyze_mapped_netlist(const nlohmann::json &netlist
 			// 1) cell name prefix (exact in OOC mode and for FFs/BRAMs/DSPs/carries in flat mode)
 			// 2) output net wire prefix (for anonymous $abc$ LUTs / standard cells in flat mode)
 			// 3) "(top glue)"
-			std::string inst = extract_instance_prefix(cname);
+			std::string inst = extract_instance_prefix(cname, max_depth);
 			if (inst.empty() && cobj.contains("connections") && cobj["connections"].is_object()) {
 				const int out_net =
 				    get_pin_net_id(cobj["connections"], {"Z", "ZN", "O", "Y", "X", "Q", "QN", "S0", "S1", "COUT"});
@@ -682,7 +753,8 @@ bool verilog_area_analyzer::analyze_mapped_netlist_file(std::string_view json_pa
                                                         std::string_view project_root,
                                                         area_analysis_report &out_report,
                                                         std::string &out_error,
-                                                        std::string_view liberty_path)
+                                                        std::string_view liberty_path,
+                                                        size_t max_depth)
 {
 	std::ifstream in{std::string(json_path)};
 	if (!in.is_open()) {
@@ -696,7 +768,7 @@ bool verilog_area_analyzer::analyze_mapped_netlist_file(std::string_view json_pa
 		out_error = std::format("Failed to parse mapped netlist JSON '{}': {}", json_path, e.what());
 		return false;
 	}
-	return analyze_mapped_netlist(j, module_name, project_root, out_report, out_error, liberty_path);
+	return analyze_mapped_netlist(j, module_name, project_root, out_report, out_error, liberty_path, max_depth);
 }
 
 void verilog_area_analyzer::analyze_pre_abc_smells(const nlohmann::json &pre_abc_json,
@@ -898,6 +970,7 @@ void verilog_area_analyzer::analyze_pre_abc_smells(const nlohmann::json &pre_abc
 						                                     .est_luts = est_luts,
 						                                     .file = src_file,
 						                                     .line = src_line,
+						                                     .enclosing_case_line = loader.find_enclosing_case_line(src_file, src_line),
 						                                     .snippet = loader.get_line(src_file, src_line),
 						                                 });
 					} else {
@@ -1570,7 +1643,9 @@ std::string render_report_markdown(const area_analysis_report &report,
 		const auto &pm = report.pmux_smells[i];
 		if (pm.est_luts < pmux_min_est) continue;
 		std::string loc = pm.file.empty() ? "" : std::format(" at `{}:{}`", pm.file, pm.line);
-		std::string snip = pm.snippet.empty() ? "" : std::format(" — `{}`", pm.snippet);
+		std::string case_note =
+		    (pm.enclosing_case_line > 0) ? std::format(" *(via `case` at line {})*", pm.enclosing_case_line) : "";
+		std::string snip = pm.snippet.empty() ? "" : std::format(" — `{}`{}", pm.snippet, case_note);
 		std::string mult = pm.count > 1 ? std::format("{}× `$pmux`, ", pm.count) : "";
 		smell_bullets.push_back(std::format(
 		    "**Giant `$pmux` Crossbar**: `{}` ({}{}-bit × {}-way, ~{} {}){}{}",

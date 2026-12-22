@@ -56,6 +56,14 @@ nlohmann::json verilog_area_info_validator::get_parameters_schema() const
 				{"type", "integer"},
 				{"description", "Maximum number of heaviest RTL source lines to show inline (default: 10; top 50 are written to system://verilog/area.md)."}
 			}},
+			{"max_depth", {
+				{"type", "integer"},
+				{"description", "Hierarchy depth for per-instance area attribution (default: 1 = direct children; set 2 or higher to break down nested helpers like `u_fadd.u_denorm`, range 1..6)."}
+			}},
+			{"recursive", {
+				{"type", "boolean"},
+				{"description", "Shorthand for multi-level per-instance breakdown (sets max_depth=4 when true and max_depth is not explicitly set)."}
+			}},
 			{"smells", {
 				{"type", "boolean"},
 				{"description", "When true (default), runs a fast pre-ABC RTLIL pass to flag giant $pmux crossbars and missed BRAM/LUTRAM inference hints."}
@@ -95,6 +103,9 @@ std::unordered_map<std::string, std::string> verilog_area_info_validator::get_cu
 		{"rev", "git_ref"},
 		{"commit", "git_ref"},
 		{"base_ref", "git_ref"},
+		{"MaxDepth", "max_depth"},
+		{"depth", "max_depth"},
+		{"Recursive", "recursive"},
 	};
 }
 
@@ -178,6 +189,13 @@ bool verilog_area_info_validator::validate_args_impl(const nlohmann::json &untru
 	}
 	if (untrusted_args.contains("no_abc9") && untrusted_args["no_abc9"].is_boolean()) {
 		args_.no_abc9 = untrusted_args["no_abc9"].get<bool>();
+	}
+	if (untrusted_args.contains("recursive") && untrusted_args["recursive"].is_boolean() &&
+	    untrusted_args["recursive"].get<bool>()) {
+		args_.max_depth = 4;
+	}
+	if (untrusted_args.contains("max_depth") && untrusted_args["max_depth"].is_number_integer()) {
+		args_.max_depth = static_cast<size_t>(std::clamp(untrusted_args["max_depth"].get<int>(), 1, 6));
 	}
 
 	if (untrusted_args.contains("parameters")) {

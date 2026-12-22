@@ -21,6 +21,7 @@ struct verilog_area_info_args {
 	std::map<std::string, std::string> parameters; // Optional Verilog parameter overrides (e.g. NUM_SLOTS=8)
 	size_t top_instances{15};
 	size_t top_lines{10};
+	size_t max_depth{1};               // Instance hierarchy depth for per-instance table (1 = direct children, 2+ = nested)
 	bool smells{true};                 // Run fast pre-ABC $pmux & missed-RAM smell detector pass
 	std::optional<bool> no_flatten;    // Defaults to true for verilog_area_info so OOC + exact instance attribution runs
 	std::optional<bool> no_abc9;       // Overrides turbostar.json fpga.no_abc9 when set

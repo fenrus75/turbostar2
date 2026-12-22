@@ -154,7 +154,7 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 	if (!args_.safe_netlist.empty()) {
 		std::string err;
 		if (!verilog::verilog_area_analyzer::analyze_mapped_netlist_file(
-		        args_.safe_netlist, args_.requested_module, project_root, report, err)) {
+		        args_.safe_netlist, args_.requested_module, project_root, report, err, "", args_.max_depth)) {
 			out_summary = err;
 			set_failure(ctx, err);
 			return std::format("Error analyzing netlist '{}': {}", args_.requested_netlist, err);
@@ -458,7 +458,7 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 		// Parse mapped netlist (Phase 1)
 		std::string parse_err;
 		if (!verilog::verilog_area_analyzer::analyze_mapped_netlist_file(
-		        mapped_json.string(), target_mod, project_root, report, parse_err, liberty_path)) {
+		        mapped_json.string(), target_mod, project_root, report, parse_err, liberty_path, args_.max_depth)) {
 			out_summary = parse_err;
 			set_failure(ctx, parse_err);
 			return std::format("Error: {}", parse_err);
@@ -498,6 +498,9 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 	std::string snap_tag = sanitize_tag(report.module_name);
 	if (report.is_asic) {
 		snap_tag += "_" + sanitize_tag(effective_target);
+	}
+	if (args_.max_depth > 1) {
+		snap_tag += std::format("_d{}", args_.max_depth);
 	}
 	if (!args_.parameters.empty()) {
 		std::string p_list;
@@ -744,7 +747,7 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 			std::string base_parse_err;
 			if (!verilog::verilog_area_analyzer::analyze_mapped_netlist_file(
 			        base_mapped_json.string(), synth_target_mod, gold_tree.string(), base_report, base_parse_err,
-			        synth_liberty_path)) {
+			        synth_liberty_path, args_.max_depth)) {
 				out_summary = base_parse_err;
 				set_failure(ctx, base_parse_err);
 				return std::format("Error: Failed to parse baseline area netlist at `{}`: {}", baseline_label,
