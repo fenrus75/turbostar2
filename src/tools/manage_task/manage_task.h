@@ -9,9 +9,10 @@ namespace tools
 {
 
 struct manage_task_args {
-	std::string action; // "list", "status", or "cancel" ("kill" normalized to "cancel")
+	std::string action; // "list", "status", "wait_any", "log", or "cancel" ("kill" -> "cancel", "tail" -> "log")
 	std::string task_id;
 	std::optional<int> wait_sec; // nullopt -> default (0 if no task_id; ctx.default_wait_sec() if task_id given)
+	size_t tail_lines{40};       // Number of recent log lines to return for action="log" (1..200)
 };
 
 class manage_task_tool : public agentlib::llm_tool_action

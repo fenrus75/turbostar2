@@ -42,6 +42,48 @@ std::string manage_task_tool::execute(agentlib::tool_context &ctx)
 		return ss.str();
 	}
 
+	// Action: log / tail — instant sneak-peek of the last N streamed log lines for task_id
+	if (args_.action == "log") {
+		auto info_opt = mgr.get_task_info(args_.task_id);
+		uint64_t total_lines = 0;
+		auto lines_opt = mgr.tail_task_log(args_.task_id, args_.tail_lines, &total_lines);
+		if (!info_opt.has_value() || !lines_opt.has_value()) {
+			set_failure(ctx, std::format("Task '{}' not found", args_.task_id));
+			return std::format("Error: Task `{}` not found.\n\n{}", args_.task_id, mgr.format_index_markdown());
+		}
+		const auto &info = *info_opt;
+		std::string prog = agentlib::background_task_manager::format_progress(
+		    info.progress_current, info.progress_total, info.progress_label);
+		ss << std::format("### Task `{}` Live Log (`{}`{})\n\n",
+		                  info.task_id,
+		                  info.tool_name,
+		                  info.target_summary.empty() ? "" : std::format(" — {}", info.target_summary));
+		ss << std::format("- **Status**: **{}** | **Elapsed**: {:.1f}s",
+		                  agentlib::background_task_manager::status_to_string(info.status),
+		                  info.elapsed_sec);
+		if (prog != "-") {
+			ss << std::format(" | **Progress**: {}", prog);
+		}
+		ss << "\n";
+		if (lines_opt->empty()) {
+			ss << "\n*(No live log lines streamed yet";
+			if (info.status == agentlib::background_task_status::completed ||
+			    info.status == agentlib::background_task_status::failed) {
+				ss << std::format(" — read completed output at `{}`", info.result_vfs_uri);
+			}
+			ss << ".)*\n";
+		} else {
+			ss << std::format("- **Log Tail**: showing last {} of {} streamed line(s)\n\n```text\n",
+			                  lines_opt->size(), total_lines);
+			for (const auto &l : *lines_opt) {
+				ss << l << "\n";
+			}
+			ss << "```\n";
+		}
+		set_success(ctx);
+		return ss.str();
+	}
+
 	// Action: wait_any — wait until any currently active task completes
 	if (args_.action == "wait_any") {
 		int effective_wait = 0;

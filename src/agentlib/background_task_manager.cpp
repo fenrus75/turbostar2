@@ -37,8 +37,8 @@ struct background_task_entry {
 	bool result_delivered{false};
 	std::atomic<bool> cancel_requested{false};
 	/*
-	 * entry_mutex protects progress fields and cancel_cb when updated from worker threads
-	 * independently of background_task_manager::mutex_.
+	 * entry_mutex protects progress fields, log_ring / total_log_lines, and cancel_cb when updated
+	 * from worker threads independently of background_task_manager::mutex_.
 	 * Locking Rules:
 	 * - Short-lived lock; never held while invoking cancel_cb or acquiring manager mutex_.
 	 * - Lock ordering: if both are ever needed, acquire background_task_manager::mutex_ first,
@@ -46,6 +46,9 @@ struct background_task_entry {
 	 */
 	mutable std::mutex entry_mutex;
 	std::function<void()> cancel_cb;
+	static constexpr size_t kMaxLogRingLines = 200;
+	std::deque<std::string> log_ring;
+	uint64_t total_log_lines{0};
 };
 
 background_task_handle::background_task_handle(std::shared_ptr<background_task_entry> entry)
@@ -85,6 +88,29 @@ void background_task_handle::set_stage(std::string_view stage)
 	}
 	std::lock_guard<std::mutex> lock(entry_->entry_mutex);
 	entry_->progress_label = std::string(stage);
+}
+
+void background_task_handle::append_log_line(std::string_view line)
+{
+	if (!entry_) {
+		return;
+	}
+	while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) {
+		line.remove_suffix(1);
+	}
+	if (line.empty()) {
+		return;
+	}
+	constexpr size_t kMaxLineLen = 512;
+	std::string stored = (line.size() > kMaxLineLen)
+	                         ? (std::string(line.substr(0, kMaxLineLen - 3)) + "...")
+	                         : std::string(line);
+	std::lock_guard<std::mutex> lock(entry_->entry_mutex);
+	entry_->log_ring.push_back(std::move(stored));
+	if (entry_->log_ring.size() > background_task_entry::kMaxLogRingLines) {
+		entry_->log_ring.pop_front();
+	}
+	++entry_->total_log_lines;
 }
 
 void background_task_handle::set_cancel_callback(std::function<void()> cb)
@@ -808,6 +834,33 @@ bool background_task_manager::task_exists(std::string_view task_id) const
 {
 	std::lock_guard<std::mutex> lock(mutex_);
 	return tasks_.contains(std::string(task_id));
+}
+
+std::optional<std::vector<std::string>> background_task_manager::tail_task_log(std::string_view task_id,
+                                                                               size_t max_lines,
+                                                                               uint64_t *out_total_lines) const
+{
+	std::shared_ptr<background_task_entry> entry;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		auto it = tasks_.find(std::string(task_id));
+		if (it == tasks_.end()) {
+			return std::nullopt;
+		}
+		entry = it->second;
+	}
+	std::lock_guard<std::mutex> elock(entry->entry_mutex);
+	if (out_total_lines != nullptr) {
+		*out_total_lines = entry->total_log_lines;
+	}
+	const size_t n = std::min(max_lines, entry->log_ring.size());
+	std::vector<std::string> out;
+	out.reserve(n);
+	const size_t start = entry->log_ring.size() - n;
+	for (size_t i = start; i < entry->log_ring.size(); ++i) {
+		out.push_back(entry->log_ring[i]);
+	}
+	return out;
 }
 
 std::string background_task_manager::read_task_output(std::string_view task_id) const

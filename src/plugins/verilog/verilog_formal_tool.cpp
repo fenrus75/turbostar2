@@ -2309,7 +2309,16 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 			                              fs_utils::escape_shell_arg(sby_bin),
 			                              fs_utils::escape_shell_arg(sby_file.filename().string()));
 			auto t0 = std::chrono::steady_clock::now();
-			std::string sby_out = fs_utils::execute_command_sync(cmd, args_.timeout_sec, [&handle]() { return handle.is_cancelled(); });
+			auto on_equiv_line = [&handle, &mod, depth = args_.depth](std::string_view line) {
+				handle.append_log_line(line);
+				if (auto sm = ctre::search<R"(Checking assertions in step (\d+))">(line)) {
+					handle.set_stage(std::format("{} [git_equiv]: step {}/{}", mod, sm.get<1>().to_view(), depth));
+				} else if (auto dm = ctre::search<R"(DONE \((PASS|FAIL|UNKNOWN|ERROR))">(line)) {
+					handle.set_stage(std::format("{} [git_equiv]: {}", mod, dm.get<1>().to_view()));
+				}
+			};
+			std::string sby_out = fs_utils::execute_command_sync(
+			    cmd, args_.timeout_sec, [&handle]() { return handle.is_cancelled(); }, on_equiv_line);
 			double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
 			const bool done_pass = (sby_out.find("DONE (PASS") != std::string::npos);
@@ -2342,8 +2351,14 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 				                                  fs_utils::escape_shell_arg(sby_bin),
 				                                  fs_utils::escape_shell_arg(bmc_sby.filename().string()));
 				auto tb0 = std::chrono::steady_clock::now();
-				std::string bmc_out = fs_utils::execute_command_sync(bmc_cmd, args_.timeout_sec,
-				                                                     [&handle]() { return handle.is_cancelled(); });
+				auto on_bmc_line = [&handle, &mod, depth = args_.depth](std::string_view line) {
+					handle.append_log_line(line);
+					if (auto sm = ctre::search<R"(Checking assertions in step (\d+))">(line)) {
+						handle.set_stage(std::format("{} [git_equiv bmc]: step {}/{}", mod, sm.get<1>().to_view(), depth));
+					}
+				};
+				std::string bmc_out = fs_utils::execute_command_sync(
+				    bmc_cmd, args_.timeout_sec, [&handle]() { return handle.is_cancelled(); }, on_bmc_line);
 				elapsed += std::chrono::duration<double>(std::chrono::steady_clock::now() - tb0).count();
 				if (bmc_out.find("DONE (PASS") != std::string::npos) {
 					basecase_passed = true;
@@ -2973,6 +2988,26 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 
 		// 5. Execute sby (run multiple tasks such as bmc/prove + cover concurrently since each
 		//    named task writes into its own disjoint <mod>_<task>/ directory inside mod_work)
+		auto make_sby_line_cb = [&](std::string task_label) {
+			return [&handle, mod, mod_depth, task_label = std::move(task_label)](std::string_view line) {
+				handle.append_log_line(line);
+				if (auto sm = ctre::search<R"(Checking (assertions|assumptions) in step (\d+))">(line)) {
+					handle.set_stage(std::format("{} [{}]: {} step {}/{}",
+					                             mod, task_label, sm.get<1>().to_view(),
+					                             sm.get<2>().to_view(), mod_depth));
+				} else if (auto cm = ctre::search<R"(Checking cover reachability in step (\d+))">(line)) {
+					handle.set_stage(std::format("{} [{}]: cover step {}/{}",
+					                             mod, task_label, cm.get<1>().to_view(), mod_depth));
+				} else if (auto rm = ctre::search<R"(Reached cover statement in step (\d+))">(line)) {
+					handle.set_stage(std::format("{} [{}]: reached cover at step {}",
+					                             mod, task_label, rm.get<1>().to_view()));
+				} else if (auto dm = ctre::search<R"(DONE \((PASS|FAIL|UNKNOWN|ERROR))">(line)) {
+					handle.set_stage(std::format("{} [{}]: {}", mod, task_label, dm.get<1>().to_view()));
+				} else if (line.find("smt2:") != std::string_view::npos && line.find("write_smt2") != std::string_view::npos) {
+					handle.set_stage(std::format("{} [{}]: writing SMT2", mod, task_label));
+				}
+			};
+		};
 		auto t_start = std::chrono::steady_clock::now();
 		std::string sby_out;
 		if (task_list.size() <= 1) {
@@ -2983,7 +3018,9 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 				fs_utils::escape_shell_arg(sby_bin),
 				fs_utils::escape_shell_arg(sby_file.filename().string())
 			);
-			sby_out = fs_utils::execute_command_sync(cmd, mod_timeout, [&handle]() { return handle.is_cancelled(); });
+			const std::string tlabel = task_list.empty() ? mod_mode : task_list.front();
+			sby_out = fs_utils::execute_command_sync(
+			    cmd, mod_timeout, [&handle]() { return handle.is_cancelled(); }, make_sby_line_cb(tlabel));
 		} else {
 			std::vector<std::string> task_outs(task_list.size());
 			auto run_one_task = [&](size_t ti) {
@@ -3005,7 +3042,8 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 					fs_utils::escape_shell_arg(sby_file.filename().string()),
 					fs_utils::escape_shell_arg(task_list[ti])
 				);
-				task_outs[ti] = fs_utils::execute_command_sync(cmd, mod_timeout, [&handle]() { return handle.is_cancelled(); });
+				task_outs[ti] = fs_utils::execute_command_sync(
+				    cmd, mod_timeout, [&handle]() { return handle.is_cancelled(); }, make_sby_line_cb(task_list[ti]));
 			};
 			// Only fan out inner task threads for single-module runs; during multi-module runs,
 			// outer module threads already hold worker slots, so acquiring nested slots here can

@@ -9,9 +9,10 @@ namespace tools
 
 std::string manage_task_validator::get_description() const
 {
-	return "Lists, inspects, waits for, or cancels background tasks started by long-running tools. "
+	return "Lists, inspects, tails live logs of, waits for, or cancels background tasks started by long-running tools. "
 	       "Call with no arguments (or action='list') for an instant table of all queued, running, and recent tasks. "
-	       "Pass task_id to inspect/wait for a specific task (defaults to 30s in native TUI or 90s over MCP; pass wait_sec=0 for an instant check) "
+	       "Pass task_id to inspect/wait for a specific task (defaults to 30s in native TUI or 90s over MCP; pass wait_sec=0 for an instant check), "
+	       "action='log' (alias 'tail') with task_id to sneak-peek the last N streamed log lines of a running or finished task, "
 	       "or action='cancel' (alias 'kill') to stop a running or queued task. Full task outputs are persisted at system://tasks/<task_id>.md.";
 }
 
@@ -22,16 +23,20 @@ nlohmann::json manage_task_validator::get_parameters_schema() const
 		{"properties", {
 			{"action", {
 				{"type", "string"},
-				{"enum", {"list", "status", "wait_any", "cancel", "kill"}},
-				{"description", "Optional action: 'list' (default when task_id is omitted), 'status' (default when task_id is provided), 'wait_any' (wait until any active task finishes), or 'cancel'/'kill' to stop task_id."}
+				{"enum", {"list", "status", "wait_any", "log", "tail", "cancel", "kill"}},
+				{"description", "Optional action: 'list' (default when task_id is omitted), 'status' (default when task_id is provided), 'wait_any' (wait until any active task finishes), 'log'/'tail' (show the last N streamed log lines of task_id without waiting), or 'cancel'/'kill' to stop task_id."}
 			}},
 			{"task_id", {
 				{"type", "string"},
-				{"description", "Task ID to inspect, wait for, or cancel (e.g. 'sim-1', 'formal-2', 'build-3'). Required for 'cancel'/'kill'."}
+				{"description", "Task ID to inspect, tail logs for, wait for, or cancel (e.g. 'sim-1', 'formal-2', 'build-3'). Required for 'log'/'tail' and 'cancel'/'kill'."}
 			}},
 			{"wait_sec", {
 				{"type", "integer"},
 				{"description", "Optional seconds to wait for task_id to finish (0..120). Defaults to 0 when task_id is omitted, or environment default (30s native / 90s MCP) when task_id is provided."}
+			}},
+			{"tail_lines", {
+				{"type", "integer"},
+				{"description", "Optional number of recent log lines to return when action is 'log'/'tail' (default: 40, range 1..200)."}
 			}}
 		}},
 		{"required", nlohmann::json::array()}
@@ -44,7 +49,10 @@ std::unordered_map<std::string, std::string> manage_task_validator::get_custom_p
 		{"id", "task_id"},
 		{"TaskId", "task_id"},
 		{"Action", "action"},
-		{"WaitSec", "wait_sec"}
+		{"WaitSec", "wait_sec"},
+		{"TailLines", "tail_lines"},
+		{"lines", "tail_lines"},
+		{"tail", "tail_lines"}
 	};
 }
 
@@ -69,10 +77,12 @@ bool manage_task_validator::validate_args_impl(const nlohmann::json &untrusted_a
 		std::string untrusted_action = untrusted_args["action"].get<std::string>();
 		if (untrusted_action == "kill") {
 			untrusted_action = "cancel";
+		} else if (untrusted_action == "tail") {
+			untrusted_action = "log";
 		}
 		if (untrusted_action != "list" && untrusted_action != "status" && untrusted_action != "wait_any" &&
-		    untrusted_action != "cancel") {
-			out_error = "Parameter 'action' must be one of: 'list', 'status', 'wait_any', 'cancel', 'kill'";
+		    untrusted_action != "log" && untrusted_action != "cancel") {
+			out_error = "Parameter 'action' must be one of: 'list', 'status', 'wait_any', 'log', 'tail', 'cancel', 'kill'";
 			return false;
 		}
 		args_.action = untrusted_action;
@@ -80,13 +90,16 @@ bool manage_task_validator::validate_args_impl(const nlohmann::json &untrusted_a
 		args_.action = args_.task_id.empty() ? "list" : "status";
 	}
 
-	if (args_.action == "cancel" && args_.task_id.empty()) {
-		out_error = "Parameter 'task_id' is required when action is 'cancel'/'kill'";
+	if ((args_.action == "cancel" || args_.action == "log") && args_.task_id.empty()) {
+		out_error = std::format("Parameter 'task_id' is required when action is '{}'", args_.action);
 		return false;
 	}
 
 	if (untrusted_args.contains("wait_sec") && untrusted_args["wait_sec"].is_number_integer()) {
 		args_.wait_sec = std::clamp(untrusted_args["wait_sec"].get<int>(), 0, 120);
+	}
+	if (untrusted_args.contains("tail_lines") && untrusted_args["tail_lines"].is_number_integer()) {
+		args_.tail_lines = static_cast<size_t>(std::clamp(untrusted_args["tail_lines"].get<int>(), 1, 200));
 	}
 
 	return true;

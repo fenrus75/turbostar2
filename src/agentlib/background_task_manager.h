@@ -92,6 +92,7 @@ class background_task_handle
 
 	void set_progress(int64_t current, int64_t total, std::string_view stage = "");
 	void set_stage(std::string_view stage);
+	void append_log_line(std::string_view line);
 	void set_cancel_callback(std::function<void()> cb);
 	bool is_cancelled() const noexcept;
 	std::string_view task_id() const noexcept;
@@ -193,6 +194,11 @@ class background_task_manager
 	std::optional<background_task_info> get_task_info(std::string_view task_id) const;
 	std::vector<background_task_info> list_tasks() const;
 	std::string read_task_output(std::string_view task_id) const;
+	// Returns the last `max_lines` streamed log lines from the task's in-memory ring buffer
+	// (up to 200 lines), or std::nullopt if `task_id` does not exist.
+	std::optional<std::vector<std::string>> tail_task_log(std::string_view task_id,
+	                                                      size_t max_lines = 40,
+	                                                      uint64_t *out_total_lines = nullptr) const;
 	bool task_exists(std::string_view task_id) const;
 
 	// Markdown formatters for manage_task and system://tasks/index.md

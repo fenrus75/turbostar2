@@ -531,6 +531,60 @@ static void test_dynamic_worker_slot_pool_sharing_and_expansion()
 	mgr.clear_for_test();
 }
 
+static void test_live_log_ring_buffer_and_manage_task_log()
+{
+	auto &mgr = agentlib::background_task_manager::get_instance();
+	mgr.clear_for_test();
+	mgr.set_soft_concurrency_limit_for_test(2);
+
+	agentlib::tool_context ctx;
+	std::atomic<bool> logged{false};
+	std::atomic<bool> release{false};
+
+	auto res = mgr.run_with_wait(
+	    "formal", "verilog_formal", "x87_core", 0, false, ctx,
+	    [&](agentlib::background_task_handle &h, std::string &out, std::string &sum) {
+		    h.set_stage("x87_core [bmc]: assertions step 5/20");
+		    for (int i = 1; i <= 250; ++i) {
+			    h.append_log_line(std::format("SBY step line {}", i));
+		    }
+		    logged.store(true, std::memory_order_release);
+		    while (!release.load(std::memory_order_acquire) && !h.is_cancelled()) {
+			    std::this_thread::sleep_for(5ms);
+		    }
+		    out = "PASS";
+		    sum = "done";
+		    return true;
+	    });
+	assert(!res.completed);
+
+	while (!logged.load(std::memory_order_acquire)) {
+		std::this_thread::sleep_for(5ms);
+	}
+
+	uint64_t total_lines = 0;
+	auto tail10 = mgr.tail_task_log(res.task_id, 10, &total_lines);
+	assert(tail10.has_value());
+	assert(total_lines == 250);
+	assert(tail10->size() == 10);
+	assert((*tail10)[0] == "SBY step line 241");
+	assert((*tail10)[9] == "SBY step line 250");
+
+	tools::manage_task_validator val;
+	std::string err;
+	nlohmann::json log_args = {{"action", "tail"}, {"task_id", res.task_id}, {"tail_lines", 3}};
+	assert(val.validate_args(log_args, ctx, err));
+	std::string log_md = val.create_tool(log_args)->execute(ctx);
+	assert(log_md.find("showing last 3 of 250 streamed line(s)") != std::string::npos);
+	assert(log_md.find("SBY step line 248") != std::string::npos);
+	assert(log_md.find("SBY step line 250") != std::string::npos);
+	assert(log_md.find("SBY step line 247") == std::string::npos);
+
+	release.store(true, std::memory_order_release);
+	assert(mgr.wait_for_task(res.task_id, 5).has_value());
+	mgr.clear_for_test();
+}
+
 int main()
 {
 	test_watchdog::setup_watchdog(30);
@@ -545,6 +599,7 @@ int main()
 	test_wait_any_via_manage_task();
 	test_wait_any_drains_already_completed_and_caps_table();
 	test_dynamic_worker_slot_pool_sharing_and_expansion();
+	test_live_log_ring_buffer_and_manage_task_log();
 
 	std::cout << "PASS: test_background_task_manager\n";
 	return 0;
