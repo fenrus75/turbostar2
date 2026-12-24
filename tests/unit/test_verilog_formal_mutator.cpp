@@ -125,6 +125,23 @@ static void test_parameter_extraction_and_injection()
 	// Already parameterized module must not be double-injected
 	std::string second = verilog::verilog_formal_mutator::inject_module_parameters(injected, "cpu_decode", params);
 	assert(second == injected);
+
+	// SystemVerilog package import(s) between module name and `#(...)` (e.g. lsq_8)
+	const std::string sv_import_rtl =
+	    "module lsq_8\n"
+	    "    import fenrus86_pkg::*;\n"
+	    "    import extra_pkg::foo_t;\n"
+	    "#(\n"
+	    "    parameter int ADDR_BITS = 18,\n"
+	    "    parameter int NUM_WB    = 3\n"
+	    ") (\n"
+	    "    input logic clk\n"
+	    ");\n"
+	    "endmodule\n";
+	auto lsq_params = verilog::verilog_formal_mutator::extract_module_parameter_names(sv_import_rtl, "lsq_8");
+	assert(lsq_params.size() == 2);
+	assert(lsq_params[0] == "ADDR_BITS");
+	assert(lsq_params[1] == "NUM_WB");
 }
 
 static void test_normalize_sim_stdout()
@@ -333,6 +350,91 @@ static void test_multi_module_mutsel_rewrite_and_sim_only_report()
 	assert(full_vfs.find("`src/cpu8086_top.sv:42`") != std::string::npos);
 }
 
+static void test_formal_sby_classification_and_gaps_header()
+{
+	verilog::mutation_verdict v = verilog::mutation_verdict::pending;
+	std::string detail;
+
+	// 1. Timeout must resolve as uncovered_timeout (never fall through as formal survivor!)
+	bool resolved = verilog::verilog_formal_mutator::classify_formal_sby_output(
+	    "SBY [mut_bmc] engine_0: starting\nCommand timed out after 60s\nProcess exited with code 124\n",
+	    "bmc+cover", 60, v, detail);
+	assert(resolved);
+	assert(v == verilog::mutation_verdict::uncovered_timeout);
+	assert(detail.find("timed out after 60s") != std::string::npos);
+	assert(verilog::verilog_formal_mutator::verdict_label(v) == "UNCOVERED (formal timeout)");
+
+	// 2. SBY DONE (TIMEOUT) also resolves as uncovered_timeout
+	v = verilog::mutation_verdict::pending;
+	detail.clear();
+	resolved = verilog::verilog_formal_mutator::classify_formal_sby_output(
+	    "SBY [mut_bmc] DONE (TIMEOUT, rc=8)\n", "bmc+cover", 60, v, detail);
+	assert(resolved);
+	assert(v == verilog::mutation_verdict::uncovered_timeout);
+
+	// 3. Prove failure resolves as formal_caught_assert
+	v = verilog::mutation_verdict::pending;
+	detail.clear();
+	resolved = verilog::verilog_formal_mutator::classify_formal_sby_output(
+	    "SBY [mut_prove] Assert failed in fprf_16: formal/fprf_16_props.sv:88\n"
+	    "SBY [mut_prove] DONE (FAIL, rc=2)\n",
+	    "prove", 45, v, detail);
+	assert(resolved);
+	assert(v == verilog::mutation_verdict::formal_caught_assert);
+	assert(detail.find("Assert failed") != std::string::npos);
+
+	// 4. Clean pass returns false (formal survivor)
+	v = verilog::mutation_verdict::pending;
+	detail.clear();
+	resolved = verilog::verilog_formal_mutator::classify_formal_sby_output(
+	    "SBY [mut_bmc] DONE (PASS, rc=0)\nSBY [mut_cover] DONE (PASS, rc=0)\n", "bmc+cover", 60, v, detail);
+	assert(!resolved);
+
+	// 5. Gaps header prints active depth, timeout, prove fallback, and formal timeout count,
+	//    and ranks confirmed uncovered ahead of formal timeout.
+	verilog::module_mutation_report rep;
+	rep.module_name = "fprf_16";
+	rep.has_formal_props = true;
+	rep.formal_depth = 6;
+	rep.per_mutant_timeout_sec = 60;
+	rep.used_prove_fallback = true;
+	rep.total_generated = 5;
+	rep.total_evaluated = 5;
+	rep.formal_caught_assert = 3;
+	rep.uncovered = 1;
+	rep.formal_timeouts = 1;
+
+	verilog::mutation_outcome o_to;
+	o_to.candidate.id = 1;
+	o_to.candidate.mode = "inv";
+	o_to.candidate.wire_name = "slow_sig";
+	o_to.candidate.source_file = "src/fprf_16.sv";
+	o_to.candidate.source_line = 100;
+	o_to.verdict = verilog::mutation_verdict::uncovered_timeout;
+	o_to.detail = "Formal bmc+cover timed out after 60s (inconclusive)";
+	rep.outcomes.push_back(o_to);
+
+	verilog::mutation_outcome o_unc;
+	o_unc.candidate.id = 2;
+	o_unc.candidate.mode = "const0";
+	o_unc.candidate.wire_name = "real_gap";
+	o_unc.candidate.source_file = "src/fprf_16.sv";
+	o_unc.candidate.source_line = 50;
+	o_unc.verdict = verilog::mutation_verdict::uncovered;
+	o_unc.detail = "Diverges on port out";
+	rep.outcomes.push_back(o_unc);
+
+	auto ranked = rep.top_deduplicated_gaps(5);
+	assert(ranked.size() == 2);
+	assert(ranked[0].verdict == verilog::mutation_verdict::uncovered);
+	assert(ranked[1].verdict == verilog::mutation_verdict::uncovered_timeout);
+
+	std::string gaps = verilog::verilog_formal_mutator::format_gaps_markdown(rep, "", 5);
+	assert(gaps.find("`mut_bmc` depth=6, timeout=60s (+ `prove` fallback)") != std::string::npos);
+	assert(gaps.find("**Uncovered**: 2 (1 formal timeout)") != std::string::npos);
+	assert(gaps.find("[UNCOVERED (formal timeout)]") != std::string::npos);
+}
+
 int main()
 {
 	test_watchdog::setup_watchdog();
@@ -346,6 +448,7 @@ int main()
 	test_adaptive_budget_and_timing_cache();
 	test_parallel_run_modules_preserves_order();
 	test_multi_module_mutsel_rewrite_and_sim_only_report();
+	test_formal_sby_classification_and_gaps_header();
 
 	std::cout << "test_verilog_formal_mutator passed!" << std::endl;
 	return 0;

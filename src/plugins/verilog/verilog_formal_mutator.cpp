@@ -515,35 +515,57 @@ bool run_formal_on_mutant(const mutation_run_config &cfg,
 		out_outcome.elapsed_sec += std::chrono::duration<double>(t1 - t0).count();
 	}
 
-	// Check BMC failure first (assert triggered = caught!)
-	if (sby_log_has_fail(out, "bmc")) {
-		out_outcome.verdict = mutation_verdict::formal_caught_assert;
-		out_outcome.detail = extract_first_matching_line(out, "Assert failed");
-		if (out_outcome.detail.empty()) {
-			out_outcome.detail = "Formal BMC assertion failed on mutant";
-		}
+	if (verilog_formal_mutator::classify_formal_sby_output(out, "bmc+cover", cfg.per_mutant_timeout_sec,
+	                                                       out_outcome.verdict, out_outcome.detail)) {
 		fs::remove_all(mdir, ec);
 		return true;
 	}
-	// Check Cover failure (coverpoint became unreachable = caught!)
-	if (sby_log_has_fail(out, "cover")) {
-		out_outcome.verdict = mutation_verdict::formal_caught_cover;
-		out_outcome.detail = extract_first_matching_line(out, "Unreached cover statement");
-		if (out_outcome.detail.empty()) {
-			out_outcome.detail = "Formal coverpoint became unreachable on mutant";
+
+	// K-induction (`prove`) fallback for BMC survivors: catches unbounded invariant violations
+	// (such as state-space properties proven by k-induction beyond reset-based BMC depth) without
+	// paying k-induction cost on the ~80% of mutants already killed by fast BMC.
+	if (cfg.try_prove_on_survivors && !handle.is_cancelled()) {
+		fs::path pdir = mdir / "prove";
+		fs::create_directories(pdir, ec);
+		fs::path prove_sby = pdir / "mut_prove.sby";
+		{
+			std::ofstream sf(prove_sby, std::ios::binary | std::ios::trunc);
+			sf << "[tasks]\nprove\n\n[options]\n";
+			sf << std::format("prove: mode prove\nprove: depth {}\n", cfg.formal_depth);
+			sf << "\n[engines]\n";
+			sf << std::format("smtbmc {}\n", cfg.solver);
+			sf << "\n[script]\n";
+			sf << "read_rtlil prepped.il\n";
+			sf << cand.raw_command << "\n";
+			sf << std::format("prep -top {}\n", cfg.module_name);
+			sf << "\n[files]\n";
+			sf << prepped_il.string() << "\n";
 		}
-		fs::remove_all(mdir, ec);
-		return true;
-	}
-	// Never silently misclassify an SBY execution error as a formal survivor!
-	if (out.find("DONE (ERROR") != std::string::npos || out.find("ERROR: Cell") != std::string::npos) {
-		out_outcome.verdict = mutation_verdict::error;
-		out_outcome.detail = extract_first_matching_line(out, "ERROR:");
-		if (out_outcome.detail.empty()) {
-			out_outcome.detail = "SBY encountered an error applying or verifying this mutant";
+		const int prove_timeout = std::clamp(cfg.per_mutant_timeout_sec, 15, 45);
+		std::string prove_cmd = std::format("cd {} && PATH={} {} -f mut_prove.sby 2>&1",
+		                                    fs_utils::escape_shell_arg(pdir.string()),
+		                                    fs_utils::escape_shell_arg(path_prefix),
+		                                    fs_utils::escape_shell_arg(cfg.sby_bin));
+		std::string prove_out;
+		{
+			scoped_worker_slot slot(cfg.shared_worker_slots, handle);
+			if (!handle.is_cancelled()) {
+				auto t0 = std::chrono::steady_clock::now();
+				prove_out = fs_utils::execute_command_sync(
+				    prove_cmd, prove_timeout, [&handle]() { return handle.is_cancelled(); });
+				auto t1 = std::chrono::steady_clock::now();
+				out_outcome.elapsed_sec += std::chrono::duration<double>(t1 - t0).count();
+			}
 		}
-		fs::remove_all(mdir, ec);
-		return true;
+		if (sby_log_has_fail(prove_out, "prove")) {
+			out_outcome.verdict = mutation_verdict::formal_caught_assert;
+			out_outcome.detail = extract_first_matching_line(prove_out, "Assert failed");
+			if (out_outcome.detail.empty()) {
+				out_outcome.detail = "Formal k-induction (prove) assertion failed on mutant";
+			}
+			fs::remove_all(mdir, ec);
+			return true;
+		}
 	}
 
 	fs::remove_all(mdir, ec);
@@ -1282,6 +1304,8 @@ int verdict_priority(mutation_verdict v) noexcept
 		return 2; // Formal gap + weak TB oracle
 	case mutation_verdict::sim_caught_assert:
 		return 3; // Formal gap, caught by TB assertion
+	case mutation_verdict::uncovered_timeout:
+		return 4; // Formal timed out (inconclusive; ranked below confirmed gaps)
 	default:
 		return 99;
 	}
@@ -1746,6 +1770,19 @@ std::vector<std::string> verilog_formal_mutator::extract_module_parameter_names(
 			while (q < clean.size() && std::isspace(static_cast<unsigned char>(clean[q]))) {
 				++q;
 			}
+			// Skip zero or more SystemVerilog package import clauses before `#(...)`, e.g.:
+			//   module lsq_8 import fenrus86_pkg::*; #(parameter int NUM_WB = 3) (...);
+			while (q + 6 <= clean.size() && clean.compare(q, 6, "import") == 0 &&
+			       (q + 6 == clean.size() || !is_ident_char(clean[q + 6]))) {
+				size_t semi = clean.find(';', q + 6);
+				if (semi == std::string::npos) {
+					break;
+				}
+				q = semi + 1;
+				while (q < clean.size() && std::isspace(static_cast<unsigned char>(clean[q]))) {
+					++q;
+				}
+			}
 			if (q < clean.size() && clean[q] == '#') {
 				++q;
 				while (q < clean.size() && std::isspace(static_cast<unsigned char>(clean[q]))) {
@@ -1933,6 +1970,52 @@ std::string verilog_formal_mutator::inject_module_parameters(std::string_view ve
 	return out;
 }
 
+bool verilog_formal_mutator::classify_formal_sby_output(std::string_view out,
+                                                        std::string_view task_label,
+                                                        int timeout_sec,
+                                                        mutation_verdict &out_verdict,
+                                                        std::string &out_detail)
+{
+	// Check BMC / k-induction prove failure first (assert triggered = caught!)
+	if (sby_log_has_fail(out, "bmc") || sby_log_has_fail(out, "prove")) {
+		out_verdict = mutation_verdict::formal_caught_assert;
+		out_detail = extract_first_matching_line(out, "Assert failed");
+		if (out_detail.empty()) {
+			out_detail = sby_log_has_fail(out, "prove")
+			                 ? "Formal k-induction (prove) assertion failed on mutant"
+			                 : "Formal BMC assertion failed on mutant";
+		}
+		return true;
+	}
+	// Check Cover failure (coverpoint became unreachable = caught!)
+	if (sby_log_has_fail(out, "cover")) {
+		out_verdict = mutation_verdict::formal_caught_cover;
+		out_detail = extract_first_matching_line(out, "Unreached cover statement");
+		if (out_detail.empty()) {
+			out_detail = "Formal coverpoint became unreachable on mutant";
+		}
+		return true;
+	}
+	// Explicit SBY / command timeout: mark as formal timeout (inconclusive) rather than letting
+	// Stage 4 equivalence miter misclassify a CPU-starved timeout as `confirmed non-equiv`.
+	if (out.find("Command timed out") != std::string_view::npos ||
+	    out.find("DONE (TIMEOUT") != std::string_view::npos) {
+		out_verdict = mutation_verdict::uncovered_timeout;
+		out_detail = std::format("Formal {} timed out after {}s (inconclusive)", task_label, timeout_sec);
+		return true;
+	}
+	// Never silently misclassify an SBY execution error as a formal survivor!
+	if (out.find("DONE (ERROR") != std::string_view::npos || out.find("ERROR: Cell") != std::string_view::npos) {
+		out_verdict = mutation_verdict::error;
+		out_detail = extract_first_matching_line(out, "ERROR:");
+		if (out_detail.empty()) {
+			out_detail = "SBY encountered an error applying or verifying this mutant";
+		}
+		return true;
+	}
+	return false;
+}
+
 std::string verilog_formal_mutator::normalize_sim_stdout(std::string_view raw_stdout)
 {
 	std::ostringstream oss;
@@ -1975,6 +2058,8 @@ std::string_view verilog_formal_mutator::verdict_label(mutation_verdict v) noexc
 		return "UNCOVERED (confirmed non-equiv)";
 	case mutation_verdict::uncovered_inconclusive:
 		return "UNCOVERED (eq inconclusive)";
+	case mutation_verdict::uncovered_timeout:
+		return "UNCOVERED (formal timeout)";
 	case mutation_verdict::equivalent:
 		return "EQUIVALENT";
 	case mutation_verdict::pending:
@@ -2104,6 +2189,9 @@ module_mutation_report verilog_formal_mutator::run_module(const mutation_run_con
 	auto start_tp = std::chrono::steady_clock::now();
 	module_mutation_report report;
 	report.module_name = cfg.module_name;
+	report.formal_depth = cfg.formal_depth;
+	report.per_mutant_timeout_sec = cfg.per_mutant_timeout_sec;
+	report.used_prove_fallback = cfg.try_prove_on_survivors;
 
 	report.has_formal_props = !cfg.formal_files.empty();
 	const bool can_run_sim = !cfg.skip_sim && !cfg.testbench_files.empty() && !cfg.verilator_bin.empty();
@@ -2311,6 +2399,10 @@ module_mutation_report verilog_formal_mutator::run_module(const mutation_run_con
 				++report.uncovered_inconclusive;
 				found_gap_keys.insert(o.candidate.dedup_key());
 				break;
+			case mutation_verdict::uncovered_timeout:
+				++report.formal_timeouts;
+				found_gap_keys.insert(o.candidate.dedup_key());
+				break;
 			case mutation_verdict::equivalent:
 				++report.equivalent;
 				break;
@@ -2491,18 +2583,28 @@ std::string verilog_formal_mutator::format_gaps_markdown(const module_mutation_r
 		return oss.str();
 	}
 
+	if (report.has_formal_props && report.formal_depth > 0) {
+		oss << std::format("- **Config**: `mut_bmc` depth={}, timeout={}s{}\n",
+		                   report.formal_depth,
+		                   report.per_mutant_timeout_sec,
+		                   report.used_prove_fallback ? " (+ `prove` fallback)" : "");
+	}
 	oss << std::format("- **Evaluated**: {} of {} generated mutations{} ({:.1f}s)\n",
 	                   report.total_evaluated,
 	                   report.total_generated,
 	                   report.early_stopped ? " *(early-stopped after reaching target findings)*" : "",
 	                   report.elapsed_sec);
+	std::string timeout_note = (report.formal_timeouts > 0)
+	                               ? std::format(" ({} formal timeout)", report.formal_timeouts)
+	                               : std::string{};
 	oss << std::format("- **Formal Caught**: {} ({} assert, {} cover) | **Sim Caught (Formal Gap)**: {} | "
-	                   "**Uncovered**: {} | **Equivalent (Filtered)**: {}\n",
+	                   "**Uncovered**: {}{} | **Equivalent (Filtered)**: {}\n",
 	                   report.formal_caught_count(),
 	                   report.formal_caught_assert,
 	                   report.formal_caught_cover,
 	                   report.sim_caught_count(),
 	                   report.uncovered_count(),
+	                   timeout_note,
 	                   report.equivalent);
 	oss << std::format("- **Score**: Formal **{:.1f}%** | Combined **{:.1f}%**\n",
 	                   report.formal_coverage_pct(),

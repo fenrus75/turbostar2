@@ -30,6 +30,7 @@ enum class mutation_verdict {
 	sim_caught_diff,
 	uncovered,
 	uncovered_inconclusive,
+	uncovered_timeout,
 	equivalent,
 	error
 };
@@ -72,8 +73,12 @@ struct module_mutation_report {
 	int sim_caught_diff{0};
 	int uncovered{0};
 	int uncovered_inconclusive{0};
+	int formal_timeouts{0};
 	int equivalent{0};
 	int errors{0};
+	int formal_depth{0};
+	int per_mutant_timeout_sec{0};
+	bool used_prove_fallback{false};
 	bool early_stopped{false};
 	std::string sim_skip_reason;
 	std::string error_message;
@@ -91,7 +96,7 @@ struct module_mutation_report {
 	}
 	[[nodiscard]] int uncovered_count() const noexcept
 	{
-		return uncovered + uncovered_inconclusive;
+		return uncovered + uncovered_inconclusive + formal_timeouts;
 	}
 	[[nodiscard]] int non_equivalent_count() const noexcept
 	{
@@ -126,6 +131,7 @@ struct mutation_run_config {
 	int seed{1};
 	int per_mutant_timeout_sec{30};
 	int eq_timeout_sec{15};
+	bool try_prove_on_survivors{true}; // Run k-induction `prove` fallback on Stage-2 BMC survivors
 	bool skip_sim{false};
 	bool gaps_mode{false}; // Early-stop once max_findings distinct non-equivalent gaps are found
 	int max_findings{5};
@@ -182,6 +188,14 @@ class verilog_formal_mutator
 	[[nodiscard]] static std::string inject_module_parameters(std::string_view verilog_src,
 	                                                          std::string_view module_name,
 	                                                          std::span<const std::string> param_names);
+
+	// Classify SBY formal output from Stage 2 (`bmc`/`cover`/`prove`) for a single mutant.
+	// Returns true if formal resolved the mutant (caught, timed out, or errored); false if it survived.
+	[[nodiscard]] static bool classify_formal_sby_output(std::string_view out,
+	                                                     std::string_view task_label,
+	                                                     int timeout_sec,
+	                                                     mutation_verdict &out_verdict,
+	                                                     std::string &out_detail);
 
 	// Normalize simulation stdout for golden-vs-mutant comparison (strips volatile VCD/timing lines).
 	[[nodiscard]] static std::string normalize_sim_stdout(std::string_view raw_stdout);

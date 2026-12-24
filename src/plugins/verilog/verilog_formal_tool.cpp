@@ -2675,14 +2675,15 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 			bool depth_from_pragma = false;
 			int mod_timeout = args_.timeout_sec;
 			std::string mod_solver_req = args_.solver;
-			std::string mod_mode_unused = "all";
+			std::string mod_mode = "all";
 			formal_pragma_config pragma;
 			if (!mcfg.formal_files.empty()) {
 				pragma = parse_formal_pragmas(mcfg.formal_files);
 				resolve_module_formal_config(args_, pragma, mod_depth, depth_from_pragma, mod_timeout,
-				                             mod_solver_req, mod_mode_unused);
+				                             mod_solver_req, mod_mode);
 			}
 			mcfg.formal_depth = mod_depth;
+			mcfg.try_prove_on_survivors = (mod_mode == "all" || mod_mode.find("prove") != std::string::npos);
 			std::string resolved_mod_solver = detect_smt_solver(sby_dir, mod_solver_req);
 			mcfg.solver = resolved_mod_solver.empty() ? solver : resolved_mod_solver;
 			mcfg.per_mutant_timeout_sec = std::clamp(mod_timeout / 4, 15, 120);
