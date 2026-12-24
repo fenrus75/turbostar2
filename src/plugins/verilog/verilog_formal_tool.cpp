@@ -942,9 +942,16 @@ std::vector<unpaired_assume_finding> verilog_formal_tool::audit_assume_guarantee
 		return true;
 	};
 
-	// Map consumer_port -> set of (producer_mod, producer_port) and track parent modules
-	std::map<std::string, std::set<std::pair<std::string, std::string>>> port_to_producers;
-	std::set<std::string> consumer_parents;
+	// Track wiring per consumer instance so multi-instance modules (e.g. u_fprf + u_cfrf)
+	// are audited per instance instead of unioning producer ports across instances, and so
+	// parent-module formal guarantees (formal/<parent>_props.sv) can be matched on parent wires.
+	struct consumer_instance_wiring {
+		std::string parent_mod;
+		std::string inst_name;
+		std::map<std::string, std::string> port_to_wire;
+		std::map<std::string, std::set<std::pair<std::string, std::string>>> port_to_producers;
+	};
+	std::vector<consumer_instance_wiring> consumer_instances;
 
 	for (const auto &rf : rtl_files) {
 		std::string err;
@@ -975,6 +982,7 @@ std::vector<unpaired_assume_finding> verilog_formal_tool::audit_assume_guarantee
 			// Parse all known submodule instantiations inside this parent module
 			struct inst_conns {
 				std::string child_mod;
+				std::string inst_name;
 				std::map<std::string, std::string> conns;
 			};
 			std::vector<inst_conns> insts;
@@ -1015,6 +1023,7 @@ std::vector<unpaired_assume_finding> verilog_formal_tool::audit_assume_guarantee
 
 					inst_conns ic;
 					ic.child_mod = child_mod;
+					ic.inst_name = std::string(inst_id);
 					size_t pidx = 0;
 					while (pidx < port_blob.size()) {
 						auto pm = ctre::search<R"(\.([a-zA-Z_][a-zA-Z_0-9]*)\s*\()">(port_blob.data() + pidx, port_blob.data() + port_blob.size());
@@ -1049,21 +1058,25 @@ std::vector<unpaired_assume_finding> verilog_formal_tool::audit_assume_guarantee
 			}
 			for (const auto &ic : insts) {
 				if (ic.child_mod != consumer_module) continue;
-				consumer_parents.insert(parent_mod);
+				consumer_instance_wiring ci;
+				ci.parent_mod = parent_mod;
+				ci.inst_name = ic.inst_name;
 				const auto &pmap = all_mod_ports[ic.child_mod];
 				for (const auto &[pname, expr] : ic.conns) {
 					auto dit = pmap.find(pname);
 					if (dit != pmap.end() && dit->second == "input" && is_simple_ident(expr)) {
+						ci.port_to_wire[pname] = expr;
 						auto wit = wire_drivers.find(expr);
 						if (wit != wire_drivers.end()) {
 							for (const auto &drv : wit->second) {
 								if (drv.first != consumer_module) {
-									port_to_producers[pname].insert(drv);
+									ci.port_to_producers[pname].insert(drv);
 								}
 							}
 						}
 					}
 				}
+				consumer_instances.push_back(std::move(ci));
 			}
 		}
 	}
@@ -1116,118 +1129,137 @@ std::vector<unpaired_assume_finding> verilog_formal_tool::audit_assume_guarantee
 		return s;
 	};
 
-	// Evaluate each consumer assume
-	for (const auto &[st, in_sigs] : relevant_assumes) {
-		std::set<std::string> producers;
-		std::map<std::string, std::set<std::string>> producer_ports;
-		for (const auto &sig : in_sigs) {
-			auto pit = port_to_producers.find(sig);
-			if (pit != port_to_producers.end()) {
-				for (const auto &[pmod, pport] : pit->second) {
-					producers.insert(pmod);
-					producer_ports[pmod].insert(pport);
+	auto asserts_cover_signals = [&](const producer_assert_info &pinfo,
+	                                 const std::set<std::string> &expected_sigs,
+	                                 bool need_mutex) -> bool {
+		if (!pinfo.has_formal_files || expected_sigs.empty()) {
+			return false;
+		}
+		// 1. Direct match: any single assert covers all expected_sigs
+		for (const auto &as : pinfo.asserts) {
+			if (need_mutex && !is_mutex_expr(as.expr)) {
+				continue;
+			}
+			bool covers_all = true;
+			for (const auto &ep : expected_sigs) {
+				if (!as.idents.contains(ep)) {
+					covers_all = false;
+					break;
 				}
 			}
+			if (covers_all) {
+				return true;
+			}
 		}
-
-		// External / top-level boundary inputs (no driving RTL submodule) are expected to have unpaired assumes.
-		if (producers.empty()) {
-			continue;
+		// 2. Implicit mutual exclusion via distinct state-equality asserts
+		if (need_mutex && expected_sigs.size() >= 2) {
+			std::string common_var;
+			std::set<std::string> seen_consts;
+			bool all_state_eq = true;
+			for (const auto &ep : expected_sigs) {
+				auto sit = pinfo.state_eq_outputs.find(ep);
+				if (sit == pinfo.state_eq_outputs.end()) {
+					all_state_eq = false;
+					break;
+				}
+				if (common_var.empty()) {
+					common_var = sit->second.first;
+				} else if (common_var != sit->second.first) {
+					all_state_eq = false;
+					break;
+				}
+				if (!seen_consts.insert(sit->second.second).second) {
+					all_state_eq = false;
+					break;
+				}
+			}
+			if (all_state_eq && seen_consts.size() == expected_sigs.size()) {
+				return true;
+			}
 		}
+		return false;
+	};
 
-		if (producers.size() == 1) {
-			const std::string &pmod = *producers.begin();
-			const auto &expected_ports = producer_ports[pmod];
-			const auto &pinfo = get_producer_info(pmod);
+	// Evaluate each consumer assume independently per consumer instance
+	const bool multi_instance = (consumer_instances.size() > 1);
+	for (const auto &[st, in_sigs] : relevant_assumes) {
+		const bool need_mutex = is_mutex_expr(st.expr);
+		for (const auto &ci : consumer_instances) {
+			std::set<std::string> producers;
+			std::map<std::string, std::set<std::string>> producer_ports;
+			std::set<std::string> parent_wires;
+			bool has_untraced_parent_sig = false;
 
-			if (!pinfo.has_formal_files) {
-				findings.push_back({
-					std::string(consumer_module),
-					st.file_rel,
-					st.line,
-					st.expr,
-					std::format("Producer `{}` has no `formal/{}_props.sv` to guarantee {}", pmod, pmod, join_backtick(expected_ports))
-				});
+			for (const auto &sig : in_sigs) {
+				if (auto wit = ci.port_to_wire.find(sig); wit != ci.port_to_wire.end()) {
+					parent_wires.insert(wit->second);
+				}
+				auto pit = ci.port_to_producers.find(sig);
+				if (pit != ci.port_to_producers.end() && !pit->second.empty()) {
+					for (const auto &[pmod, pport] : pit->second) {
+						producers.insert(pmod);
+						producer_ports[pmod].insert(pport);
+					}
+				} else if (ci.port_to_wire.contains(sig)) {
+					// Signal is wired in parent to glue/mux logic rather than a single sibling submodule output
+					has_untraced_parent_sig = true;
+				}
+			}
+
+			// External / top-level boundary inputs (no driving RTL submodule) are expected to have unpaired assumes.
+			if (producers.empty()) {
 				continue;
 			}
 
-			// 1. Direct match: any single assert in producer covers all expected_ports
-			//    When the consumer assume is a mutual-exclusion check ($countones <= 1 or !(a && b)),
-			//    require the matching producer assert to also be a mutual-exclusion check so an unrelated
-			//    assert (e.g. `assert (!is_halt || !(a || b || c))`) cannot falsely satisfy a mutex assume.
-			const bool need_mutex = is_mutex_expr(st.expr);
-			bool matched = false;
-			for (const auto &as : pinfo.asserts) {
-				if (need_mutex && !is_mutex_expr(as.expr)) {
+			const std::string inst_tag = multi_instance ? std::format(" (instance `{}`)", ci.inst_name) : "";
+			const auto &parent_info = get_producer_info(ci.parent_mod);
+
+			// Parent-module formal assertion covering all connected parent wires satisfies cross-module invariants
+			if (asserts_cover_signals(parent_info, parent_wires, need_mutex)) {
+				continue;
+			}
+
+			if (producers.size() == 1 && !has_untraced_parent_sig) {
+				const std::string &pmod = *producers.begin();
+				const auto &expected_ports = producer_ports[pmod];
+				const auto &pinfo = get_producer_info(pmod);
+
+				if (!pinfo.has_formal_files) {
+					findings.push_back({
+						std::string(consumer_module),
+						st.file_rel,
+						st.line,
+						st.expr,
+						std::format("Producer `{}`{} has no `formal/{}_props.sv` to guarantee {}",
+						            pmod, inst_tag, pmod, join_backtick(expected_ports))
+					});
 					continue;
 				}
-				bool covers_all = true;
-				for (const auto &ep : expected_ports) {
-					if (!as.idents.contains(ep)) {
-						covers_all = false;
-						break;
-					}
-				}
-				if (covers_all) {
-					matched = true;
-					break;
-				}
-			}
 
-			// 2. Implicit mutual exclusion: for mutex assumes, check if producer asserts
-			//    `port_i == (same_state_var == distinct_const_i)` for every port in expected_ports
-			if (!matched && need_mutex && expected_ports.size() >= 2) {
-				std::string common_var;
-				std::set<std::string> seen_consts;
-				bool all_state_eq = true;
-				for (const auto &ep : expected_ports) {
-					auto sit = pinfo.state_eq_outputs.find(ep);
-					if (sit == pinfo.state_eq_outputs.end()) {
-						all_state_eq = false;
-						break;
-					}
-					if (common_var.empty()) {
-						common_var = sit->second.first;
-					} else if (common_var != sit->second.first) {
-						all_state_eq = false;
-						break;
-					}
-					if (!seen_consts.insert(sit->second.second).second) {
-						all_state_eq = false;
-						break;
-					}
+				if (!asserts_cover_signals(pinfo, expected_ports, need_mutex)) {
+					findings.push_back({
+						std::string(consumer_module),
+						st.file_rel,
+						st.line,
+						st.expr,
+						std::format("Producer `{}`{} has no matching `assert` covering {}",
+						            pmod, inst_tag, join_backtick(expected_ports))
+					});
 				}
-				if (all_state_eq && seen_consts.size() == expected_ports.size()) {
-					matched = true;
+			} else {
+				// Spans multiple producers (or a producer + parent glue/mux logic): requires parent-level formal coverage
+				if (!parent_info.has_formal_files) {
+					std::string span_desc = (producers.size() > 1)
+					                            ? std::format("multiple producers ({})", join_backtick(producers))
+					                            : std::format("producer {} + parent `{}` glue", join_backtick(producers), ci.parent_mod);
+					findings.push_back({
+						std::string(consumer_module),
+						st.file_rel,
+						st.line,
+						st.expr,
+						std::format("Spans {}{} with no parent-level formal `assert`", span_desc, inst_tag)
+					});
 				}
-			}
-
-			if (!matched) {
-				findings.push_back({
-					std::string(consumer_module),
-					st.file_rel,
-					st.line,
-					st.expr,
-					std::format("Producer `{}` has no matching `assert` covering {}", pmod, join_backtick(expected_ports))
-				});
-			}
-		} else {
-			// Spans multiple producers: check if any parent module has a formal property file covering it
-			bool parent_has_formal = false;
-			for (const auto &par : consumer_parents) {
-				if (bindings.contains(par) && !bindings[par].empty()) {
-					parent_has_formal = true;
-					break;
-				}
-			}
-			if (!parent_has_formal) {
-				findings.push_back({
-					std::string(consumer_module),
-					st.file_rel,
-					st.line,
-					st.expr,
-					std::format("Spans multiple producers ({}) with no parent-level formal `assert`", join_backtick(producers))
-				});
 			}
 		}
 	}

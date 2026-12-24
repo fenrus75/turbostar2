@@ -2490,6 +2490,112 @@ void test_asic_tool_and_pdk_detection(const fs::path &tmp_dir)
 		const std::string pmd = verilog::verilog_area_analyzer::format_summary_markdown(r_d1);
 		assert(pmd.find("*(via `case` at line 3)*") != std::string::npos);
 	}
+
+	// Verify audit_assume_guarantee_pairs handles multi-instance consumers (u_fprf / u_cfrf),
+	// parent-module formal guarantees, and producer + parent-glue cross-module assumes.
+	{
+		const fs::path ag = tmp_dir / "ag_multi_inst";
+		std::error_code ec;
+		fs::remove_all(ag, ec);
+		fs::create_directories(ag / "src", ec);
+		fs::create_directories(ag / "formal", ec);
+
+		const fs::path fprf_sv = ag / "src" / "fprf_16.sv";
+		const fs::path ren_sv = ag / "src" / "rename_2w.sv";
+		const fs::path rob_sv = ag / "src" / "rob_16.sv";
+		const fs::path core_sv = ag / "src" / "core.sv";
+		const fs::path fprf_p = ag / "formal" / "fprf_16_props.sv";
+		const fs::path ren_p = ag / "formal" / "rename_2w_props.sv";
+		const fs::path rob_p = ag / "formal" / "rob_16_props.sv";
+		const fs::path core_p = ag / "formal" / "core_props.sv";
+
+		write_text_file(fprf_sv,
+		    "module fprf_16 (input logic clk, input logic rst, input logic alloc0_en, input logic [3:0] alloc0_fpreg, "
+		    "input logic wb0_en, input logic [3:0] wb0_fpreg, input logic com0_free_en, input logic [3:0] com0_free_fpreg, "
+		    "input logic wb1_en, input logic [3:0] wb1_fpreg);\nendmodule\n");
+		write_text_file(ren_sv,
+		    "module rename_2w (input logic clk, output logic fprf_alloc0_en, output logic [3:0] fprf_alloc0_fpreg, "
+		    "output logic cfrf_alloc0_en, output logic [3:0] cfrf_alloc0_fpreg);\nendmodule\n");
+		write_text_file(rob_sv,
+		    "module rob_16 (input logic clk, output logic fcom0_free_en, output logic [3:0] fcom0_free_fpreg, "
+		    "output logic cfcom0_free_en, output logic [3:0] cfcom0_free_fpreg, "
+		    "output logic wb_fprf_en, output logic [3:0] wb_fprf_fpreg, "
+		    "output logic wb_cfrf_en, output logic [3:0] wb_cfrf_fpreg);\nendmodule\n");
+		write_text_file(core_sv,
+		    "module core (input logic clk, input logic rst);\n"
+		    "  logic w_fa_en, w_ca_en, w_ff_en, w_cf_en, w_fw_en, w_cw_en, cdb1_en;\n"
+		    "  logic [3:0] w_fa_r, w_ca_r, w_ff_r, w_cf_r, w_fw_r, w_cw_r, cdb1_r;\n"
+		    "  assign cdb1_en = 1'b0; assign cdb1_r = 4'd0;\n"
+		    "  rename_2w u_ren (.clk(clk), .fprf_alloc0_en(w_fa_en), .fprf_alloc0_fpreg(w_fa_r), "
+		    ".cfrf_alloc0_en(w_ca_en), .cfrf_alloc0_fpreg(w_ca_r));\n"
+		    "  rob_16 u_rob (.clk(clk), .fcom0_free_en(w_ff_en), .fcom0_free_fpreg(w_ff_r), "
+		    ".cfcom0_free_en(w_cf_en), .cfcom0_free_fpreg(w_cf_r), "
+		    ".wb_fprf_en(w_fw_en), .wb_fprf_fpreg(w_fw_r), .wb_cfrf_en(w_cw_en), .wb_cfrf_fpreg(w_cw_r));\n"
+		    "  fprf_16 u_fprf (.clk(clk), .rst(rst), .alloc0_en(w_fa_en), .alloc0_fpreg(w_fa_r), "
+		    ".wb0_en(w_fw_en), .wb0_fpreg(w_fw_r), .com0_free_en(w_ff_en), .com0_free_fpreg(w_ff_r), "
+		    ".wb1_en(cdb1_en), .wb1_fpreg(cdb1_r));\n"
+		    "  fprf_16 u_cfrf (.clk(clk), .rst(rst), .alloc0_en(w_ca_en), .alloc0_fpreg(w_ca_r), "
+		    ".wb0_en(w_cw_en), .wb0_fpreg(w_cw_r), .com0_free_en(w_cf_en), .com0_free_fpreg(w_cf_r), "
+		    ".wb1_en(cdb1_en), .wb1_fpreg(cdb1_r));\n"
+		    "endmodule\n");
+
+		write_text_file(fprf_p,
+		    "module fprf_16_props (input logic clk, input logic rst, input logic alloc0_en, input logic [3:0] alloc0_fpreg, "
+		    "input logic wb0_en, input logic [3:0] wb0_fpreg, input logic com0_free_en, input logic [3:0] com0_free_fpreg, "
+		    "input logic wb1_en, input logic [3:0] wb1_fpreg);\n"
+		    "  always_comb if (!rst) begin\n"
+		    "    assume (!alloc0_en || (alloc0_fpreg != 4'd0));\n"
+		    "    assume (!wb0_en || (wb0_fpreg != 4'd0));\n"
+		    "    assume (!(com0_free_en && wb1_en) || (com0_free_fpreg != wb1_fpreg));\n"
+		    "  end\n"
+		    "endmodule\n"
+		    "bind fprf_16 fprf_16_props u_p (.*);\n");
+		// Separate per-instance asserts in rename_2w_props
+		write_text_file(ren_p,
+		    "module rename_2w_props (input logic clk, input logic fprf_alloc0_en, input logic [3:0] fprf_alloc0_fpreg, "
+		    "input logic cfrf_alloc0_en, input logic [3:0] cfrf_alloc0_fpreg);\n"
+		    "  always_comb begin\n"
+		    "    assert (!fprf_alloc0_en || (fprf_alloc0_fpreg != 4'd0));\n"
+		    "    assert (!cfrf_alloc0_en || (cfrf_alloc0_fpreg != 4'd0));\n"
+		    "  end\n"
+		    "endmodule\n"
+		    "bind rename_2w rename_2w_props u_rp (.*);\n");
+		// rob_16_props intentionally does NOT assert wb0/free!=wb1 (those live in parent core_props)
+		write_text_file(rob_p,
+		    "module rob_16_props (input logic clk);\nendmodule\n"
+		    "bind rob_16 rob_16_props u_robp (.*);\n");
+		// Parent core_props asserts wb0 and free != wb1 on the connected parent wires
+		write_text_file(core_p,
+		    "module core_props (input logic clk, input logic w_fw_en, input logic [3:0] w_fw_r, "
+		    "input logic w_cw_en, input logic [3:0] w_cw_r, input logic w_ff_en, input logic [3:0] w_ff_r, "
+		    "input logic w_cf_en, input logic [3:0] w_cf_r, input logic cdb1_en, input logic [3:0] cdb1_r);\n"
+		    "  always_comb begin\n"
+		    "    assert (!w_fw_en || (w_fw_r != 4'd0));\n"
+		    "    assert (!w_cw_en || (w_cw_r != 4'd0));\n"
+		    "    assert (!(w_ff_en && cdb1_en) || (w_ff_r != cdb1_r));\n"
+		    "    assert (!(w_cf_en && cdb1_en) || (w_cf_r != cdb1_r));\n"
+		    "  end\n"
+		    "endmodule\n"
+		    "bind core core_props u_cp (.*);\n");
+
+		std::vector<std::string> rtl = {fprf_sv.string(), ren_sv.string(), rob_sv.string(), core_sv.string()};
+		std::vector<std::string> frm = {fprf_p.string(), ren_p.string(), rob_p.string(), core_p.string()};
+
+		auto gaps = tools::verilog_formal_tool::audit_assume_guarantee_pairs("fprf_16", rtl, frm, ag.string());
+		assert(gaps.empty());
+
+		// Drop ONLY u_cfrf's alloc0 assert in rename_2w_props -> must flag 1 gap naming `u_cfrf`!
+		write_text_file(ren_p,
+		    "module rename_2w_props (input logic clk, input logic fprf_alloc0_en, input logic [3:0] fprf_alloc0_fpreg);\n"
+		    "  always_comb assert (!fprf_alloc0_en || (fprf_alloc0_fpreg != 4'd0));\n"
+		    "endmodule\n"
+		    "bind rename_2w rename_2w_props u_rp (.*);\n");
+		auto gaps_one = tools::verilog_formal_tool::audit_assume_guarantee_pairs("fprf_16", rtl, frm, ag.string());
+		assert(gaps_one.size() == 1);
+		assert(gaps_one[0].reason.find("u_cfrf") != std::string::npos);
+		assert(gaps_one[0].reason.find("cfrf_alloc0_en") != std::string::npos);
+		assert(gaps_one[0].reason.find("fprf_alloc0_en") == std::string::npos);
+	}
 }
 
 } // namespace
