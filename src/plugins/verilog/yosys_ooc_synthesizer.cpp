@@ -412,7 +412,7 @@ bool yosys_ooc_synthesizer::synthesize(const yosys_ooc_options &opts, yosys_ooc_
 	const std::string elab_cmd = std::format(
 	    "{}{} -q -p {}",
 	    fs_utils::escape_shell_arg(yosys_bin),
-	    opts.use_slang ? " -m slang" : "",
+	    opts.use_slang ? fpga_project_settings::yosys_slang_cli_flag(yosys_bin) : std::string_view{},
 	    fs_utils::escape_shell_arg(elab_script));
 
 	std::string elab_out = fs_utils::execute_command_sync(elab_cmd, opts.timeout_sec, opts.is_cancelled);

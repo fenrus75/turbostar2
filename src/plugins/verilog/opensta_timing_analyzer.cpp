@@ -792,7 +792,7 @@ bool opensta_timing_analyzer::synthesize_and_analyze(
 		        : std::format("read_verilog -sv{}{}", inc_flags, file_args);
 		const std::string cmd = std::format("{}{} -q -p {} 2>&1",
 		                                    fs_utils::escape_shell_arg(yosys_bin),
-		                                    use_slang ? " -m slang" : "",
+		                                    use_slang ? fpga_project_settings::yosys_slang_cli_flag(yosys_bin) : std::string_view{},
 		                                    fs_utils::escape_shell_arg(std::format("{}; {}", read_cmd, synth_pass)));
 		std::string y_out;
 		{

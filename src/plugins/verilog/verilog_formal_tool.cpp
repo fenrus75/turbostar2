@@ -2353,7 +2353,7 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 				sf << std::format("smtbmc {}\n\n", solver);
 				sf << "[script]\n";
 				if (use_slang_eq) {
-					sf << "plugin -i slang\n";
+					sf << verilog::fpga_project_settings::yosys_slang_script_prefix(find_tool_with_prefix(sby_dir, "yosys"));
 					sf << std::format("read_slang --single-unit --keep-hierarchy{}{} --top {}{}\n", gold_inc_flags, param_slang, mod, gold_args);
 				} else {
 					sf << std::format("read_verilog -sv{}{}\n", gold_inc_flags, gold_args);
@@ -3062,7 +3062,7 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 				for (const auto &[pk, pv] : mod_parameters) {
 					param_args += std::format(" -G {}={}", pk, pv);
 				}
-				sf << "plugin -i slang\n";
+				sf << verilog::fpga_project_settings::yosys_slang_script_prefix(find_tool_with_prefix(sby_dir, "yosys"));
 				sf << std::format("read_slang --single-unit{}{} --top {} -DFORMAL{}\n", inc_flags, param_args, mod, file_args);
 				diag_yosys_read_cmd = std::format("read_slang --single-unit{}{} --top {} -DFORMAL{}",
 				                                  inc_flags, param_args, mod, abs_file_args);
@@ -3360,7 +3360,7 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 						    "cd {} && {}{} -p {} 2>&1",
 						    fs_utils::escape_shell_arg(mod_work.string()),
 						    fs_utils::escape_shell_arg(yosys_bin),
-						    use_slang ? " -m slang" : "",
+						    use_slang ? verilog::fpga_project_settings::yosys_slang_cli_flag(yosys_bin) : std::string_view{},
 						    fs_utils::escape_shell_arg(diag_script));
 						std::string diag_out = fs_utils::execute_command_sync(
 						    diag_cmd, 30, [&handle]() { return handle.is_cancelled(); });

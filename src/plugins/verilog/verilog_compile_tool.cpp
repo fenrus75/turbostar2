@@ -1313,7 +1313,8 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 	        ? std::format("read_slang --single-unit{}{} --top {}{}",
 	                      effective_no_flatten ? " --keep-hierarchy" : "", yosys_inc_flags, target_mod, yosys_file_args)
 	        : std::format("read_verilog -sv{}{}", yosys_inc_flags, yosys_file_args);
-	const std::string yosys_module_flag = use_slang ? " -m slang" : "";
+	const std::string yosys_module_flag(
+	    use_slang ? verilog::fpga_project_settings::yosys_slang_cli_flag(yosys_bin) : std::string_view{});
 
 	std::string y_out;
 	bool ran_ooc = false;

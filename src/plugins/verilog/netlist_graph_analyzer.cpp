@@ -2792,7 +2792,7 @@ bool netlist_graph_analyzer::synthesize_and_load(std::string_view module_name, s
 	}
 	std::string cmd = std::format("{}{} -q -p {} 2>&1",
 	                              fs_utils::escape_shell_arg(yosys_bin),
-	                              use_slang ? " -m slang" : "",
+	                              use_slang ? fpga_project_settings::yosys_slang_cli_flag(yosys_bin) : std::string_view{},
 	                              fs_utils::escape_shell_arg(script));
 
 	std::string yosys_out;

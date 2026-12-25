@@ -384,13 +384,13 @@ std::string fpga_project_settings::format_yosys_include_flags(std::span<const st
 	return out;
 }
 
-bool fpga_project_settings::yosys_supports_slang(std::string_view yosys_bin)
+yosys_slang_mode fpga_project_settings::yosys_detect_slang_mode(std::string_view yosys_bin)
 {
 	if (yosys_bin.empty()) {
-		return false;
+		return yosys_slang_mode::none;
 	}
 	static std::mutex cache_mutex;
-	static std::map<std::string, bool> cache;
+	static std::map<std::string, yosys_slang_mode> cache;
 	std::string key(yosys_bin);
 	{
 		std::lock_guard<std::mutex> lock(cache_mutex);
@@ -399,18 +399,48 @@ bool fpga_project_settings::yosys_supports_slang(std::string_view yosys_bin)
 		}
 	}
 
-	std::string slang_cmd = fs_utils::format_command(
-		"{} -m slang -q -p \"help read_slang\" >/dev/null 2>&1 && echo SLANG_OK",
+	// 1. Check built-in `read_slang` first (Yosys 0.72+ / oss-cad-suite 2026+ integrates slang natively
+	//    and no longer ships `plugins/slang.so`, so `-m slang` fails on those builds).
+	std::string builtin_cmd = fs_utils::format_command(
+		"{} -q -p \"help read_slang\" >/dev/null 2>&1 && echo SLANG_BUILTIN",
 		key
 	);
-	std::string slang_out = fs_utils::execute_command_sync(slang_cmd, 2000);
-	const bool supported = (slang_out.find("SLANG_OK") != std::string::npos);
+	std::string builtin_out = fs_utils::execute_command_sync(builtin_cmd, 10);
+	yosys_slang_mode mode = yosys_slang_mode::none;
+	if (builtin_out.find("SLANG_BUILTIN") != std::string::npos) {
+		mode = yosys_slang_mode::builtin;
+	} else {
+		// 2. Fallback: older oss-cad-suite builds ship `read_slang` as a loadable plugin (`-m slang`).
+		std::string plugin_cmd = fs_utils::format_command(
+			"{} -m slang -q -p \"help read_slang\" >/dev/null 2>&1 && echo SLANG_PLUGIN",
+			key
+		);
+		std::string plugin_out = fs_utils::execute_command_sync(plugin_cmd, 10);
+		if (plugin_out.find("SLANG_PLUGIN") != std::string::npos) {
+			mode = yosys_slang_mode::plugin;
+		}
+	}
 
 	{
 		std::lock_guard<std::mutex> lock(cache_mutex);
-		cache[key] = supported;
+		cache[key] = mode;
 	}
-	return supported;
+	return mode;
+}
+
+bool fpga_project_settings::yosys_supports_slang(std::string_view yosys_bin)
+{
+	return yosys_detect_slang_mode(yosys_bin) != yosys_slang_mode::none;
+}
+
+std::string_view fpga_project_settings::yosys_slang_cli_flag(std::string_view yosys_bin)
+{
+	return (yosys_detect_slang_mode(yosys_bin) == yosys_slang_mode::plugin) ? " -m slang" : "";
+}
+
+std::string_view fpga_project_settings::yosys_slang_script_prefix(std::string_view yosys_bin)
+{
+	return (yosys_detect_slang_mode(yosys_bin) == yosys_slang_mode::plugin) ? "plugin -i slang\n" : "";
 }
 
 bool fpga_project_settings::verilator_supports_covergroups(std::string_view verilator_bin)
@@ -777,7 +807,9 @@ fpga_system_tools fpga_project_settings::detect_system_tools(std::string_view co
 		}
 		tools.yosys_version = probe_tool_version(tools.yosys_path, "-V");
 		if (!tools.yosys_path.empty()) {
-			tools.yosys_has_slang = yosys_supports_slang(tools.yosys_path);
+			const auto slang_mode = yosys_detect_slang_mode(tools.yosys_path);
+			tools.yosys_slang = slang_mode;
+			tools.yosys_has_slang = (slang_mode != yosys_slang_mode::none);
 		}
 		tools.sby_version = probe_tool_version(tools.sby_path, "--version");
 		if (!tools.opensta_path.empty()) {
@@ -1469,9 +1501,13 @@ std::string fpga_project_settings::format_summary(const fpga_target_config &cfg,
 	{
 		std::string yosys_line = fmt_tool_entry(tools.yosys_path, tools.yosys_version);
 		if (!tools.yosys_path.empty() && tools.yosys_has_slang.has_value()) {
-			yosys_line += *tools.yosys_has_slang
-				? " — `slang` (`read_slang`) plugin available"
-				: " — `slang` (`read_slang`) plugin not found (SV `bind` / formal falls back to `read -sv`)";
+			if (tools.yosys_slang.has_value() && *tools.yosys_slang == yosys_slang_mode::builtin) {
+				yosys_line += " — `read_slang` built-in";
+			} else if (*tools.yosys_has_slang) {
+				yosys_line += " — `slang` (`read_slang`) plugin available";
+			} else {
+				yosys_line += " — `read_slang` not found (SV `bind` / formal falls back to `read -sv`)";
+			}
 		}
 		md += std::format("- **Yosys**: {}\n", yosys_line);
 	}

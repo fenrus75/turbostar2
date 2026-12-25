@@ -50,6 +50,12 @@ struct detected_asic_pdk {
 	bool has_sram{false};     // True if libs.ref contains hard SRAM macro libraries (*sram*)
 };
 
+enum class yosys_slang_mode {
+	none,    // `read_slang` is unavailable
+	builtin, // `read_slang` is compiled directly into `yosys` (Yosys 0.72+ / oss-cad-suite 2026+)
+	plugin,  // `read_slang` requires `-m slang` / `plugin -i slang` (older oss-cad-suite)
+};
+
 /**
  * @brief Discovered hardware EDA tools installed on the host system.
  */
@@ -66,7 +72,8 @@ struct fpga_system_tools {
 	// Synthesis & place-and-route toolchain
 	std::string yosys_path;
 	std::string yosys_version;
-	std::optional<bool> yosys_has_slang; // Probed when probe_versions=true: whether `yosys -m slang` supports `read_slang`
+	std::optional<bool> yosys_has_slang;         // Probed when probe_versions=true: whether `yosys` supports `read_slang` (built-in or plugin)
+	std::optional<yosys_slang_mode> yosys_slang; // Built-in vs loadable plugin vs none
 	std::string nextpnr_ice40_path;
 	std::string nextpnr_generic_path;
 	std::string nextpnr_ecp5_path;
@@ -189,8 +196,18 @@ public:
 	// skipping any path containing disallowed control or injection characters.
 	static std::string format_yosys_include_flags(std::span<const std::string> include_dirs);
 
-	// Cached probe for whether `yosys_bin -m slang` supports `read_slang`.
+	// Cached 3-state probe for how `yosys_bin` provides `read_slang` (built-in in Yosys 0.72+,
+	// loadable `-m slang` / `plugin -i slang` in older oss-cad-suite builds, or unavailable).
+	static yosys_slang_mode yosys_detect_slang_mode(std::string_view yosys_bin);
+
+	// Cached probe for whether `yosys_bin` supports `read_slang` (either built-in or via plugin).
 	static bool yosys_supports_slang(std::string_view yosys_bin);
+
+	// Returns `" -m slang"` when `yosys_bin` needs the loadable plugin, or `""` when built-in/absent.
+	static std::string_view yosys_slang_cli_flag(std::string_view yosys_bin);
+
+	// Returns `"plugin -i slang\n"` when `yosys_bin` needs the loadable plugin, or `""` when built-in/absent.
+	static std::string_view yosys_slang_script_prefix(std::string_view yosys_bin);
 
 	// Cached probe for whether `verilator_bin` supports SystemVerilog `covergroup` / `coverpoint`.
 	static bool verilator_supports_covergroups(std::string_view verilator_bin);

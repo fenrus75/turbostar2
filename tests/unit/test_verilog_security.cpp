@@ -2615,6 +2615,48 @@ void test_formal_param_pragma(const fs::path &tmp_dir)
 	assert(!pragma.parameters.contains("BAD_VAL"));
 }
 
+void test_yosys_slang_mode_detection(const fs::path & /*tmp_dir*/)
+{
+	// Use project tmp dir rather than /tmp because execute_command_sync's build sandbox isolates /tmp.
+	const fs::path probe_dir = fs::path(fs_utils::get_project_tmp_dir()) / "test_yosys_slang_mode";
+	std::error_code dir_ec;
+	fs::remove_all(probe_dir, dir_ec);
+	fs::create_directories(probe_dir, dir_ec);
+
+	auto make_fake_yosys = [&](const std::string &name, const std::string &body) -> std::string {
+		const fs::path p = probe_dir / name;
+		write_text_file(p, "#!/bin/sh\n" + body + "\n");
+		std::error_code ec;
+		fs::permissions(p, fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec, ec);
+		return p.string();
+	};
+
+	// 1. Built-in read_slang (Yosys 0.72+): succeeds without -m slang, fails with -m slang
+	const std::string y_builtin = make_fake_yosys(
+	    "fake_yosys_builtin.sh",
+	    "for a in \"$@\"; do [ \"$a\" = \"-m\" ] && exit 1; done; exit 0");
+	assert(verilog::fpga_project_settings::yosys_detect_slang_mode(y_builtin) == verilog::yosys_slang_mode::builtin);
+	assert(verilog::fpga_project_settings::yosys_supports_slang(y_builtin));
+	assert(verilog::fpga_project_settings::yosys_slang_cli_flag(y_builtin).empty());
+	assert(verilog::fpga_project_settings::yosys_slang_script_prefix(y_builtin).empty());
+
+	// 2. Plugin read_slang (older oss-cad-suite): fails without -m slang, succeeds with -m slang
+	const std::string y_plugin = make_fake_yosys(
+	    "fake_yosys_plugin.sh",
+	    "for a in \"$@\"; do [ \"$a\" = \"-m\" ] && exit 0; done; exit 1");
+	assert(verilog::fpga_project_settings::yosys_detect_slang_mode(y_plugin) == verilog::yosys_slang_mode::plugin);
+	assert(verilog::fpga_project_settings::yosys_supports_slang(y_plugin));
+	assert(verilog::fpga_project_settings::yosys_slang_cli_flag(y_plugin) == " -m slang");
+	assert(verilog::fpga_project_settings::yosys_slang_script_prefix(y_plugin) == "plugin -i slang\n");
+
+	// 3. No slang support at all
+	const std::string y_none = make_fake_yosys("fake_yosys_none.sh", "exit 1");
+	assert(verilog::fpga_project_settings::yosys_detect_slang_mode(y_none) == verilog::yosys_slang_mode::none);
+	assert(!verilog::fpga_project_settings::yosys_supports_slang(y_none));
+	assert(verilog::fpga_project_settings::yosys_slang_cli_flag(y_none).empty());
+	assert(verilog::fpga_project_settings::yosys_slang_script_prefix(y_none).empty());
+}
+
 } // namespace
 
 int main()
@@ -2652,6 +2694,7 @@ int main()
 	test_area_info_git_ref(tmp_dir);
 	test_asic_tool_and_pdk_detection(tmp_dir);
 	test_formal_param_pragma(tmp_dir);
+	test_yosys_slang_mode_detection(tmp_dir);
 
 	fs::remove_all(tmp_dir, ec);
 	std::cout << "All test_verilog_security tests passed!\n";

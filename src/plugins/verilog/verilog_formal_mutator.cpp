@@ -372,7 +372,7 @@ std::vector<mutation_candidate> generate_mutations(const mutation_run_config &cf
 			for (const auto &[pk, pv] : cfg.parameters) {
 				param_args += std::format(" -G {}={}", pk, pv);
 			}
-			sf << "plugin -i slang\n";
+			sf << fpga_project_settings::yosys_slang_script_prefix(cfg.yosys_bin);
 			sf << std::format("read_slang --single-unit --keep-hierarchy{}{} --top {} -DFORMAL{}\n", inc_flags, param_args, cfg.module_name, file_args);
 		} else {
 			sf << std::format("read_verilog -sv -formal{}{}\n", inc_flags, file_args);

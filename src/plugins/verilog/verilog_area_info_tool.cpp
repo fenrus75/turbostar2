@@ -413,7 +413,7 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 				const std::string cmd = std::format(
 				    "{}{} -q -p {} 2>&1",
 				    fs_utils::escape_shell_arg(yosys_bin),
-				    use_slang ? " -m slang" : "",
+				    use_slang ? verilog::fpga_project_settings::yosys_slang_cli_flag(yosys_bin) : std::string_view{},
 				    fs_utils::escape_shell_arg(std::format("{}; {}", read_cmd, synth_pass)));
 
 				std::string y_out;
@@ -482,7 +482,7 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 				const std::string smell_cmd = std::format(
 				    "{}{} -q -p {} 2>&1",
 				    fs_utils::escape_shell_arg(yosys_bin),
-				    use_slang ? " -m slang" : "",
+				    use_slang ? verilog::fpga_project_settings::yosys_slang_cli_flag(yosys_bin) : std::string_view{},
 				    fs_utils::escape_shell_arg(smell_script));
 
 				(void)fs_utils::execute_command_sync(
@@ -722,7 +722,7 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 				const std::string cmd = std::format(
 				    "{}{} -q -p {} 2>&1",
 				    fs_utils::escape_shell_arg(synth_yosys_bin),
-				    synth_use_slang ? " -m slang" : "",
+				    synth_use_slang ? verilog::fpga_project_settings::yosys_slang_cli_flag(synth_yosys_bin) : std::string_view{},
 				    fs_utils::escape_shell_arg(std::format("{}; {}", read_cmd, synth_pass)));
 
 				std::string y_out;

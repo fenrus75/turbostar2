@@ -1177,7 +1177,7 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 		        : std::format("read_verilog -sv{}{}", yosys_inc_flags, yosys_file_args);
 		std::string yosys_cmd = std::format("{}{} -p {}",
 		                                    fs_utils::escape_shell_arg(yosys_bin),
-		                                    use_slang ? " -m slang" : "",
+		                                    use_slang ? fpga_project_settings::yosys_slang_cli_flag(yosys_bin) : std::string_view{},
 		                                    fs_utils::escape_shell_arg(std::format("{}; {}", yosys_read_cmd, synth_pass)));
 
 		{

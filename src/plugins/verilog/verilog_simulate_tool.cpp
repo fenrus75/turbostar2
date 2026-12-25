@@ -371,17 +371,14 @@ gate_synth_artifacts synthesize_gate_netlist_for_toggles(
 		return art;
 	}
 
-	// Probe whether yosys slang plugin is installed (preferred for SystemVerilog)
-	bool has_slang = false;
-	{
-		std::string probe = fs_utils::execute_command_sync(
-		    std::format("{} -q -p \"plugin -i slang\" 2>&1", fs_utils::escape_shell_arg(yosys_bin)),
-		    10, is_cancelled);
-		has_slang = (probe.find("ERROR:") == std::string::npos);
-	}
+	// Probe whether yosys supports `read_slang` (built-in in Yosys 0.72+ or via loadable plugin)
+	const auto slang_mode = verilog::fpga_project_settings::yosys_detect_slang_mode(yosys_bin);
+	const bool has_slang = (slang_mode != verilog::yosys_slang_mode::none);
+	const std::string_view slang_prefix =
+	    (slang_mode == verilog::yosys_slang_mode::plugin) ? "plugin -i slang; " : "";
 
 	std::string read_pass = has_slang
-	                            ? std::format("plugin -i slang; read_slang --keep-hierarchy --top {} {}", dut_mod, src_args)
+	                            ? std::format("{}read_slang --keep-hierarchy --top {} {}", slang_prefix, dut_mod, src_args)
 	                            : std::format("read_verilog -sv {}", src_args);
 
 	std::string script = std::format(
