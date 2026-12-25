@@ -975,15 +975,28 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 		if (!tb_parent.empty()) {
 			inc_flags += " -I" + fs_utils::escape_shell_arg(tb_parent.string());
 		}
-		// Add RTL source directories via -y so testbenches that instantiate auxiliary peripheral
-		// modules outside the DUT hierarchy (e.g. `dipswitch`) resolve them automatically.
+		// Add RTL source directories (both DUT hierarchy and all project RTL dirs) via -y and -I so
+		// testbenches that instantiate sibling/auxiliary modules outside the DUT hierarchy (e.g.
+		// `iq_agu` -> `src/fabric/msg_pipe1.sv` or `dipswitch`) resolve them automatically.
 		std::set<std::string> rtl_dirs;
+		auto add_search_dir = [&](const fs::path &dir) {
+			if (!dir.empty() && rtl_dirs.insert(dir.string()).second) {
+				inc_flags += " -y " + fs_utils::escape_shell_arg(dir.string());
+				inc_flags += " -I" + fs_utils::escape_shell_arg(dir.string());
+			}
+		};
 		for (const auto &src : cfg.rtl_files) {
 			fs::path dir = fs::weakly_canonical(src, lec).parent_path();
 			lec.clear();
-			if (!dir.empty() && rtl_dirs.insert(dir.string()).second) {
-				inc_flags += " -y " + fs_utils::escape_shell_arg(dir.string());
+			add_search_dir(dir);
+		}
+		for (const auto &d : cfg.rtl_search_dirs) {
+			fs::path dir = fs::weakly_canonical(d, lec);
+			if (lec) {
+				dir = fs::path(d);
+				lec.clear();
 			}
+			add_search_dir(dir);
 		}
 
 		std::string vcmd = std::format(

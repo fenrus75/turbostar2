@@ -2706,6 +2706,16 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 				mod_rtl = rtl_files;
 			}
 			mcfg.rtl_files = std::move(mod_rtl);
+			{
+				std::set<std::string> seen_dirs;
+				for (const auto &rf : rtl_files) {
+					fs::path d = fs::weakly_canonical(rf, ec).parent_path();
+					ec.clear();
+					if (!d.empty() && seen_dirs.insert(d.string()).second) {
+						mcfg.rtl_search_dirs.push_back(d.string());
+					}
+				}
+			}
 
 			// Attach matching testbenches for Stage 3 simulation screening, filtered by `level` (default: quick)
 			// so long comprehensive/extreme benchmarks are not re-run per mutant. Falls back to all benches for
