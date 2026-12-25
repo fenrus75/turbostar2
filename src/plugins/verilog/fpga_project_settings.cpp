@@ -443,6 +443,32 @@ std::string_view fpga_project_settings::yosys_slang_script_prefix(std::string_vi
 	return (yosys_detect_slang_mode(yosys_bin) == yosys_slang_mode::plugin) ? "plugin -i slang\n" : "";
 }
 
+bool fpga_project_settings::yosys_prep_supports_formal(std::string_view yosys_bin)
+{
+	if (yosys_bin.empty()) {
+		return false;
+	}
+	static std::mutex cache_mutex;
+	static std::map<std::string, bool> cache;
+	std::string key(yosys_bin);
+	{
+		std::lock_guard<std::mutex> lock(cache_mutex);
+		if (auto it = cache.find(key); it != cache.end()) {
+			return it->second;
+		}
+	}
+
+	std::string cmd = fs_utils::format_command("{} -p \"help prep\" 2>&1", key);
+	std::string out = fs_utils::execute_command_sync(cmd, 10);
+	const bool supported = (out.find("    -formal") != std::string::npos);
+
+	{
+		std::lock_guard<std::mutex> lock(cache_mutex);
+		cache[key] = supported;
+	}
+	return supported;
+}
+
 bool fpga_project_settings::verilator_supports_covergroups(std::string_view verilator_bin)
 {
 	if (verilator_bin.empty()) {

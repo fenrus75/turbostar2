@@ -3084,7 +3084,9 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 					diag_yosys_read_cmd += std::format("; chparam -set {} {} {}", pk, pv, mod);
 				}
 			}
-			sf << std::format("prep -top {}\n", mod);
+			const bool prep_formal = verilog::fpga_project_settings::yosys_prep_supports_formal(
+			    find_tool_with_prefix(sby_dir, "yosys"));
+			sf << std::format("prep {}-top {}\n", prep_formal ? "-formal " : "", mod);
 
 			sf << "\n[files]\n";
 			for (const auto &src : mod_sources) {

@@ -2655,6 +2655,16 @@ void test_yosys_slang_mode_detection(const fs::path & /*tmp_dir*/)
 	assert(!verilog::fpga_project_settings::yosys_supports_slang(y_none));
 	assert(verilog::fpga_project_settings::yosys_slang_cli_flag(y_none).empty());
 	assert(verilog::fpga_project_settings::yosys_slang_script_prefix(y_none).empty());
+
+	// 4. `prep -formal` probe (Yosys 0.72+ vs older Yosys)
+	const std::string y_prep_formal = make_fake_yosys(
+	    "fake_yosys_prep_formal.sh",
+	    "printf '    -formal [multiclock] [memmap]\\n'");
+	const std::string y_prep_old = make_fake_yosys(
+	    "fake_yosys_prep_old.sh",
+	    "printf '    -top <module>\\n'");
+	assert(verilog::fpga_project_settings::yosys_prep_supports_formal(y_prep_formal));
+	assert(!verilog::fpga_project_settings::yosys_prep_supports_formal(y_prep_old));
 }
 
 } // namespace

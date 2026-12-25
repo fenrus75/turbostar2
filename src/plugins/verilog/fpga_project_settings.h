@@ -209,6 +209,9 @@ public:
 	// Returns `"plugin -i slang\n"` when `yosys_bin` needs the loadable plugin, or `""` when built-in/absent.
 	static std::string_view yosys_slang_script_prefix(std::string_view yosys_bin);
 
+	// Cached probe for whether `yosys_bin`'s `prep` pass supports `-formal` (Yosys 0.72+).
+	static bool yosys_prep_supports_formal(std::string_view yosys_bin);
+
 	// Cached probe for whether `verilator_bin` supports SystemVerilog `covergroup` / `coverpoint`.
 	static bool verilator_supports_covergroups(std::string_view verilator_bin);
 
