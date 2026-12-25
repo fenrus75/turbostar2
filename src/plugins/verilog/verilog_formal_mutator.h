@@ -117,8 +117,9 @@ struct mutation_run_config {
 	// All project RTL source directories passed as Verilator `-y` search paths in Stage 3 so
 	// testbenches that instantiate sibling/fabric modules outside the DUT's own hierarchy compile cleanly.
 	std::vector<std::string> rtl_search_dirs;
-	std::vector<std::string> formal_files;    // Empty => immediate 0% formal coverage report
-	std::vector<std::string> testbench_files; // Optional; empty or skip_sim=true skips Stage 3
+	std::vector<std::string> formal_files;             // Empty => immediate 0% formal coverage report
+	std::vector<std::string> testbench_files;          // Optional; empty or skip_sim=true skips Stage 3
+	std::vector<std::string> fallback_testbench_files; // Used if all primary testbench_files are parameter-mismatched
 	// Child submodules that already have their own formal properties or unit testbenches.
 	// Excluded from `mutate -list` so parent runs focus on the parent's own logic and
 	// submodule glue/muxes without double-counting independently verified children.

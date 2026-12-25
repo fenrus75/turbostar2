@@ -2737,7 +2737,17 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 					ec.clear();
 				}
 			}
-			mcfg.testbench_files = !level_matched_tbs.empty() ? std::move(level_matched_tbs) : std::move(all_mod_tbs);
+			if (!level_matched_tbs.empty()) {
+				std::set<std::string> primary_set(level_matched_tbs.begin(), level_matched_tbs.end());
+				for (const auto &tb_path : all_mod_tbs) {
+					if (!primary_set.contains(tb_path)) {
+						mcfg.fallback_testbench_files.push_back(tb_path);
+					}
+				}
+				mcfg.testbench_files = std::move(level_matched_tbs);
+			} else {
+				mcfg.testbench_files = std::move(all_mod_tbs);
+			}
 
 			// Apply per-module // formal: pragmas (depth, solver, timeout, mutations)
 			int mod_depth = args_.depth;

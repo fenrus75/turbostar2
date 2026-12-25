@@ -894,13 +894,52 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 		ofs << patched_v;
 	}
 
-	// 3. Compile & screen configured testbenches against remaining survivors.
-	//    Order testbenches by historical mutant catch count; when a historical top-killer TB exists,
-	//    run it first (fanning out mutants across workers) so we often kill most/all survivors with
-	//    a single Verilator compile before fanning out remaining testbenches in parallel.
+	// 3. Filter testbenches by parameter compatibility; if every primary (e.g. quick-level) TB
+	//    is skipped due to a DUT parameter override mismatch (such as multi-parameterization benches),
+	//    fall back to other associated testbenches for this module that match the elaborated netlist.
+	auto filter_compatible_tbs = [&](std::span<const std::string> raw_tbs) -> std::vector<std::string> {
+		if (effective_params.empty()) {
+			return std::vector<std::string>(raw_tbs.begin(), raw_tbs.end());
+		}
+		std::vector<std::string> compat;
+		for (const auto &tb_path : raw_tbs) {
+			std::error_code tec;
+			fs::path tb_canon = fs::weakly_canonical(tb_path, tec);
+			const fs::path tb_resolved = tec ? fs::path(tb_path) : tb_canon;
+			std::ifstream tfs(tb_resolved, std::ios::binary);
+			if (tfs) {
+				std::string tb_src((std::istreambuf_iterator<char>(tfs)), std::istreambuf_iterator<char>());
+				std::string mismatch = verilog_formal_mutator::check_tb_parameter_mismatch(
+				    tb_src, cfg.module_name, effective_params);
+				if (!mismatch.empty()) {
+					if (!out_skip_reason.empty()) {
+						out_skip_reason += "; ";
+					}
+					out_skip_reason += std::format("Skipped {}: {}",
+					                               tb_resolved.filename().string(), mismatch);
+					continue;
+				}
+			}
+			compat.push_back(tb_path);
+		}
+		return compat;
+	};
+
+	std::vector<std::string> candidate_tbs = filter_compatible_tbs(cfg.testbench_files);
+	if (candidate_tbs.empty() && !cfg.fallback_testbench_files.empty()) {
+		candidate_tbs = filter_compatible_tbs(cfg.fallback_testbench_files);
+	}
+	if (candidate_tbs.empty()) {
+		fs::remove_all(sim_dir, ec);
+		return;
+	}
+
+	//    Order compatible testbenches by historical mutant catch count; when a historical top-killer TB
+	//    exists, run it first (fanning out mutants across workers) so we often kill most/all survivors
+	//    with a single Verilator compile before fanning out remaining testbenches in parallel.
 	bool has_historical_top = false;
 	const std::vector<std::string> ordered_tbs = verilog_formal_mutator::prioritize_testbenches(
-	    cfg.project_root, cfg.module_name, cfg.testbench_files, has_historical_top);
+	    cfg.project_root, cfg.module_name, candidate_tbs, has_historical_top);
 
 	const size_t sim_budget = std::max<size_t>(
 	    1, (cfg.max_inner_workers > 0)
@@ -940,31 +979,6 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 		fs::path tb_canon = fs::weakly_canonical(ordered_tbs[tb_idx], lec);
 		const fs::path tb_resolved = lec ? fs::path(ordered_tbs[tb_idx]) : tb_canon;
 		lec.clear();
-
-		// Guard against silent geometry mismatch when a TB overrides a parameter (e.g. `#(.RING_LINES(8))`)
-		// differently from what Yosys elaborated into `mut.v` (e.g. default `RING_LINES=4`).
-		if (!effective_params.empty()) {
-			std::ifstream tfs(tb_resolved, std::ios::binary);
-			if (tfs) {
-				std::string tb_src((std::istreambuf_iterator<char>(tfs)), std::istreambuf_iterator<char>());
-				std::string mismatch = verilog_formal_mutator::check_tb_parameter_mismatch(
-				    tb_src, cfg.module_name, effective_params);
-				if (!mismatch.empty()) {
-					{
-						std::lock_guard<std::mutex> lk(outcome_mu);
-						if (!out_skip_reason.empty()) {
-							out_skip_reason += "; ";
-						}
-						out_skip_reason += std::format("Skipped {}: {}",
-						                               tb_resolved.filename().string(), mismatch);
-					}
-					fs::remove_all(tb_dir, lec);
-					tbs_done.fetch_add(1);
-					return;
-				}
-			}
-		}
-
 		compile_files += " " + fs_utils::escape_shell_arg(tb_resolved.string());
 
 		std::string inc_flags;
@@ -1000,7 +1014,7 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 		}
 
 		std::string vcmd = std::format(
-		    "cd {} && PATH={} {} --binary --sv --timing --assert --trace -Wno-fatal -Wno-WIDTH -Wno-UNOPTFLAT{} "
+		    "cd {} && PATH={} {} --binary --sv --timing --assert --trace -Wno-fatal -Wno-WIDTH -Wno-UNOPTFLAT -Wno-ENUMVALUE{} "
 		    "--Mdir {} -o Vmut_tb {} 2>&1",
 		    fs_utils::escape_shell_arg(tb_dir.string()),
 		    fs_utils::escape_shell_arg(path_prefix),
