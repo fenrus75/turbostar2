@@ -435,6 +435,49 @@ static void test_formal_sby_classification_and_gaps_header()
 	assert(gaps.find("[UNCOVERED (formal timeout)]") != std::string::npos);
 }
 
+static void test_parameter_defaults_and_tb_mismatch()
+{
+	const std::string rtl =
+	    "module inst_ring_buf\n"
+	    "    import fenrus86_pkg::*;\n"
+	    "#(\n"
+	    "    parameter int RING_LINES = 4,\n"
+	    "    parameter int LINE_BYTES = 16,\n"
+	    "    localparam int TOTAL = RING_LINES * LINE_BYTES\n"
+	    ") (\n"
+	    "    input logic clk\n"
+	    ");\n"
+	    "endmodule\n";
+	auto defaults = verilog::verilog_formal_mutator::extract_module_parameter_defaults(rtl, "inst_ring_buf");
+	assert(defaults.size() == 2);
+	assert(defaults.at("RING_LINES") == "4");
+	assert(defaults.at("LINE_BYTES") == "16");
+
+	// TB overrides RING_LINES=8 while netlist elaborated with default 4 -> mismatch detected!
+	const std::string tb_mismatch =
+	    "module inst_ring_buf_tb;\n"
+	    "  inst_ring_buf #(.RING_LINES(8), .LINE_BYTES(16)) dut (.clk(clk));\n"
+	    "endmodule\n";
+	std::string msg = verilog::verilog_formal_mutator::check_tb_parameter_mismatch(
+	    tb_mismatch, "inst_ring_buf", defaults);
+	assert(!msg.empty());
+	assert(msg.find("RING_LINES=8") != std::string::npos);
+	assert(msg.find("RING_LINES=4") != std::string::npos);
+	assert(msg.find("Parameters={\"RING_LINES\": \"8\"}") != std::string::npos);
+
+	// Once elaborated with RING_LINES=8 (matching TB), no mismatch (even with sized literal 4'd8)!
+	auto effective_8 = defaults;
+	effective_8["RING_LINES"] = "8";
+	const std::string tb_match_sized =
+	    "module inst_ring_buf_tb;\n"
+	    "  localparam int LINES = 4'd8;\n"
+	    "  inst_ring_buf #(.RING_LINES(LINES), .LINE_BYTES(32'h10)) dut (.clk(clk));\n"
+	    "endmodule\n";
+	assert(verilog::verilog_formal_mutator::check_tb_parameter_mismatch(
+	           tb_match_sized, "inst_ring_buf", effective_8)
+	           .empty());
+}
+
 int main()
 {
 	test_watchdog::setup_watchdog();
@@ -449,6 +492,7 @@ int main()
 	test_parallel_run_modules_preserves_order();
 	test_multi_module_mutsel_rewrite_and_sim_only_report();
 	test_formal_sby_classification_and_gaps_header();
+	test_parameter_defaults_and_tb_mismatch();
 
 	std::cout << "test_verilog_formal_mutator passed!" << std::endl;
 	return 0;

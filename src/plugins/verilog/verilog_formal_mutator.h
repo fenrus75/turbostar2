@@ -182,6 +182,20 @@ class verilog_formal_mutator
 	[[nodiscard]] static std::vector<std::string> extract_module_parameter_names(std::string_view rtl_src,
 	                                                                             std::string_view module_name);
 
+	// Extract declared `parameter` names and default value expressions (excluding `localparam`)
+	// from a module's `#(...)` header in RTL source text.
+	[[nodiscard]] static std::map<std::string, std::string> extract_module_parameter_defaults(
+	    std::string_view rtl_src,
+	    std::string_view module_name);
+
+	// Check whether a testbench instantiates `module_name` with `#(.PARAM(val), ...)` overrides
+	// that conflict with `effective_params` (RTL defaults overlaid with `cfg.parameters`).
+	// Returns an actionable skip reason on mismatch, or empty string if compatible.
+	[[nodiscard]] static std::string check_tb_parameter_mismatch(
+	    std::string_view tb_src,
+	    std::string_view module_name,
+	    const std::map<std::string, std::string> &effective_params);
+
 	// Inject `#(parameter P1 = 0, ...)` stubs into an elaborated Verilog module header (which Yosys
 	// `write_verilog` emits without parameters) so parameterized testbench instantiations such as
 	// `cpu_decode #(.RESET_MODE_32(1'b0)) dut (...)` compile cleanly without `PINNOTFOUND`.

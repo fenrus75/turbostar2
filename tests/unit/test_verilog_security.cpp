@@ -2598,6 +2598,23 @@ void test_asic_tool_and_pdk_detection(const fs::path &tmp_dir)
 	}
 }
 
+void test_formal_param_pragma(const fs::path &tmp_dir)
+{
+	const fs::path f = tmp_dir / "inst_ring_buf_props.sv";
+	write_text_file(f,
+	                "// formal: depth=12 param RING_LINES=8,NUM_WB=2\n"
+	                "// formal: params=WIDTH=32,BAD_VAL=$(rm -rf /)\n"
+	                "module inst_ring_buf_props; endmodule\n");
+	std::vector<std::string> files = {f.string()};
+	auto pragma = tools::verilog_formal_tool::parse_formal_pragmas(files);
+	assert(pragma.depth.has_value() && *pragma.depth == 12);
+	assert(pragma.parameters.size() == 3);
+	assert(pragma.parameters.at("RING_LINES") == "8");
+	assert(pragma.parameters.at("NUM_WB") == "2");
+	assert(pragma.parameters.at("WIDTH") == "32");
+	assert(!pragma.parameters.contains("BAD_VAL"));
+}
+
 } // namespace
 
 int main()
@@ -2634,6 +2651,7 @@ int main()
 	test_synth_file_pragmas(tmp_dir);
 	test_area_info_git_ref(tmp_dir);
 	test_asic_tool_and_pdk_detection(tmp_dir);
+	test_formal_param_pragma(tmp_dir);
 
 	fs::remove_all(tmp_dir, ec);
 	std::cout << "All test_verilog_security tests passed!\n";

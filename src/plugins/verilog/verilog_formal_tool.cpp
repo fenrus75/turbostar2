@@ -1359,6 +1359,53 @@ formal_pragma_config verilog_formal_tool::parse_formal_pragmas(std::span<const s
 					tok.remove_suffix(1);
 				}
 
+				auto add_param_pair = [&](std::string_view pair_sv) {
+					size_t peq = pair_sv.find('=');
+					if (peq == std::string_view::npos || peq == 0 || peq + 1 >= pair_sv.size()) {
+						return;
+					}
+					std::string_view pk = pair_sv.substr(0, peq);
+					std::string_view pv = pair_sv.substr(peq + 1);
+					if (!verilog::fpga_project_settings::is_valid_verilog_identifier(pk)) {
+						return;
+					}
+					// Allow safe Verilog numeric/identifier parameter values only (no shell metachars)
+					bool val_ok = !pv.empty();
+					for (char ch : pv) {
+						if (!(std::isalnum(static_cast<unsigned char>(ch)) ||
+						      ch == '_' || ch == '\'' || ch == '+' || ch == '-')) {
+							val_ok = false;
+							break;
+						}
+					}
+					if (val_ok) {
+						cfg.parameters[std::string(pk)] = std::string(pv);
+					}
+				};
+
+				// Support `// formal: param RING_LINES=8` (space-separated keyword + KEY=VAL[,KEY2=VAL2])
+				if (to_lower(tok) == "param" || to_lower(tok) == "params") {
+					size_t next_s = sv.find_first_not_of(" \t", idx);
+					if (next_s != std::string_view::npos) {
+						size_t next_e = sv.find_first_of(" \t", next_s);
+						std::string_view ptok = (next_e == std::string_view::npos)
+						                            ? sv.substr(next_s)
+						                            : sv.substr(next_s, next_e - next_s);
+						idx = (next_e == std::string_view::npos) ? sv.size() : next_e + 1;
+						size_t p_idx = 0;
+						while (p_idx < ptok.size()) {
+							size_t c_pos = ptok.find(',', p_idx);
+							std::string_view item = (c_pos == std::string_view::npos)
+							                            ? ptok.substr(p_idx)
+							                            : ptok.substr(p_idx, c_pos - p_idx);
+							add_param_pair(item);
+							if (c_pos == std::string_view::npos) break;
+							p_idx = c_pos + 1;
+						}
+					}
+					continue;
+				}
+
 				size_t eq = tok.find('=');
 				if (eq == std::string_view::npos || eq == 0 || eq + 1 >= tok.size()) {
 					continue;
@@ -1390,6 +1437,18 @@ formal_pragma_config verilog_formal_tool::parse_formal_pragmas(std::span<const s
 					int v = 0;
 					if (parse_int(val, v)) {
 						cfg.mutations = std::clamp(v, 1, 500);
+					}
+				} else if (key == "param" || key == "params") {
+					// Support `// formal: param=RING_LINES=8` or `// formal: params=RING_LINES=8,NUM_WB=2`
+					size_t p_idx = 0;
+					while (p_idx < raw_val.size()) {
+						size_t c_pos = raw_val.find(',', p_idx);
+						std::string_view item = (c_pos == std::string_view::npos)
+						                            ? raw_val.substr(p_idx)
+						                            : raw_val.substr(p_idx, c_pos - p_idx);
+						add_param_pair(item);
+						if (c_pos == std::string_view::npos) break;
+						p_idx = c_pos + 1;
 					}
 				} else if (key == "ignore_outputs" || key == "unchecked_ok") {
 					// Preserve original signal name case; split comma-separated list
@@ -2682,6 +2741,14 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 				resolve_module_formal_config(args_, pragma, mod_depth, depth_from_pragma, mod_timeout,
 				                             mod_solver_req, mod_mode);
 			}
+			// Merge pragma parameters with explicit tool args (explicit args take precedence)
+			if (!pragma.parameters.empty()) {
+				std::map<std::string, std::string> merged = pragma.parameters;
+				for (const auto &[pk, pv] : mcfg.parameters) {
+					merged[pk] = pv;
+				}
+				mcfg.parameters = std::move(merged);
+			}
 			mcfg.formal_depth = mod_depth;
 			mcfg.try_prove_on_survivors = (mod_mode == "all" || mod_mode.find("prove") != std::string::npos);
 			std::string resolved_mod_solver = detect_smt_solver(sby_dir, mod_solver_req);
@@ -2986,9 +3053,13 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 			const auto inc_dirs = verilog::fpga_project_settings::collect_include_dirs(
 			    project_root, cfg.sv_path, mod_sources);
 			const std::string inc_flags = verilog::fpga_project_settings::format_yosys_include_flags(inc_dirs);
+			std::map<std::string, std::string> mod_parameters = pragma.parameters;
+			for (const auto &[pk, pv] : args_.parameters) {
+				mod_parameters[pk] = pv;
+			}
 			if (use_slang) {
 				std::string param_args;
-				for (const auto &[pk, pv] : args_.parameters) {
+				for (const auto &[pk, pv] : mod_parameters) {
 					param_args += std::format(" -G {}={}", pk, pv);
 				}
 				sf << "plugin -i slang\n";
@@ -2998,7 +3069,7 @@ std::string verilog_formal_tool::execute_with_handle(agentlib::tool_context &ctx
 			} else {
 				sf << std::format("read -sv -formal{}{}\n", inc_flags, file_args);
 				diag_yosys_read_cmd = std::format("read -sv -formal{}{}", inc_flags, abs_file_args);
-				for (const auto &[pk, pv] : args_.parameters) {
+				for (const auto &[pk, pv] : mod_parameters) {
 					sf << std::format("chparam -set {} {} {}\n", pk, pv, mod);
 					diag_yosys_read_cmd += std::format("; chparam -set {} {} {}", pk, pv, mod);
 				}

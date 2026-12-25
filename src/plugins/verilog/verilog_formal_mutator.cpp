@@ -790,6 +790,7 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 	// 2b. Re-inject declared `parameter` names as untyped stubs on the elaborated mutant module header
 	//     so parameterized testbench instantiations (e.g. `cpu_decode #(.RESET_MODE_32(1'b0)) dut`)
 	//     compile cleanly against `mut.v` without Verilator `PINNOTFOUND` errors.
+	std::map<std::string, std::string> effective_params;
 	{
 		std::vector<std::string> dut_params;
 		std::set<std::string> seen_params;
@@ -808,12 +809,13 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 				add_param(p);
 			}
 			if (!dut_params.empty()) {
+				effective_params = verilog_formal_mutator::extract_module_parameter_defaults(rsrc, cfg.module_name);
 				break;
 			}
 		}
 		for (const auto &[pk, pv] : cfg.parameters) {
-			(void)pv;
 			add_param(pk);
+			effective_params[pk] = pv;
 		}
 		if (!dut_params.empty()) {
 			patched_v = verilog_formal_mutator::inject_module_parameters(patched_v, cfg.module_name, dut_params);
@@ -938,6 +940,31 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 		fs::path tb_canon = fs::weakly_canonical(ordered_tbs[tb_idx], lec);
 		const fs::path tb_resolved = lec ? fs::path(ordered_tbs[tb_idx]) : tb_canon;
 		lec.clear();
+
+		// Guard against silent geometry mismatch when a TB overrides a parameter (e.g. `#(.RING_LINES(8))`)
+		// differently from what Yosys elaborated into `mut.v` (e.g. default `RING_LINES=4`).
+		if (!effective_params.empty()) {
+			std::ifstream tfs(tb_resolved, std::ios::binary);
+			if (tfs) {
+				std::string tb_src((std::istreambuf_iterator<char>(tfs)), std::istreambuf_iterator<char>());
+				std::string mismatch = verilog_formal_mutator::check_tb_parameter_mismatch(
+				    tb_src, cfg.module_name, effective_params);
+				if (!mismatch.empty()) {
+					{
+						std::lock_guard<std::mutex> lk(outcome_mu);
+						if (!out_skip_reason.empty()) {
+							out_skip_reason += "; ";
+						}
+						out_skip_reason += std::format("Skipped {}: {}",
+						                               tb_resolved.filename().string(), mismatch);
+					}
+					fs::remove_all(tb_dir, lec);
+					tbs_done.fetch_add(1);
+					return;
+				}
+			}
+		}
+
 		compile_files += " " + fs_utils::escape_shell_arg(tb_resolved.string());
 
 		std::string inc_flags;
@@ -1901,6 +1928,474 @@ std::vector<std::string> verilog_formal_mutator::extract_module_parameter_names(
 		}
 	}
 	return params;
+}
+
+namespace
+{
+
+// Strip `//` and `/* ... */` comments from SystemVerilog source text (preserving string literals).
+std::string strip_sv_comments(std::string_view src)
+{
+	std::string clean;
+	clean.reserve(src.size());
+	bool in_line_comment = false;
+	bool in_block_comment = false;
+	bool in_string = false;
+	for (size_t i = 0; i < src.size(); ++i) {
+		char c = src[i];
+		char next = (i + 1 < src.size()) ? src[i + 1] : '\0';
+		if (in_line_comment) {
+			if (c == '\n') {
+				in_line_comment = false;
+				clean.push_back('\n');
+			}
+			continue;
+		}
+		if (in_block_comment) {
+			if (c == '*' && next == '/') {
+				in_block_comment = false;
+				++i;
+			}
+			continue;
+		}
+		if (in_string) {
+			clean.push_back(c);
+			if (c == '\\' && i + 1 < src.size()) {
+				clean.push_back(src[++i]);
+			} else if (c == '"') {
+				in_string = false;
+			}
+			continue;
+		}
+		if (c == '/' && next == '/') {
+			in_line_comment = true;
+			++i;
+			continue;
+		}
+		if (c == '/' && next == '*') {
+			in_block_comment = true;
+			++i;
+			continue;
+		}
+		if (c == '"') {
+			in_string = true;
+			clean.push_back(c);
+			continue;
+		}
+		clean.push_back(c);
+	}
+	return clean;
+}
+
+// Parse simple Verilog integer literals (`8`, `32'd8`, `4'h8`, `4'b1000`, `1'b0`, `-4`, `16'sd5`)
+// into int64_t so equivalent representations compare equal. Returns std::nullopt for non-literal
+// expressions (e.g. `WIDTH / 2`, `pkg::FOO`).
+std::optional<int64_t> parse_verilog_int_literal(std::string_view raw)
+{
+	std::string s = trim_sv_str(raw);
+	// Unwrap outer parentheses e.g. `(8)`
+	while (s.size() >= 2 && s.front() == '(' && s.back() == ')') {
+		int d = 0;
+		bool wraps = true;
+		for (size_t i = 0; i + 1 < s.size(); ++i) {
+			if (s[i] == '(') ++d;
+			else if (s[i] == ')') {
+				--d;
+				if (d == 0) {
+					wraps = false;
+					break;
+				}
+			}
+		}
+		if (!wraps) {
+			break;
+		}
+		s = trim_sv_str(std::string_view(s).substr(1, s.size() - 2));
+	}
+	if (s.empty()) {
+		return std::nullopt;
+	}
+	// Strip numeric separator underscores
+	std::string no_us;
+	no_us.reserve(s.size());
+	for (char c : s) {
+		if (c != '_') {
+			no_us.push_back(c);
+		}
+	}
+	if (no_us.empty()) {
+		return std::nullopt;
+	}
+
+	// Sized literal: `[N]'[sS]?[dDhHbBoO]<digits>`
+	if (size_t tick = no_us.find('\''); tick != std::string::npos) {
+		for (size_t i = 0; i < tick; ++i) {
+			if (!std::isdigit(static_cast<unsigned char>(no_us[i]))) {
+				return std::nullopt;
+			}
+		}
+		size_t pos = tick + 1;
+		if (pos < no_us.size() && (no_us[pos] == 's' || no_us[pos] == 'S')) {
+			++pos;
+		}
+		if (pos >= no_us.size()) {
+			return std::nullopt;
+		}
+		int base = 0;
+		char bch = static_cast<char>(std::tolower(static_cast<unsigned char>(no_us[pos])));
+		if (bch == 'd') base = 10;
+		else if (bch == 'h') base = 16;
+		else if (bch == 'b') base = 2;
+		else if (bch == 'o') base = 8;
+		else return std::nullopt;
+		++pos;
+		if (pos >= no_us.size()) {
+			return std::nullopt;
+		}
+		int64_t val = 0;
+		for (; pos < no_us.size(); ++pos) {
+			char d = static_cast<char>(std::tolower(static_cast<unsigned char>(no_us[pos])));
+			int digit = -1;
+			if (d >= '0' && d <= '9') digit = d - '0';
+			else if (d >= 'a' && d <= 'f') digit = 10 + (d - 'a');
+			if (digit < 0 || digit >= base) {
+				return std::nullopt;
+			}
+			val = val * base + digit;
+		}
+		return val;
+	}
+
+	// Plain signed decimal integer
+	bool neg = false;
+	size_t pos = 0;
+	if (no_us[0] == '-') {
+		neg = true;
+		pos = 1;
+	} else if (no_us[0] == '+') {
+		pos = 1;
+	}
+	if (pos >= no_us.size()) {
+		return std::nullopt;
+	}
+	int64_t val = 0;
+	for (; pos < no_us.size(); ++pos) {
+		if (!std::isdigit(static_cast<unsigned char>(no_us[pos]))) {
+			return std::nullopt;
+		}
+		val = val * 10 + (no_us[pos] - '0');
+	}
+	return neg ? -val : val;
+}
+
+} // namespace
+
+std::map<std::string, std::string> verilog_formal_mutator::extract_module_parameter_defaults(
+    std::string_view rtl_src,
+    std::string_view module_name)
+{
+	std::map<std::string, std::string> defaults;
+	if (rtl_src.empty() || module_name.empty()) {
+		return defaults;
+	}
+	std::string clean = strip_sv_comments(rtl_src);
+	auto is_ident_char = [](char c) noexcept -> bool {
+		return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+	};
+
+	size_t open_paren = std::string::npos;
+	size_t scan = 0;
+	while (scan < clean.size()) {
+		size_t mpos = clean.find("module", scan);
+		if (mpos == std::string::npos) {
+			break;
+		}
+		bool word_start = (mpos == 0 || !is_ident_char(clean[mpos - 1]));
+		size_t p = mpos + 6;
+		if (!word_start || p >= clean.size() || !std::isspace(static_cast<unsigned char>(clean[p]))) {
+			scan = mpos + 6;
+			continue;
+		}
+		while (p < clean.size() && std::isspace(static_cast<unsigned char>(clean[p]))) {
+			++p;
+		}
+		if (clean.compare(p, module_name.size(), module_name) == 0 &&
+		    (p + module_name.size() >= clean.size() || !is_ident_char(clean[p + module_name.size()]))) {
+			size_t q = p + module_name.size();
+			while (q < clean.size() && std::isspace(static_cast<unsigned char>(clean[q]))) {
+				++q;
+			}
+			while (q + 6 <= clean.size() && clean.compare(q, 6, "import") == 0 &&
+			       (q + 6 == clean.size() || !is_ident_char(clean[q + 6]))) {
+				size_t semi = clean.find(';', q + 6);
+				if (semi == std::string::npos) {
+					break;
+				}
+				q = semi + 1;
+				while (q < clean.size() && std::isspace(static_cast<unsigned char>(clean[q]))) {
+					++q;
+				}
+			}
+			if (q < clean.size() && clean[q] == '#') {
+				++q;
+				while (q < clean.size() && std::isspace(static_cast<unsigned char>(clean[q]))) {
+					++q;
+				}
+				if (q < clean.size() && clean[q] == '(') {
+					open_paren = q;
+					break;
+				}
+			}
+		}
+		scan = mpos + 6;
+	}
+	if (open_paren == std::string::npos) {
+		return defaults;
+	}
+
+	int depth = 0;
+	size_t close_paren = std::string::npos;
+	for (size_t i = open_paren; i < clean.size(); ++i) {
+		if (clean[i] == '(') ++depth;
+		else if (clean[i] == ')') {
+			--depth;
+			if (depth == 0) {
+				close_paren = i;
+				break;
+			}
+		}
+	}
+	if (close_paren == std::string::npos || close_paren <= open_paren + 1) {
+		return defaults;
+	}
+
+	std::string_view body(clean.data() + open_paren + 1, close_paren - (open_paren + 1));
+	bool is_localparam = false;
+	size_t item_start = 0;
+	int p_depth = 0;
+	int b_depth = 0;
+	int c_depth = 0;
+
+	auto process_item = [&](std::string_view raw_item) {
+		std::string item = trim_sv_str(raw_item);
+		if (item.empty()) {
+			return;
+		}
+		auto starts_with_kw = [&](std::string_view kw) -> bool {
+			return item.starts_with(kw) &&
+			       (item.size() == kw.size() || !is_ident_char(item[kw.size()]));
+		};
+		if (starts_with_kw("localparam")) {
+			is_localparam = true;
+			return;
+		}
+		if (starts_with_kw("parameter")) {
+			is_localparam = false;
+		}
+		if (is_localparam) {
+			return;
+		}
+		size_t eq_pos = std::string::npos;
+		int ld = 0;
+		for (size_t k = 0; k < item.size(); ++k) {
+			if (item[k] == '(' || item[k] == '[' || item[k] == '{') ++ld;
+			else if (item[k] == ')' || item[k] == ']' || item[k] == '}') --ld;
+			else if (item[k] == '=' && ld == 0) {
+				eq_pos = k;
+				break;
+			}
+		}
+		if (eq_pos == std::string::npos) {
+			return;
+		}
+		std::string lhs = trim_sv_str(std::string_view(item).substr(0, eq_pos));
+		std::string rhs = trim_sv_str(std::string_view(item).substr(eq_pos + 1));
+		while (!lhs.empty() && lhs.back() == ']') {
+			size_t lb = lhs.rfind('[');
+			if (lb == std::string::npos) break;
+			lhs = trim_sv_str(std::string_view(lhs).substr(0, lb));
+		}
+		size_t end_id = lhs.size();
+		size_t start_id = end_id;
+		while (start_id > 0 && is_ident_char(lhs[start_id - 1])) {
+			--start_id;
+		}
+		if (end_id > start_id) {
+			std::string pname = lhs.substr(start_id, end_id - start_id);
+			if (pname != "parameter" && pname != "type" &&
+			    fpga_project_settings::is_valid_verilog_identifier(pname) && !rhs.empty()) {
+				defaults.emplace(std::move(pname), std::move(rhs));
+			}
+		}
+	};
+
+	for (size_t i = 0; i <= body.size(); ++i) {
+		if (i < body.size()) {
+			char ch = body[i];
+			if (ch == '(') ++p_depth;
+			else if (ch == ')') --p_depth;
+			else if (ch == '[') ++b_depth;
+			else if (ch == ']') --b_depth;
+			else if (ch == '{') ++c_depth;
+			else if (ch == '}') --c_depth;
+		}
+		if (i == body.size() || (body[i] == ',' && p_depth == 0 && b_depth == 0 && c_depth == 0)) {
+			process_item(body.substr(item_start, i - item_start));
+			item_start = i + 1;
+		}
+	}
+	return defaults;
+}
+
+std::string verilog_formal_mutator::check_tb_parameter_mismatch(
+    std::string_view tb_src,
+    std::string_view module_name,
+    const std::map<std::string, std::string> &effective_params)
+{
+	if (tb_src.empty() || module_name.empty() || effective_params.empty()) {
+		return "";
+	}
+	std::string clean = strip_sv_comments(tb_src);
+	auto is_ident_char = [](char c) noexcept -> bool {
+		return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+	};
+
+	// Collect simple TB-local `localparam` / `parameter` integer constants so overrides like
+	// `localparam int N = 8; dut #(.RING_LINES(N)) u_dut (...)` resolve cleanly.
+	std::map<std::string, int64_t> tb_consts;
+	{
+		size_t pos = 0;
+		while (pos < clean.size()) {
+			size_t nl = clean.find('\n', pos);
+			std::string_view line = (nl == std::string_view::npos) ? std::string_view(clean).substr(pos)
+			                                                       : std::string_view(clean).substr(pos, nl - pos);
+			pos = (nl == std::string_view::npos) ? clean.size() : (nl + 1);
+			if (auto m = ctre::search<R"((?:localparam|parameter)\b[^;=]*\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;,]+))">(line)) {
+				std::string cname = m.get<1>().to_string();
+				if (auto iv = parse_verilog_int_literal(m.get<2>().to_view())) {
+					tb_consts[cname] = *iv;
+				}
+			}
+		}
+	}
+
+	// Find `<module_name> #(...)` instantiations (excluding `module <module_name> #(...)` declarations)
+	size_t scan = 0;
+	while (scan < clean.size()) {
+		size_t pos = clean.find(module_name, scan);
+		if (pos == std::string::npos) {
+			break;
+		}
+		scan = pos + module_name.size();
+		bool word_start = (pos == 0 || !is_ident_char(clean[pos - 1]));
+		bool word_end = (scan >= clean.size() || !is_ident_char(clean[scan]));
+		if (!word_start || !word_end) {
+			continue;
+		}
+		// Skip module declarations (`module <module_name> #(...)`)
+		size_t prev = pos;
+		while (prev > 0 && std::isspace(static_cast<unsigned char>(clean[prev - 1]))) {
+			--prev;
+		}
+		if (prev >= 6 && clean.compare(prev - 6, 6, "module") == 0 &&
+		    (prev == 6 || !is_ident_char(clean[prev - 7]))) {
+			continue;
+		}
+
+		size_t q = scan;
+		while (q < clean.size() && std::isspace(static_cast<unsigned char>(clean[q]))) {
+			++q;
+		}
+		if (q >= clean.size() || clean[q] != '#') {
+			continue;
+		}
+		++q;
+		while (q < clean.size() && std::isspace(static_cast<unsigned char>(clean[q]))) {
+			++q;
+		}
+		if (q >= clean.size() || clean[q] != '(') {
+			continue;
+		}
+		int depth = 0;
+		size_t close_p = std::string::npos;
+		for (size_t i = q; i < clean.size(); ++i) {
+			if (clean[i] == '(') ++depth;
+			else if (clean[i] == ')') {
+				--depth;
+				if (depth == 0) {
+					close_p = i;
+					break;
+				}
+			}
+		}
+		if (close_p == std::string::npos) {
+			continue;
+		}
+
+		// Parse `.PARAM(expr)` overrides inside `#(...)`
+		std::string_view override_body(clean.data() + q + 1, close_p - (q + 1));
+		size_t p = 0;
+		while (p < override_body.size()) {
+			size_t dot = override_body.find('.', p);
+			if (dot == std::string_view::npos) {
+				break;
+			}
+			size_t id_s = dot + 1;
+			while (id_s < override_body.size() && std::isspace(static_cast<unsigned char>(override_body[id_s]))) {
+				++id_s;
+			}
+			size_t id_e = id_s;
+			while (id_e < override_body.size() && is_ident_char(override_body[id_e])) {
+				++id_e;
+			}
+			size_t lp = id_e;
+			while (lp < override_body.size() && std::isspace(static_cast<unsigned char>(override_body[lp]))) {
+				++lp;
+			}
+			if (id_e == id_s || lp >= override_body.size() || override_body[lp] != '(') {
+				p = dot + 1;
+				continue;
+			}
+			int ed = 0;
+			size_t rp = std::string_view::npos;
+			for (size_t k = lp; k < override_body.size(); ++k) {
+				if (override_body[k] == '(') ++ed;
+				else if (override_body[k] == ')') {
+					--ed;
+					if (ed == 0) {
+						rp = k;
+						break;
+					}
+				}
+			}
+			if (rp == std::string_view::npos) {
+				break;
+			}
+			std::string pname(override_body.substr(id_s, id_e - id_s));
+			std::string tb_expr = trim_sv_str(override_body.substr(lp + 1, rp - (lp + 1)));
+			p = rp + 1;
+
+			auto it = effective_params.find(pname);
+			if (it == effective_params.end() || tb_expr.empty()) {
+				continue;
+			}
+
+			// Resolve both sides to integer literals when possible; only flag concrete mismatches.
+			auto tb_int = parse_verilog_int_literal(tb_expr);
+			if (!tb_int.has_value()) {
+				if (auto cit = tb_consts.find(tb_expr); cit != tb_consts.end()) {
+					tb_int = cit->second;
+				}
+			}
+			auto eff_int = parse_verilog_int_literal(it->second);
+			if (tb_int.has_value() && eff_int.has_value() && *tb_int != *eff_int) {
+				return std::format(
+				    "TB overrides {}={} (mutated netlist elaborated with {}={}; re-run with Parameters={{\"{}\": \"{}\"}})",
+				    pname, *tb_int, pname, *eff_int, pname, *tb_int);
+			}
+		}
+	}
+	return "";
 }
 
 std::string verilog_formal_mutator::inject_module_parameters(std::string_view verilog_src,

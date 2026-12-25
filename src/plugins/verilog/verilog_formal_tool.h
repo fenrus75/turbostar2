@@ -48,6 +48,7 @@ struct formal_pragma_config {
 	std::optional<std::string> mode;
 	std::optional<int> mutations;
 	std::set<std::string> ignore_outputs;
+	std::map<std::string, std::string> parameters;
 };
 
 // Static audit finding for a consumer `assume(...)` without a matching producer `assert(...)`.

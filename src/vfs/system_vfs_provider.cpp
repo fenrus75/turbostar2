@@ -775,6 +775,7 @@ Place at the top of `formal/<module>_props.sv`. Honored by `verilog_formal` (bot
 | `// formal: solver=S` | Selects the SMT solver (`bitwuzla`, `yices`, or `z3`). |
 | `// formal: mode=M` | Overrides the default formal mode (`prove`, `bmc`, `cover`, or `all`). |
 | `// formal: mutations=N` | Overrides the mutation-testing mutant budget for `mode="mutate"` / `mode="gaps"`. |
+| `// formal: param KEY=VAL` | Sets default elaboration parameter override(s) for formal & mutation runs (e.g., `// formal: param RING_LINES=8,NUM_WB=2`; explicit `Parameters={...}` tool args take precedence). |
 | `// formal: ignore_outputs=p1,p2 // <reason>` | Waives intentionally unverified output ports from formal output-coverage checks. |
 | `assume(...); // formal-ok: <reason>` | Inline waiver on an `assume` line documenting an intentional input constraint (silences over-constraining warnings). |
 
