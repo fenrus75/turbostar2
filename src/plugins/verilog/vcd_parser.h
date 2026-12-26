@@ -99,6 +99,18 @@ class vcd_parser
 	const vcd_signal *find_signal(std::string_view name_or_path, std::string_view preferred_scope = "") const;
 	std::vector<const vcd_signal *> filter_signals(std::string_view scope_filter, std::string_view glob_pattern) const;
 
+	// Rank the closest existing VCD signals for a typo'd or wrong-scope signal lookup.
+	[[nodiscard]] std::vector<std::string> suggest_similar_signals(std::string_view name_or_path,
+	                                                               std::string_view preferred_scope = "",
+	                                                               size_t max_results = 5) const;
+
+	// Format an actionable "signal not found" error including closest existing signal suggestions
+	// and a targeted `vcd_file_info` (or CLI `turbostar-verilog vcd-info`) command.
+	[[nodiscard]] std::string format_signal_not_found_error(std::string_view requested_name,
+	                                                        std::string_view display_vcd_path,
+	                                                        std::string_view preferred_scope = "",
+	                                                        bool cli_mode = false) const;
+
 	// Clock analysis
 	std::optional<vcd_clock_info> detect_clock() const;
 	std::optional<vcd_clock_info> analyze_clock(std::string_view clock_signal_name) const;

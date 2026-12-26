@@ -59,12 +59,9 @@ std::string vcd_search_tool::execute(agentlib::tool_context &ctx)
 		const auto *target_sig = parser.find_signal(lookup_name, args_.scope);
 		if (!target_sig) {
 			set_failure(ctx, std::format("Signal '{}' not found in VCD file", cond.signal));
-			if (verilog::fpga_project_settings::is_cli_mode()) {
-				return std::format("Error: Signal '{}' not found in `{}`. Run `turbostar-verilog vcd-info {}` to confirm available signal names.",
-				                   cond.signal, args_.requested_path, args_.requested_path);
-			}
-			return std::format("Error: Signal '{}' not found in `{}`. Check `vcd_file_info` to confirm available signal names.",
-			                   cond.signal, args_.requested_path);
+			return "Error: " + parser.format_signal_not_found_error(
+			                       cond.signal, args_.requested_path, args_.scope,
+			                       verilog::fpga_project_settings::is_cli_mode());
 		}
 		resolved_conditions.push_back({cond.signal, cond.value, target_sig});
 		if (std::ranges::find(sample_signals, cond.signal) == sample_signals.end()) {

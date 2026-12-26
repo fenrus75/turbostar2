@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <format>
 #include <fstream>
+#include <set>
 #include <sstream>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -599,6 +600,206 @@ const vcd_signal *vcd_parser::find_signal(std::string_view name_or_path, std::st
 	return nullptr;
 }
 
+std::vector<std::string> vcd_parser::suggest_similar_signals(std::string_view name_or_path,
+                                                             std::string_view preferred_scope,
+                                                             size_t max_results) const
+{
+	if (name_or_path.empty() || signals_.empty() || max_results == 0) {
+		return {};
+	}
+	if (name_or_path.starts_with("x:") || name_or_path.starts_with("b:") || name_or_path.starts_with("d:")) {
+		name_or_path.remove_prefix(2);
+	}
+
+	auto to_lower = [](std::string_view sv) -> std::string {
+		std::string s(sv);
+		for (char &c : s) {
+			c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+		}
+		return s;
+	};
+	auto split_tokens = [](std::string_view sv) -> std::vector<std::string> {
+		std::vector<std::string> toks;
+		size_t i = 0;
+		while (i < sv.size()) {
+			while (i < sv.size() && (sv[i] == '_' || sv[i] == '.' || sv[i] == '[' || sv[i] == ']')) {
+				++i;
+			}
+			size_t s = i;
+			while (i < sv.size() && sv[i] != '_' && sv[i] != '.' && sv[i] != '[' && sv[i] != ']') {
+				++i;
+			}
+			if (i > s) {
+				toks.emplace_back(sv.substr(s, i - s));
+			}
+		}
+		return toks;
+	};
+	auto levenshtein = [](std::string_view a, std::string_view b) -> size_t {
+		const size_t n = a.size();
+		const size_t m = b.size();
+		if (n == 0) return m;
+		if (m == 0) return n;
+		if (n > 64 || m > 64) return 999;
+		std::vector<size_t> prev(m + 1), cur(m + 1);
+		for (size_t j = 0; j <= m; ++j) prev[j] = j;
+		for (size_t i = 1; i <= n; ++i) {
+			cur[0] = i;
+			for (size_t j = 1; j <= m; ++j) {
+				const size_t cost = (a[i - 1] == b[j - 1]) ? 0 : 1;
+				cur[j] = std::min({prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost});
+			}
+			std::swap(prev, cur);
+		}
+		return prev[m];
+	};
+
+	std::string req_scope_low;
+	std::string req_scope_last;
+	std::string req_leaf_low;
+	if (size_t dot = name_or_path.rfind('.'); dot != std::string_view::npos) {
+		req_scope_low = to_lower(name_or_path.substr(0, dot));
+		req_leaf_low = to_lower(name_or_path.substr(dot + 1));
+		if (size_t sdot = req_scope_low.rfind('.'); sdot != std::string::npos) {
+			req_scope_last = req_scope_low.substr(sdot + 1);
+		} else {
+			req_scope_last = req_scope_low;
+		}
+	} else {
+		req_leaf_low = to_lower(name_or_path);
+	}
+	const std::string pref_scope_low = to_lower(preferred_scope);
+	const auto req_toks = split_tokens(req_leaf_low);
+
+	struct scored_sig {
+		int score{0};
+		std::string full_name;
+	};
+	std::vector<scored_sig> scored;
+	std::set<std::string> seen;
+
+	for (const auto &sig : signals_) {
+		if (!seen.insert(sig.full_name).second) {
+			continue;
+		}
+		const std::string sig_scope_low = to_lower(sig.scope);
+		const std::string sig_leaf_low = to_lower(sig.short_name);
+
+		int scope_score = 0;
+		if (!req_scope_low.empty()) {
+			if (sig_scope_low == req_scope_low ||
+			    (sig_scope_low.size() > req_scope_low.size() &&
+			     sig_scope_low.ends_with(req_scope_low) &&
+			     sig_scope_low[sig_scope_low.size() - req_scope_low.size() - 1] == '.')) {
+				scope_score = 100;
+			} else if (!req_scope_last.empty() && sig_scope_low.find(req_scope_last) != std::string::npos) {
+				scope_score = 60;
+			}
+		} else if (!pref_scope_low.empty()) {
+			if (sig_scope_low == pref_scope_low || sig_scope_low.find(pref_scope_low) != std::string::npos) {
+				scope_score = 40;
+			}
+		}
+
+		int leaf_score = 0;
+		if (sig_leaf_low == req_leaf_low) {
+			leaf_score = 90;
+		} else {
+			if (req_leaf_low.size() >= 3 && sig_leaf_low.find(req_leaf_low) != std::string::npos) {
+				leaf_score = std::max(leaf_score, 50);
+			} else if (sig_leaf_low.size() >= 3 && req_leaf_low.find(sig_leaf_low) != std::string::npos) {
+				leaf_score = std::max(leaf_score, 40);
+			}
+			// Token overlap (e.g. `iss_valid` vs `issue_valid` or `iss_vld`)
+			const auto sig_toks = split_tokens(sig_leaf_low);
+			int tok_score = 0;
+			for (const auto &rt : req_toks) {
+				for (const auto &st : sig_toks) {
+					if (rt == st) {
+						tok_score += 22;
+						break;
+					}
+					if (rt.size() >= 3 && st.size() >= 3 && (st.starts_with(rt) || rt.starts_with(st))) {
+						tok_score += 14;
+						break;
+					}
+				}
+			}
+			leaf_score = std::max(leaf_score, std::min(tok_score, 66));
+
+			const size_t dist = levenshtein(req_leaf_low, sig_leaf_low);
+			const size_t max_len = std::max(req_leaf_low.size(), sig_leaf_low.size());
+			if (dist <= 3 && dist * 2 <= max_len) {
+				leaf_score = std::max(leaf_score, static_cast<int>(45 - dist * 10));
+			}
+		}
+
+		if (leaf_score >= 14) {
+			scored.push_back({scope_score + leaf_score, sig.full_name});
+		}
+	}
+
+	std::stable_sort(scored.begin(), scored.end(), [](const scored_sig &a, const scored_sig &b) {
+		if (a.score != b.score) return a.score > b.score;
+		return a.full_name.size() < b.full_name.size();
+	});
+
+	std::vector<std::string> out;
+	out.reserve(std::min(max_results, scored.size()));
+	for (size_t i = 0; i < scored.size() && out.size() < max_results; ++i) {
+		out.push_back(scored[i].full_name);
+	}
+	return out;
+}
+
+std::string vcd_parser::format_signal_not_found_error(std::string_view requested_name,
+                                                      std::string_view display_vcd_path,
+                                                      std::string_view preferred_scope,
+                                                      bool cli_mode) const
+{
+	std::string msg = display_vcd_path.empty()
+	                      ? std::format("Signal '{}' not found in VCD file.", requested_name)
+	                      : std::format("Signal '{}' not found in `{}`.", requested_name, display_vcd_path);
+
+	const auto suggestions = suggest_similar_signals(requested_name, preferred_scope, 5);
+	if (!suggestions.empty()) {
+		msg += " Did you mean: ";
+		for (size_t i = 0; i < suggestions.size(); ++i) {
+			if (i > 0) msg += ", ";
+			msg += std::format("`{}`", suggestions[i]);
+		}
+		msg += "?";
+	}
+
+	// Pick the most helpful scope to pass to `vcd_file_info`
+	std::string scope_hint;
+	if (!suggestions.empty()) {
+		if (size_t dot = suggestions.front().rfind('.'); dot != std::string::npos) {
+			scope_hint = suggestions.front().substr(0, dot);
+		}
+	} else if (!preferred_scope.empty()) {
+		scope_hint = std::string(preferred_scope);
+	}
+
+	const std::string_view path_for_hint = display_vcd_path.empty() ? std::string_view(file_path_) : display_vcd_path;
+	if (cli_mode) {
+		if (!scope_hint.empty()) {
+			msg += std::format(" Run `turbostar-verilog vcd-info {} --scope {}` to list available signals.",
+			                   path_for_hint, scope_hint);
+		} else {
+			msg += std::format(" Run `turbostar-verilog vcd-info {}` to list available signals.", path_for_hint);
+		}
+	} else {
+		if (!scope_hint.empty()) {
+			msg += std::format(" Use `vcd_file_info(path=\"{}\", scope=\"{}\")` to list available signals.",
+			                   path_for_hint, scope_hint);
+		} else {
+			msg += std::format(" Use `vcd_file_info(path=\"{}\")` to list available signals.", path_for_hint);
+		}
+	}
+	return msg;
+}
+
 std::vector<const vcd_signal *> vcd_parser::filter_signals(std::string_view scope_filter, std::string_view glob_pattern) const
 {
 	std::vector<const vcd_signal *> result;
@@ -793,7 +994,7 @@ std::vector<vcd_sample_point> vcd_parser::sample_wave(
 		}
 		desc.signal = find_signal(lookup_name, last_resolved_scope);
 		if (!desc.signal) {
-			out_error = std::format("Signal '{}' not found in VCD file", req_str);
+			out_error = format_signal_not_found_error(req_str, file_path_, last_resolved_scope, /*cli_mode=*/false);
 			return {};
 		}
 		last_resolved_scope = desc.signal->scope;

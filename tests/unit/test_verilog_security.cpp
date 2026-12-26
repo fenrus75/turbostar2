@@ -2698,6 +2698,40 @@ void test_xilinx_chipdb_and_default_xdc(const fs::path &tmp_dir)
 	assert(xdc.find("set_property IOSTANDARD LVCMOS33 [get_ports {a[1]}]") != std::string::npos);
 }
 
+void test_vcd_signal_not_found_suggestions()
+{
+	const std::string vcd_text =
+	    "$timescale 1ns $end\n"
+	    "$scope module tb $end\n"
+	    "$scope module u_core $end\n"
+	    "$scope module u_iq_agu $end\n"
+	    "$var wire 1 ! clk $end\n"
+	    "$var wire 1 \" issue_valid $end\n"
+	    "$var wire 1 # iss_ready $end\n"
+	    "$var wire 8 $ iss_addr [7:0] $end\n"
+	    "$upscope $end\n"
+	    "$upscope $end\n"
+	    "$upscope $end\n"
+	    "$enddefinitions $end\n"
+	    "#0\n0!\n0\"\n0#\nb0 $\n"
+	    "#5\n1!\n1\"\n";
+
+	verilog::vcd_parser parser;
+	std::string err;
+	assert(parser.parse_all_buffer(vcd_text, err, "sim.vcd"));
+
+	auto sug = parser.suggest_similar_signals("u_core.u_iq_agu.iss_valid");
+	assert(!sug.empty());
+	assert(sug[0] == "tb.u_core.u_iq_agu.issue_valid");
+
+	std::string sample_err;
+	(void)parser.sample_wave("tb.u_core.u_iq_agu.clk", "posedge", {"u_core.u_iq_agu.iss_valid"},
+	                         std::nullopt, std::nullopt, std::nullopt, std::nullopt, 10, sample_err);
+	assert(sample_err.find("Did you mean:") != std::string::npos);
+	assert(sample_err.find("tb.u_core.u_iq_agu.issue_valid") != std::string::npos);
+	assert(sample_err.find("vcd_file_info(path=\"sim.vcd\", scope=\"tb.u_core.u_iq_agu\")") != std::string::npos);
+}
+
 } // namespace
 
 int main()
@@ -2737,6 +2771,7 @@ int main()
 	test_formal_param_pragma(tmp_dir);
 	test_yosys_slang_mode_detection(tmp_dir);
 	test_xilinx_chipdb_and_default_xdc(tmp_dir);
+	test_vcd_signal_not_found_suggestions();
 
 	fs::remove_all(tmp_dir, ec);
 	std::cout << "All test_verilog_security tests passed!\n";
