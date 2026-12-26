@@ -79,6 +79,7 @@ struct fpga_system_tools {
 	std::string nextpnr_ecp5_path;
 	std::string nextpnr_himbaechel_path;
 	std::string nextpnr_xilinx_path;
+	std::vector<std::string> xilinx_chipdbs; // Discovered `xc7*.bin` chipdbs for nextpnr-xilinx
 
 	// Formal verification & equivalence toolchain
 	std::string sby_path;
@@ -136,6 +137,25 @@ public:
 
 	// Return true if target is an open-source ASIC PDK target ("gf180mcu", "gf180", "sky130", "ihp_sg13g2", "ihp-sg13g2", "sg13g2").
 	static bool is_asic_target(std::string_view target) noexcept;
+
+	// Return true if target is a Xilinx 7-Series / Artix-7 target ("xc7", "artix7", "artix-7", "xilinx").
+	static bool is_xc7_target(std::string_view target) noexcept;
+
+	// Discover installed `nextpnr-xilinx` `.bin` chipdb files (project root, $NEXTPNR_XILINX_CHIPDB,
+	// ~/.local/share/nextpnr-xilinx, /usr/local/share/nextpnr-xilinx, /usr/share/nextpnr-xilinx,
+	// /usr/share/nextpnr/xilinx).
+	[[nodiscard]] static std::vector<std::string> detect_xilinx_chipdbs(std::string_view project_root = "");
+
+	// Resolve the best matching `nextpnr-xilinx` `.bin` chipdb path for `device` (e.g. "xc7a100t",
+	// "100t", "xc7a100tcsg324-1"). Returns empty string if no chipdb is installed.
+	[[nodiscard]] static std::string find_xilinx_chipdb(std::string_view device,
+	                                                    std::string_view project_root = "");
+
+	// Generate a minimal IOSTANDARD LVCMOS33 `.xdc` file from a Yosys JSON netlist's top-level
+	// ports so unconstrained modules/submodules pack and route cleanly in `nextpnr-xilinx`.
+	static bool generate_default_xilinx_xdc(std::string_view synth_json_path,
+	                                        std::string_view top_module,
+	                                        std::string_view out_xdc_path);
 
 	// Resolve a standard-cell Liberty (.lib) file for an ASIC target (honoring configured_liberty if present,
 	// otherwise auto-selecting a typical-corner .lib from detect_installed_pdks()).

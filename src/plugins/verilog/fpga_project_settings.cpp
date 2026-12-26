@@ -138,6 +138,183 @@ bool fpga_project_settings::is_asic_target(std::string_view target) noexcept
 	       eq_ci(target, "ihp_sg13g2") || eq_ci(target, "ihp-sg13g2") || eq_ci(target, "sg13g2");
 }
 
+bool fpga_project_settings::is_xc7_target(std::string_view target) noexcept
+{
+	std::string low(target);
+	for (char &c : low) {
+		c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+	}
+	return low == "xc7" || low == "artix7" || low == "artix-7" || low == "xilinx";
+}
+
+std::vector<std::string> fpga_project_settings::detect_xilinx_chipdbs(std::string_view project_root)
+{
+	std::vector<std::string> found;
+	std::set<std::string> seen;
+	std::error_code ec;
+
+	auto add_file = [&](const fs::path &p) {
+		if (!fs::is_regular_file(p, ec)) {
+			ec.clear();
+			return;
+		}
+		fs::path canon = fs::weakly_canonical(p, ec);
+		if (ec) {
+			canon = p;
+			ec.clear();
+		}
+		if (seen.insert(canon.string()).second) {
+			found.push_back(canon.string());
+		}
+	};
+
+	if (const char *env_cdb = std::getenv("NEXTPNR_XILINX_CHIPDB"); env_cdb && *env_cdb) {
+		add_file(fs::path(env_cdb));
+	}
+
+	std::vector<fs::path> search_dirs;
+	if (!project_root.empty()) {
+		search_dirs.emplace_back(project_root);
+	}
+	if (const char *home = std::getenv("HOME"); home && *home) {
+		search_dirs.push_back(fs::path(home) / ".local" / "share" / "nextpnr-xilinx");
+		search_dirs.push_back(fs::path(home) / ".local" / "share" / "nextpnr" / "xilinx");
+	}
+	search_dirs.emplace_back("/usr/local/share/nextpnr-xilinx");
+	search_dirs.emplace_back("/usr/share/nextpnr-xilinx");
+	search_dirs.emplace_back("/usr/share/nextpnr/xilinx");
+
+	for (const auto &dir : search_dirs) {
+		if (!fs::is_directory(dir, ec)) {
+			ec.clear();
+			continue;
+		}
+		for (const auto &entry : fs::directory_iterator(dir, fs::directory_options::skip_permission_denied, ec)) {
+			if (!entry.is_regular_file(ec)) {
+				ec.clear();
+				continue;
+			}
+			std::string low = entry.path().filename().string();
+			for (char &c : low) {
+				c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+			}
+			if (low.ends_with(".bin") && (low.find("xc7") != std::string::npos || low.find("artix") != std::string::npos)) {
+				add_file(entry.path());
+			}
+		}
+		ec.clear();
+	}
+
+	std::sort(found.begin(), found.end());
+	return found;
+}
+
+std::string fpga_project_settings::find_xilinx_chipdb(std::string_view device, std::string_view project_root)
+{
+	const auto chipdbs = detect_xilinx_chipdbs(project_root);
+	if (chipdbs.empty()) {
+		return "";
+	}
+	if (device.empty()) {
+		return chipdbs.front();
+	}
+
+	std::string dev_low(device);
+	for (char &c : dev_low) {
+		c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+	}
+	std::string dev_core = dev_low;
+	if (!dev_core.starts_with("xc7")) {
+		if (dev_core.starts_with("a") && dev_core.size() >= 3 && std::isdigit(static_cast<unsigned char>(dev_core[1]))) {
+			dev_core = "xc7" + dev_core;
+		} else if (!dev_core.empty() && std::isdigit(static_cast<unsigned char>(dev_core[0]))) {
+			dev_core = "xc7a" + dev_core;
+		}
+	}
+	std::string die_prefix = dev_core;
+	if (size_t tpos = dev_core.find('t', 4); tpos != std::string::npos) {
+		die_prefix = dev_core.substr(0, tpos + 1);
+	}
+
+	for (const auto &p : chipdbs) {
+		std::string stem = fs::path(p).stem().string();
+		for (char &c : stem) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+		if (stem == dev_low || stem == dev_core) {
+			return p;
+		}
+	}
+	for (const auto &p : chipdbs) {
+		std::string stem = fs::path(p).stem().string();
+		for (char &c : stem) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+		if (stem == die_prefix || stem.find(die_prefix) != std::string::npos) {
+			return p;
+		}
+	}
+	// If device is non-Xilinx (e.g. leftover "85k" from an ECP5 config), fall back to the first installed chipdb.
+	if (!dev_core.starts_with("xc7")) {
+		return chipdbs.front();
+	}
+	return "";
+}
+
+bool fpga_project_settings::generate_default_xilinx_xdc(std::string_view synth_json_path,
+                                                        std::string_view top_module,
+                                                        std::string_view out_xdc_path)
+{
+	std::ifstream ifs{std::string(synth_json_path), std::ios::binary};
+	if (!ifs) {
+		return false;
+	}
+	nlohmann::json j;
+	try {
+		ifs >> j;
+	} catch (...) {
+		return false;
+	}
+	if (!j.contains("modules") || !j["modules"].is_object()) {
+		return false;
+	}
+	const auto &mods = j["modules"];
+	const nlohmann::json *top_obj = nullptr;
+	if (!top_module.empty() && mods.contains(std::string(top_module))) {
+		top_obj = &mods.at(std::string(top_module));
+	} else {
+		for (const auto &[mname, mobj] : mods.items()) {
+			(void)mname;
+			if (mobj.is_object() && mobj.contains("attributes") && mobj["attributes"].is_object() &&
+			    mobj["attributes"].contains("top")) {
+				top_obj = &mobj;
+				break;
+			}
+		}
+		if (!top_obj && !mods.empty()) {
+			top_obj = &mods.begin().value();
+		}
+	}
+	if (!top_obj || !top_obj->contains("ports") || !(*top_obj)["ports"].is_object()) {
+		return false;
+	}
+
+	std::ofstream ofs{std::string(out_xdc_path), std::ios::binary | std::ios::trunc};
+	if (!ofs) {
+		return false;
+	}
+	for (const auto &[pname, pinfo] : (*top_obj)["ports"].items()) {
+		if (!pinfo.is_object() || !pinfo.contains("bits") || !pinfo["bits"].is_array()) {
+			continue;
+		}
+		const size_t nbits = pinfo["bits"].size();
+		if (nbits == 1) {
+			ofs << std::format("set_property IOSTANDARD LVCMOS33 [get_ports {{{}}}]\n", pname);
+		} else {
+			for (size_t i = 0; i < nbits; ++i) {
+				ofs << std::format("set_property IOSTANDARD LVCMOS33 [get_ports {{{}[{}]}}]\n", pname, i);
+			}
+		}
+	}
+	return ofs.good();
+}
+
 bool fpga_project_settings::is_valid_target(std::string_view untrusted_target) noexcept
 {
 	return untrusted_target == "ice40" || untrusted_target == "ecp5" || untrusted_target == "generic" ||
@@ -692,7 +869,13 @@ std::string fpga_project_settings::build_yosys_fpga_synth_script(const yosys_syn
 	} else if (!opts.no_abc9) {
 		pass_flags += " -abc9";
 	}
-	if (opts.no_flatten && pass_flags.find("-noflatten") == std::string::npos) {
+	// `synth_xilinx` does NOT flatten by default (and rejects `-noflatten`); instead pass `-flatten`
+	// when flat synthesis is requested. Lattice/Gowin passes flatten by default and take `-noflatten`.
+	if (is_xc7_target(opts.target)) {
+		if (!opts.no_flatten && pass_flags.find("-flatten") == std::string::npos) {
+			pass_flags += " -flatten";
+		}
+	} else if (opts.no_flatten && pass_flags.find("-noflatten") == std::string::npos) {
 		pass_flags += " -noflatten";
 	}
 
@@ -824,6 +1007,7 @@ fpga_system_tools fpga_project_settings::detect_system_tools(std::string_view co
 	}
 	if (!tools.nextpnr_xilinx_path.empty()) {
 		tools.available_targets.push_back("xilinx");
+		tools.xilinx_chipdbs = detect_xilinx_chipdbs();
 	}
 
 	if (probe_versions) {
@@ -1218,7 +1402,8 @@ std::vector<std::string> fpga_project_settings::scan_pcf_files(std::string_view 
 
 	try {
 		for (const auto &entry : fs::recursive_directory_iterator(root_path, fs::directory_options::skip_permission_denied, ec)) {
-			if (entry.is_regular_file(ec) && entry.path().extension() == ".pcf") {
+			const auto ext = entry.path().extension();
+			if (entry.is_regular_file(ec) && (ext == ".pcf" || ext == ".lpf" || ext == ".xdc")) {
 				// Store relative path to project_root if possible
 				auto rel = fs::relative(entry.path(), root_path, ec);
 				if (!ec) {
@@ -1557,6 +1742,14 @@ std::string fpga_project_settings::format_summary(const fpga_target_config &cfg,
 			}
 		}
 		md += std::format("- **Installed nextpnr Targets**: {}\n", targets_str);
+		if (!tools.xilinx_chipdbs.empty()) {
+			std::string cdb_str;
+			for (size_t i = 0; i < tools.xilinx_chipdbs.size(); ++i) {
+				if (i > 0) cdb_str += ", ";
+				cdb_str += std::format("`{}`", fs::path(tools.xilinx_chipdbs[i]).filename().string());
+			}
+			md += std::format("- **Installed Xilinx ChipDBs**: {}\n", cdb_str);
+		}
 	} else {
 		md += "- **Installed nextpnr Targets**: *None found on PATH*\n";
 	}

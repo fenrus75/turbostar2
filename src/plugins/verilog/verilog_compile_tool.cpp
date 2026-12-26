@@ -1534,20 +1534,26 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 		if (!verilog::fpga_project_settings::is_complete(cfg, missing)) {
 			pnr_skip_guidance = verilog::fpga_project_settings::format_guidance(project_root, cfg, sys_tools, pcfs);
 		} else {
-			const bool is_xc7_target = (cfg.target == "xc7" || cfg.target == "artix7" || cfg.target == "xilinx");
+			const bool is_xc7_target = verilog::fpga_project_settings::is_xc7_target(cfg.target);
 			std::string pnr_tool_name = (cfg.target == "ice40") ? "nextpnr-ice40" :
 			                            (cfg.target == "ecp5") ? "nextpnr-ecp5" :
 			                            is_xc7_target ? "nextpnr-xilinx" : "nextpnr-generic";
 			std::string pnr_bin = (cfg.target == "ice40") ? sys_tools.nextpnr_ice40_path :
 			                      (cfg.target == "ecp5") ? sys_tools.nextpnr_ecp5_path :
-			                      is_xc7_target ? std::string{} : sys_tools.nextpnr_generic_path;
-			if (pnr_bin.empty() && !is_xc7_target) {
+			                      is_xc7_target ? sys_tools.nextpnr_xilinx_path : sys_tools.nextpnr_generic_path;
+			if (pnr_bin.empty()) {
 				pnr_bin = fs_utils::find_executable(pnr_tool_name);
 			}
-			if (is_xc7_target) {
-				pnr_skip_guidance = "> **Note**: Physical place-and-route for Xilinx 7-Series (`xc7`/`artix7`) is not yet wired to `nextpnr-xilinx`; Yosys `synth_xilinx -family xc7` synthesis completed cleanly.\n";
-			} else if (pnr_bin.empty()) {
+			std::string xc7_chipdb;
+			if (is_xc7_target && !pnr_bin.empty()) {
+				xc7_chipdb = verilog::fpga_project_settings::find_xilinx_chipdb(cfg.device, project_root);
+			}
+			if (pnr_bin.empty()) {
 				pnr_skip_guidance = std::format("> **Note**: `{}` is not installed in PATH; skipped physical place-and-route.\n", pnr_tool_name);
+			} else if (is_xc7_target && xc7_chipdb.empty()) {
+				pnr_skip_guidance = std::format(
+				    "> **Note**: No `nextpnr-xilinx` chipdb (`.bin`) found for device `{}` (place e.g. `xc7a100t.bin` in `~/.local/share/nextpnr-xilinx/`); skipped physical place-and-route.\n",
+				    cfg.device.empty() ? "xc7a100t" : cfg.device);
 			} else {
 				pnr_ran = true;
 				fs::path asc_file = fs::path(tmp_dir) / std::format("compile_{}_out.asc", target_mod);
@@ -1625,6 +1631,28 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 							                   pcf_err.empty() ? cfg.pcf_file : pcf_err);
 						}
 						pnr_args += " --lpf " + fs_utils::escape_shell_arg(safe_pcf);
+					}
+					if (cfg.freq_mhz > 0.0) {
+						pnr_args += std::format(" --freq {:.1f}", cfg.freq_mhz);
+					}
+				} else if (is_xc7_target) {
+					pnr_args += " --chipdb " + fs_utils::escape_shell_arg(xc7_chipdb);
+					if (!cfg.pcf_file.empty()) {
+						std::string safe_pcf;
+						std::string pcf_err;
+						if (!ctx.fs_security.validate_access(cfg.pcf_file, agentlib::access_type::read, safe_pcf, pcf_err) ||
+						    !fs_utils::is_regular_file(safe_pcf)) {
+							set_failure(ctx, std::format("Invalid pcf_file: {}", pcf_err.empty() ? "not a regular file" : pcf_err));
+							return std::format("Error: Invalid `pcf_file` in project configuration: {}",
+							                   pcf_err.empty() ? cfg.pcf_file : pcf_err);
+						}
+						pnr_args += " --xdc " + fs_utils::escape_shell_arg(safe_pcf);
+					} else {
+						fs::path auto_xdc = fs::path(tmp_dir) / std::format("compile_{}_auto.xdc", target_mod);
+						if (verilog::fpga_project_settings::generate_default_xilinx_xdc(
+						        synth_json.string(), target_mod, auto_xdc.string())) {
+							pnr_args += " --xdc " + fs_utils::escape_shell_arg(auto_xdc.string());
+						}
 					}
 					if (cfg.freq_mhz > 0.0) {
 						pnr_args += std::format(" --freq {:.1f}", cfg.freq_mhz);

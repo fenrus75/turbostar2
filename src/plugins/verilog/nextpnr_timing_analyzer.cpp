@@ -1193,11 +1193,14 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 	}
 
 	// 2. Run nextpnr (adaptive multi-seed execution when individual runs are fast)
+	const bool is_xc7 = fpga_project_settings::is_xc7_target(cfg.target);
 	std::string pnr_tool;
 	if (cfg.target == "ice40") {
 		pnr_tool = !sys_tools.nextpnr_ice40_path.empty() ? sys_tools.nextpnr_ice40_path : "nextpnr-ice40";
 	} else if (cfg.target == "ecp5") {
 		pnr_tool = !sys_tools.nextpnr_ecp5_path.empty() ? sys_tools.nextpnr_ecp5_path : "nextpnr-ecp5";
+	} else if (is_xc7) {
+		pnr_tool = !sys_tools.nextpnr_xilinx_path.empty() ? sys_tools.nextpnr_xilinx_path : "nextpnr-xilinx";
 	} else {
 		pnr_tool = !sys_tools.nextpnr_generic_path.empty() ? sys_tools.nextpnr_generic_path : "nextpnr-generic";
 	}
@@ -1243,6 +1246,27 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 		if (cfg.freq_mhz > 0.0) {
 			pnr_args += std::format(" --freq {:.1f}", cfg.freq_mhz);
 		}
+	} else if (is_xc7) {
+		std::string chipdb_path = fpga_project_settings::find_xilinx_chipdb(cfg.device, proj_root);
+		if (chipdb_path.empty()) {
+			out_error = std::format(
+			    "No `nextpnr-xilinx` chipdb (`.bin`) found for device '{}'. Place e.g. `xc7a100t.bin` in "
+			    "`~/.local/share/nextpnr-xilinx/` or set `NEXTPNR_XILINX_CHIPDB`.",
+			    cfg.device.empty() ? "xc7a100t" : cfg.device);
+			return false;
+		}
+		pnr_args += " --chipdb " + fs_utils::escape_shell_arg(chipdb_path);
+		if (!cfg.pcf_file.empty()) {
+			pnr_args += " --xdc " + fs_utils::escape_shell_arg(cfg.pcf_file);
+		} else {
+			fs::path auto_xdc = synth_json.parent_path() / "auto_iostandard.xdc";
+			if (fpga_project_settings::generate_default_xilinx_xdc(synth_json.string(), top_mod, auto_xdc.string())) {
+				pnr_args += " --xdc " + fs_utils::escape_shell_arg(auto_xdc.string());
+			}
+		}
+		if (cfg.freq_mhz > 0.0) {
+			pnr_args += std::format(" --freq {:.1f}", cfg.freq_mhz);
+		}
 	} else if (cfg.target == "generic") {
 		pnr_args += " --uarch example";
 		if (cfg.freq_mhz > 0.0) {
@@ -1251,7 +1275,7 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 	}
 
 	const size_t host_workers = std::max<size_t>(1, fs_utils::get_max_parallel_jobs());
-	if (cfg.target == "ice40" || cfg.target == "ecp5") {
+	if (cfg.target == "ice40" || cfg.target == "ecp5" || is_xc7) {
 		if (safe_extra_pnr.find("--threads") == std::string::npos) {
 			const size_t pnr_threads =
 			    (requested_seeds == 1) ? host_workers : std::clamp<size_t>(host_workers / 2, 2, 16);

@@ -1585,8 +1585,17 @@ int main(int argc, char **argv)
 			cfg.top_module = clean_module;
 		}
 
-		if (verilog::fpga_project_settings::is_asic_target(safe_target)) {
-			cfg.target = safe_target;
+		if (!safe_target.empty() && verilog::fpga_project_settings::is_valid_target(safe_target)) {
+			if (safe_target != cfg.target) {
+				cfg.target = safe_target;
+				cfg.device.clear();
+				cfg.package.clear();
+				cfg.pcf_file.clear();
+			}
+		}
+		if (verilog::fpga_project_settings::is_xc7_target(cfg.target) && cfg.device.empty() &&
+		    !sys_tools.xilinx_chipdbs.empty()) {
+			cfg.device = fs::path(sys_tools.xilinx_chipdbs.front()).stem().string();
 		}
 		const bool is_asic = verilog::fpga_project_settings::is_asic_target(cfg.target);
 		std::vector<std::string> missing;
@@ -1595,8 +1604,19 @@ int main(int argc, char **argv)
 				verilog::fpga_project_settings::format_guidance(cwd_str, cfg, sys_tools, pcfs), framed_tables);
 			return 1;
 		}
-		if (cfg.pcf_file.empty() && pcfs.size() == 1) {
-			cfg.pcf_file = pcfs.front();
+		if (cfg.pcf_file.empty()) {
+			const std::string_view want_ext =
+			    (cfg.target == "ecp5") ? ".lpf" :
+			    verilog::fpga_project_settings::is_xc7_target(cfg.target) ? ".xdc" : ".pcf";
+			std::vector<std::string> matching_cstr;
+			for (const auto &p : pcfs) {
+				if (fs::path(p).extension() == want_ext) {
+					matching_cstr.push_back(p);
+				}
+			}
+			if (matching_cstr.size() == 1) {
+				cfg.pcf_file = matching_cstr.front();
+			}
 		}
 
 		fs::path scan_root = cwd_str;

@@ -213,8 +213,11 @@ std::string verilog_pnr_timing_tool::execute_with_handle(agentlib::tool_context 
 	verilog::fpga_target_config cfg;
 	std::string load_err;
 	verilog::fpga_project_settings::load_from_project(project_root, cfg, load_err);
-	if (!args_.target_override.empty()) {
+	if (!args_.target_override.empty() && args_.target_override != cfg.target) {
 		cfg.target = args_.target_override;
+		cfg.device.clear();
+		cfg.package.clear();
+		cfg.pcf_file.clear();
 	}
 
 	auto sys_tools = verilog::fpga_project_settings::detect_system_tools();
@@ -223,6 +226,10 @@ std::string verilog_pnr_timing_tool::execute_with_handle(agentlib::tool_context 
 	// If target is unset but only 1 nextpnr tool exists on system, auto-default
 	if (cfg.target.empty() && sys_tools.available_targets.size() == 1) {
 		cfg.target = sys_tools.available_targets.front();
+	}
+	if (verilog::fpga_project_settings::is_xc7_target(cfg.target) && cfg.device.empty() &&
+	    !sys_tools.xilinx_chipdbs.empty()) {
+		cfg.device = fs::path(sys_tools.xilinx_chipdbs.front()).stem().string();
 	}
 
 	std::string configured_top = cfg.top_module;
@@ -239,9 +246,20 @@ std::string verilog_pnr_timing_tool::execute_with_handle(agentlib::tool_context 
 		return verilog::fpga_project_settings::format_guidance(project_root, cfg, sys_tools, pcfs);
 	}
 
-	// If PCF not configured, but single PCF exists in repo, use it
-	if (cfg.pcf_file.empty() && pcfs.size() == 1) {
-		cfg.pcf_file = pcfs.front();
+	// If constraint file not configured, auto-pick only when a single target-matching file exists
+	if (cfg.pcf_file.empty()) {
+		const std::string_view want_ext =
+		    (cfg.target == "ecp5") ? ".lpf" :
+		    verilog::fpga_project_settings::is_xc7_target(cfg.target) ? ".xdc" : ".pcf";
+		std::vector<std::string> matching_cstr;
+		for (const auto &p : pcfs) {
+			if (fs::path(p).extension() == want_ext) {
+				matching_cstr.push_back(p);
+			}
+		}
+		if (matching_cstr.size() == 1) {
+			cfg.pcf_file = matching_cstr.front();
+		}
 	}
 	if (!cfg.pcf_file.empty()) {
 		std::string safe_pcf;

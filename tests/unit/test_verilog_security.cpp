@@ -2667,6 +2667,37 @@ void test_yosys_slang_mode_detection(const fs::path & /*tmp_dir*/)
 	assert(!verilog::fpga_project_settings::yosys_prep_supports_formal(y_prep_old));
 }
 
+void test_xilinx_chipdb_and_default_xdc(const fs::path &tmp_dir)
+{
+	assert(verilog::fpga_project_settings::is_xc7_target("xc7"));
+	assert(verilog::fpga_project_settings::is_xc7_target("artix7"));
+	assert(verilog::fpga_project_settings::is_xc7_target("Artix-7"));
+	assert(verilog::fpga_project_settings::is_xc7_target("xilinx"));
+	assert(!verilog::fpga_project_settings::is_xc7_target("ecp5"));
+
+	const fs::path proj = tmp_dir / "xc7_chipdb_proj";
+	std::error_code ec;
+	fs::create_directories(proj, ec);
+	write_text_file(proj / "xc7a100t.bin", "fake-chipdb");
+	write_text_file(proj / "xc7a35t.bin", "fake-chipdb");
+
+	assert(verilog::fpga_project_settings::find_xilinx_chipdb("xc7a100t", proj.string()).ends_with("xc7a100t.bin"));
+	assert(verilog::fpga_project_settings::find_xilinx_chipdb("100t", proj.string()).ends_with("xc7a100t.bin"));
+	assert(verilog::fpga_project_settings::find_xilinx_chipdb("xc7a100tcsg324-1", proj.string()).ends_with("xc7a100t.bin"));
+	assert(verilog::fpga_project_settings::find_xilinx_chipdb("a35t", proj.string()).ends_with("xc7a35t.bin"));
+
+	const fs::path synth_json = proj / "top.json";
+	const fs::path out_xdc = proj / "auto.xdc";
+	write_text_file(synth_json,
+	                R"({"modules":{"top":{"ports":{"clk":{"direction":"input","bits":[2]},"a":{"direction":"input","bits":[3,4]}}}}})");
+	assert(verilog::fpga_project_settings::generate_default_xilinx_xdc(synth_json.string(), "top", out_xdc.string()));
+	std::ifstream ifs(out_xdc);
+	std::string xdc((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+	assert(xdc.find("set_property IOSTANDARD LVCMOS33 [get_ports {clk}]") != std::string::npos);
+	assert(xdc.find("set_property IOSTANDARD LVCMOS33 [get_ports {a[0]}]") != std::string::npos);
+	assert(xdc.find("set_property IOSTANDARD LVCMOS33 [get_ports {a[1]}]") != std::string::npos);
+}
+
 } // namespace
 
 int main()
@@ -2705,6 +2736,7 @@ int main()
 	test_asic_tool_and_pdk_detection(tmp_dir);
 	test_formal_param_pragma(tmp_dir);
 	test_yosys_slang_mode_detection(tmp_dir);
+	test_xilinx_chipdb_and_default_xdc(tmp_dir);
 
 	fs::remove_all(tmp_dir, ec);
 	std::cout << "All test_verilog_security tests passed!\n";
