@@ -23,6 +23,7 @@ struct verilog_area_info_args {
 	size_t top_lines{10};
 	size_t max_depth{1};               // Instance hierarchy depth for per-instance table (1 = direct children, 2+ = nested)
 	bool smells{true};                 // Run fast pre-ABC $pmux & missed-RAM smell detector pass
+	bool smells_only{false};           // Fast pre-ABC mode: skip full LUT/ABC9 mapping and report RTL line weights + smells only
 	std::optional<bool> no_flatten;    // Defaults to true for verilog_area_info so OOC + exact instance attribution runs
 	std::optional<bool> no_abc9;       // Overrides turbostar.json fpga.no_abc9 when set
 	int timeout_sec{600};

@@ -68,6 +68,10 @@ nlohmann::json verilog_area_info_validator::get_parameters_schema() const
 				{"type", "boolean"},
 				{"description", "When true (default), runs a fast pre-ABC RTLIL pass to flag giant $pmux crossbars and missed BRAM/LUTRAM inference hints."}
 			}},
+			{"smells_only", {
+				{"type", "boolean"},
+				{"description", "Optional fast pre-ABC mode (default: false). Skips full LUT/ABC9 technology mapping and runs only the fast RTLIL line-weight & area-smell pass — ideal for huge combinational decoders."}
+			}},
 			{"no_flatten", {
 				{"type", "boolean"},
 				{"description", "Optional. Defaults to true for verilog_area_info (parallel cached OOC synthesis + post-flatten opt_clean for exact per-instance attribution). Set false to force flat synthesis."}
@@ -106,6 +110,9 @@ std::unordered_map<std::string, std::string> verilog_area_info_validator::get_cu
 		{"MaxDepth", "max_depth"},
 		{"depth", "max_depth"},
 		{"Recursive", "recursive"},
+		{"SmellsOnly", "smells_only"},
+		{"fast", "smells_only"},
+		{"pre_abc", "smells_only"},
 	};
 }
 
@@ -183,6 +190,12 @@ bool verilog_area_info_validator::validate_args_impl(const nlohmann::json &untru
 	}
 	if (untrusted_args.contains("smells") && untrusted_args["smells"].is_boolean()) {
 		args_.smells = untrusted_args["smells"].get<bool>();
+	}
+	if (untrusted_args.contains("smells_only") && untrusted_args["smells_only"].is_boolean()) {
+		args_.smells_only = untrusted_args["smells_only"].get<bool>();
+		if (args_.smells_only) {
+			args_.smells = true;
+		}
 	}
 	if (untrusted_args.contains("no_flatten") && untrusted_args["no_flatten"].is_boolean()) {
 		args_.no_flatten = untrusted_args["no_flatten"].get<bool>();

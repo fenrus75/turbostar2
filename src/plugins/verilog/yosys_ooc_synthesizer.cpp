@@ -1,5 +1,6 @@
 #include "plugins/verilog/yosys_ooc_synthesizer.h"
 #include "plugins/verilog/fpga_project_settings.h"
+#include "plugins/verilog/verilog_module_scanner.h"
 #include "fs_utils.h"
 
 #include <algorithm>
@@ -324,6 +325,17 @@ bool yosys_ooc_synthesizer::synthesize(const yosys_ooc_options &opts, yosys_ooc_
 	});
 	if (probe_synth.empty()) {
 		return false;
+	}
+
+	// Fast static pre-check (<5 ms): pure leaf modules with zero submodules (e.g. large
+	// combinational decoders) can never have >= 2 OOC children; skip Stage-0 elaboration
+	// (`write_rtlil` + `write_json meta.json`) completely so they go straight to flat synthesis.
+	if (!opts.source_files.empty()) {
+		const auto hier = verilog_module_scanner::discover_submodule_hierarchy(opts.top_module, opts.source_files);
+		if (hier.size() <= 1) {
+			out_result.used_ooc = false;
+			return false;
+		}
 	}
 
 	std::string yosys_bin = !opts.yosys_bin.empty() ? std::string(opts.yosys_bin) : "yosys";

@@ -119,11 +119,77 @@ bool verilog_simulate_validator::validate_args_impl(const nlohmann::json &untrus
 		args_.requested_testbench = untrusted_tb;
 		if (!untrusted_tb.empty()) {
 			std::string safe_tb;
-			if (!ctx.fs_security.validate_access(untrusted_tb, agentlib::access_type::read, safe_tb, out_error)) {
-				return false;
+			std::string access_err;
+			bool resolved = ctx.fs_security.validate_access(untrusted_tb, agentlib::access_type::read, safe_tb, access_err) &&
+			                fs_utils::is_regular_file(safe_tb);
+
+			// Convenience: if caller passed a bare testbench module/stem name (e.g. "fenrus64_mailbox_tb"
+			// instead of "tb/core/fenrus64_mailbox_tb.sv"), resolve it against configured testbenches
+			// in turbostar.json and project file lookup.
+			if (!resolved && untrusted_tb.find('/') == std::string::npos &&
+			    untrusted_tb.find('\\') == std::string::npos && untrusted_tb.find("..") == std::string::npos &&
+			    verilog::fpga_project_settings::is_valid_verilog_identifier(untrusted_tb)) {
+				std::string candidate_path;
+				std::string proj_root = ctx.fs_security.get_working_directory().string();
+				if (proj_root.empty()) {
+					proj_root = ".";
+				}
+				std::vector<verilog::testbench_entry> configured_tbs;
+				std::string cfg_path, cfg_err;
+				if (verilog::fpga_project_settings::load_testbenches(proj_root, configured_tbs, cfg_path, cfg_err)) {
+					for (const auto &tb : configured_tbs) {
+						if (std::filesystem::path(tb.testbench).stem().string() == untrusted_tb) {
+							candidate_path = tb.testbench;
+							break;
+						}
+					}
+				}
+				if (candidate_path.empty()) {
+					candidate_path = fs_utils::filename_suggest_alternative(untrusted_tb + ".sv");
+				}
+				if (candidate_path.empty()) {
+					candidate_path = fs_utils::filename_suggest_alternative(untrusted_tb + ".v");
+				}
+				// Fallback: scan proj_root for <name>.sv / <name>.v when the working directory
+				// differs from fs_utils::get_project_dir() or the TB isn't in turbostar.json.
+				if (candidate_path.empty()) {
+					std::error_code walk_ec;
+					const std::string want_sv = untrusted_tb + ".sv";
+					const std::string want_v = untrusted_tb + ".v";
+					const std::filesystem::path root_p(proj_root);
+					for (auto it = std::filesystem::recursive_directory_iterator(
+					         root_p, std::filesystem::directory_options::skip_permission_denied, walk_ec);
+					     !walk_ec && it != std::filesystem::recursive_directory_iterator(); it.increment(walk_ec)) {
+						const auto name = it->path().filename().string();
+						if (it->is_directory(walk_ec)) {
+							if (!name.empty() && (name[0] == '.' || name == "build" || name == "obj_dir")) {
+								it.disable_recursion_pending();
+							}
+							continue;
+						}
+						if (it->is_regular_file(walk_ec) && (name == want_sv || name == want_v)) {
+							std::error_code rel_ec;
+							auto rel = std::filesystem::relative(it->path(), root_p, rel_ec);
+							candidate_path = rel_ec ? it->path().string() : rel.string();
+							if (name == want_sv) {
+								break; // Prefer .sv over .v
+							}
+						}
+					}
+				}
+				if (!candidate_path.empty()) {
+					std::string cand_safe, cand_err;
+					if (ctx.fs_security.validate_access(candidate_path, agentlib::access_type::read, cand_safe, cand_err) &&
+					    fs_utils::is_regular_file(cand_safe)) {
+						safe_tb = std::move(cand_safe);
+						args_.requested_testbench = candidate_path;
+						resolved = true;
+					}
+				}
 			}
-			if (!fs_utils::is_regular_file(safe_tb)) {
-				out_error = "Testbench path is not a regular file: " + untrusted_tb;
+
+			if (!resolved) {
+				out_error = !access_err.empty() ? access_err : ("Testbench path is not a regular file: " + untrusted_tb);
 				return false;
 			}
 			args_.safe_testbench = safe_tb;

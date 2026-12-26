@@ -2732,6 +2732,32 @@ void test_vcd_signal_not_found_suggestions()
 	assert(sample_err.find("vcd_file_info(path=\"sim.vcd\", scope=\"tb.u_core.u_iq_agu\")") != std::string::npos);
 }
 
+void test_simulate_bare_tb_name_and_area_smells_only(const fs::path &tmp_dir)
+{
+	const fs::path proj = tmp_dir / "bare_tb_proj";
+	std::error_code ec;
+	fs::create_directories(proj / "tb" / "core", ec);
+	write_text_file(proj / "tb" / "core" / "fenrus64_mailbox_tb.sv",
+	                "module fenrus64_mailbox_tb; endmodule\n");
+	write_text_file(proj / "tb" / "core" / "unregistered_tb.sv",
+	                "module unregistered_tb; endmodule\n");
+	write_text_file(proj / "turbostar.json",
+	                R"({"testbenches":[{"testbench":"tb/core/fenrus64_mailbox_tb.sv","modules":["fenrus64_core"],"level":"quick"}]})");
+
+	agentlib::tool_context ctx;
+	ctx.fs_security.set_working_directory(proj.string());
+	ctx.fs_security.add_allowed_root(proj, agentlib::access_type::read);
+
+	tools::verilog_simulate_validator sim_val;
+	std::string err;
+	assert(sim_val.validate_args(nlohmann::json{{"testbench", "fenrus64_mailbox_tb"}}, ctx, err));
+	assert(sim_val.validate_args(nlohmann::json{{"testbench", "unregistered_tb"}}, ctx, err));
+
+	tools::verilog_area_info_validator area_val;
+	assert(area_val.validate_args(nlohmann::json{{"module", "inst_decode_2w"}, {"smells_only", true}}, ctx, err));
+	assert(area_val.validate_args(nlohmann::json{{"module", "inst_decode_2w"}, {"fast", true}}, ctx, err));
+}
+
 } // namespace
 
 int main()
@@ -2772,6 +2798,7 @@ int main()
 	test_yosys_slang_mode_detection(tmp_dir);
 	test_xilinx_chipdb_and_default_xdc(tmp_dir);
 	test_vcd_signal_not_found_suggestions();
+	test_simulate_bare_tb_name_and_area_smells_only(tmp_dir);
 
 	fs::remove_all(tmp_dir, ec);
 	std::cout << "All test_verilog_security tests passed!\n";

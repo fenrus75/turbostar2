@@ -440,40 +440,44 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 			return true;
 		};
 
-		// Step 1: Mapped FPGA synthesis (working tree)
-		std::string synth_err;
-		if (!run_mapped_synth(active_sources, project_root, std::format("Area synthesis ({})", target_mod),
-		                      mapped_json, synth_err)) {
-			out_summary = std::format("Yosys synthesis failed for {}", target_mod);
-			set_failure(ctx, out_summary);
-			return std::format("Error: {}", synth_err);
-		}
+		// Step 1: Mapped FPGA/ASIC synthesis (working tree) — skipped in fast `smells_only` mode
+		if (!args_.smells_only) {
+			std::string synth_err;
+			if (!run_mapped_synth(active_sources, project_root, std::format("Area synthesis ({})", target_mod),
+			                      mapped_json, synth_err)) {
+				out_summary = std::format("Yosys synthesis failed for {}", target_mod);
+				set_failure(ctx, out_summary);
+				return std::format("Error: {}", synth_err);
+			}
 
-		// Save synthesis metadata for optional git_ref baseline comparison below
-		synth_yosys_bin = yosys_bin;
-		synth_target_mod = target_mod;
-		synth_safe_yosys_args = safe_yosys_args;
-		synth_quoted_liberty = quoted_liberty;
-		synth_liberty_path = liberty_path;
-		synth_clock_period_ps = clock_period_ps;
-		synth_slang_param_flags = slang_param_flags;
-		synth_chparam_cmds = chparam_cmds;
-		synth_scan_dir = scan_root.string();
-		synth_use_slang = use_slang;
-		synth_no_flatten = effective_no_flatten;
-		synth_no_abc9 = effective_no_abc9;
+			// Save synthesis metadata for optional git_ref baseline comparison below
+			synth_yosys_bin = yosys_bin;
+			synth_target_mod = target_mod;
+			synth_safe_yosys_args = safe_yosys_args;
+			synth_quoted_liberty = quoted_liberty;
+			synth_liberty_path = liberty_path;
+			synth_clock_period_ps = clock_period_ps;
+			synth_slang_param_flags = slang_param_flags;
+			synth_chparam_cmds = chparam_cmds;
+			synth_scan_dir = scan_root.string();
+			synth_use_slang = use_slang;
+			synth_no_flatten = effective_no_flatten;
+			synth_no_abc9 = effective_no_abc9;
 
-		// Parse mapped netlist (Phase 1)
-		std::string parse_err;
-		if (!verilog::verilog_area_analyzer::analyze_mapped_netlist_file(
-		        mapped_json.string(), target_mod, project_root, report, parse_err, liberty_path, args_.max_depth)) {
-			out_summary = parse_err;
-			set_failure(ctx, parse_err);
-			return std::format("Error: {}", parse_err);
+			// Parse mapped netlist (Phase 1)
+			std::string parse_err;
+			if (!verilog::verilog_area_analyzer::analyze_mapped_netlist_file(
+			        mapped_json.string(), target_mod, project_root, report, parse_err, liberty_path, args_.max_depth)) {
+				out_summary = parse_err;
+				set_failure(ctx, parse_err);
+				return std::format("Error: {}", parse_err);
+			}
+		} else {
+			report.module_name = target_mod;
 		}
 
 		// Step 2 (Phase 2): Fast pre-ABC RTLIL smell pass ($pmux crossbars & missed RAM inference)
-		if (args_.smells && !handle.is_cancelled()) {
+		if ((args_.smells || args_.smells_only) && !handle.is_cancelled()) {
 			handle.set_stage(std::format("Scanning RTL area smells ({})", target_mod));
 			std::string quoted_pre_abc;
 			if (verilog::fpga_project_settings::quote_yosys_path(pre_abc_json.string(), quoted_pre_abc, qerr)) {
@@ -768,7 +772,7 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 		if (!prev_snap_path.empty()) {
 			verilog::verilog_area_analyzer::save_snapshot_file(prev_snap_path.string(), report);
 		}
-	} else if (!prev_snap_path.empty()) {
+	} else if (!args_.smells_only && !prev_snap_path.empty()) {
 		verilog::verilog_area_analyzer::apply_and_update_previous_snapshot(prev_snap_path.string(), report);
 	}
 
