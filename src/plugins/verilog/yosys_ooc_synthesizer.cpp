@@ -537,7 +537,7 @@ bool yosys_ooc_synthesizer::synthesize(const yosys_ooc_options &opts, yosys_ooc_
 			}
 		}
 		std::string key_material = std::format(
-		    "v5|{}|{}|{}|{}|{}|{:.0f}|{}\n",
+		    "v6|{}|{}|{}|{}|{}|{:.0f}|{}\n",
 		    yosys_ver, opts.target, opts.safe_yosys_args, opts.no_abc9 ? "noabc9" : "abc9",
 		    opts.quoted_liberty_file, opts.clock_period_ps, m);
 		for (const auto &sm : subtree) {
@@ -708,11 +708,22 @@ bool yosys_ooc_synthesizer::synthesize(const yosys_ooc_options &opts, yosys_ooc_
 					if (!fpga_project_settings::quote_yosys_path(sub_tmp_out.string(), q_out, q_err)) {
 						local_err = q_err;
 					} else {
+						std::string sub_yosys_args(opts.safe_yosys_args);
+						if (fpga_project_settings::is_xc7_target(opts.target)) {
+							if (sub_yosys_args.find("-noiopad") == std::string::npos) {
+								if (!sub_yosys_args.empty()) sub_yosys_args += " ";
+								sub_yosys_args += "-noiopad";
+							}
+							if (sub_yosys_args.find("-noclkbuf") == std::string::npos) {
+								if (!sub_yosys_args.empty()) sub_yosys_args += " ";
+								sub_yosys_args += "-noclkbuf";
+							}
+						}
 						const std::string sub_synth = fpga_project_settings::build_yosys_fpga_synth_script({
 						    .target = opts.target,
 						    .top_module = job.mod_name,
 						    .quoted_out_json = "",
-						    .safe_yosys_args = opts.safe_yosys_args,
+						    .safe_yosys_args = sub_yosys_args,
 						    .quoted_liberty_file = opts.quoted_liberty_file,
 						    .clock_period_ps = opts.clock_period_ps,
 						    .no_flatten = false,

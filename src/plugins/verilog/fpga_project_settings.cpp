@@ -866,7 +866,9 @@ std::string fpga_project_settings::build_yosys_fpga_synth_script(const yosys_syn
 	if (!opts.safe_yosys_args.empty()) {
 		pass_flags += " ";
 		pass_flags.append(opts.safe_yosys_args);
-	} else if (!opts.no_abc9) {
+	}
+	if (!opts.no_abc9 && pass_flags.find("-abc9") == std::string::npos &&
+	    pass_flags.find("-noabc9") == std::string::npos) {
 		pass_flags += " -abc9";
 	}
 	// `synth_xilinx` does NOT flatten by default (and rejects `-noflatten`); instead pass `-flatten`

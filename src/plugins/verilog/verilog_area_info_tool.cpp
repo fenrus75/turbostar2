@@ -128,11 +128,19 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 	const std::string effective_target =
 	    !args_.target_override.empty() ? args_.target_override
 	                                   : (!cfg.target.empty() ? cfg.target : "ecp5");
+	std::string effective_device =
+	    (!args_.target_override.empty() && args_.target_override != cfg.target) ? "" : cfg.device;
+	if (effective_device.empty() && verilog::fpga_project_settings::is_xc7_target(effective_target)) {
+		const auto cdb = verilog::fpga_project_settings::find_xilinx_chipdb("", project_root);
+		if (!cdb.empty()) {
+			effective_device = fs::path(cdb).stem().string();
+		}
+	}
 
 	verilog::area_analysis_report report;
 	report.target = effective_target;
-	report.device = cfg.device;
-	report.capacity = verilog::verilog_area_analyzer::lookup_device_capacity(effective_target, cfg.device);
+	report.device = effective_device;
+	report.capacity = verilog::verilog_area_analyzer::lookup_device_capacity(effective_target, effective_device);
 
 	std::string primary_src_file;
 
