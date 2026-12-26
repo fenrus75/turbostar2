@@ -2756,6 +2756,18 @@ void test_simulate_bare_tb_name_and_area_smells_only(const fs::path &tmp_dir)
 	tools::verilog_area_info_validator area_val;
 	assert(area_val.validate_args(nlohmann::json{{"module", "inst_decode_2w"}, {"smells_only", true}}, ctx, err));
 	assert(area_val.validate_args(nlohmann::json{{"module", "inst_decode_2w"}, {"fast", true}}, ctx, err));
+
+	// Verify smells_only markdown header does not print misleading "LUTs: 0 / ..."
+	verilog::area_analysis_report rpt;
+	rpt.module_name = "inst_decode_2w";
+	rpt.target = "xc7";
+	rpt.capacity = verilog::verilog_area_analyzer::lookup_device_capacity("xc7", "xc7a100t");
+	rpt.smells_only = true;
+	rpt.ran_smell_pass = true;
+	const std::string md = verilog::verilog_area_analyzer::format_summary_markdown(rpt);
+	assert(md.find("Pre-ABC Area Smells (Fast / Unmapped)") != std::string::npos);
+	assert(md.find("intentionally skipped") != std::string::npos);
+	assert(md.find("LUTs**: **0**") == std::string::npos);
 }
 
 } // namespace

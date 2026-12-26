@@ -1404,15 +1404,14 @@ std::string render_report_markdown(const area_analysis_report &report,
 	const auto &cap = report.capacity;
 
 	if (report.is_asic) {
-		md << std::format("## ASIC Area Analysis: `{}` ({}", report.module_name, report.target);
+		md << std::format("## {}: `{}` ({}",
+		                  report.smells_only ? "Pre-ABC Area Smells (Fast / Unmapped)" : "ASIC Area Analysis",
+		                  report.module_name, report.target);
 		if (!report.liberty_corner.empty()) {
 			md << std::format(" / `{}`", report.liberty_corner);
 		}
 		md << ")\n\n";
 
-		const double total_mm2 = t.area_um2 / 1e6;
-		const double sram_mm2 = t.sram_area_um2 / 1e6;
-		const double total_kge = (report.nand2_area_um2 > 0.0) ? (t.area_um2 / report.nand2_area_um2 / 1000.0) : 0.0;
 		auto fmt_delta_um2 = [](const std::optional<double> &d, bool is_new) -> std::string {
 			if (is_new) return "NEW";
 			if (!d.has_value()) return "—";
@@ -1420,50 +1419,58 @@ std::string render_report_markdown(const area_analysis_report &report,
 			return std::format("{:+.1f}", *d);
 		};
 
-		md << std::format("- **StdCell Area**: **{:.1f} µm²** (`{:.4f} mm²`)", t.area_um2, total_mm2);
-		if (t.delta_area_um2.has_value()) {
-			md << std::format(" [Δ `{} µm²`]", fmt_delta_um2(t.delta_area_um2, false));
-		}
-		if (total_kge > 0.0) {
-			md << std::format(" | **Gate Equiv**: **{:.2f} kGE**", total_kge);
-		}
-		const double tot_seq_pct = (t.area_um2 > 0.0) ? (100.0 * t.seq_area_um2 / t.area_um2) : 0.0;
-		md << std::format(" | **Comb / Seq**: `{:.1f}` / `{:.1f} µm²` (`{:.1f}%` Seq) | **StdCells**: **{}** | **FFs**: **{}**",
-		                  t.comb_area_um2, t.seq_area_um2, tot_seq_pct, t.stdcells, t.ffs);
-		if (t.delta_ffs.has_value()) {
-			md << std::format(" [Δ `{}`]", format_delta_cell(t.delta_ffs, false));
-		}
-		md << "\n";
-
-		if (t.brams > 0) {
-			const double sram_kb = static_cast<double>(t.brams) * 0.5;
-			md << std::format("- **Est. SRAM Macros**: **{} × 512×8** (`{:.1f} KB`) ≈ **{:.3f} mm²** → **Total Est. Silicon**: **{:.3f} mm²** *(StdCell {:.3f} + SRAM {:.3f})*\n",
-			                  t.brams, sram_kb, sram_mm2, total_mm2 + sram_mm2, total_mm2, sram_mm2);
-		}
-
-		// Shuttle die budget & Tiny Tapeout tile estimate (~16,000 µm² per tile, @ 60% target density = 9,600 µm² stdcell area)
-		const double tt_tiles_std = (t.area_um2 / 0.60) / 16000.0;
-		const double tt_tiles_tot = (t.area_um2 / 0.60 + t.sram_area_um2) / 16000.0;
-		if (t.brams > 0) {
-			md << std::format("- **Shuttle Fit**: ~`{:.2f}` TT tiles StdCell / ~`{:.2f}` with SRAM (@60% stdcell density)",
-			                  tt_tiles_std, tt_tiles_tot);
+		if (report.smells_only) {
+			md << "- **Mode**: Fast pre-ABC RTLIL pass (`smells_only=true`) — standard-cell mapping was intentionally skipped.\n\n";
 		} else {
-			md << std::format("- **Shuttle Fit**: ~`{:.2f}` Tiny Tapeout tiles (@60% stdcell density)", tt_tiles_std);
-		}
-		if (report.die_budget_mm2 > 0.0) {
-			const double die_pct_std = 100.0 * (total_mm2 / 0.60) / report.die_budget_mm2;
-			const double die_pct_tot = 100.0 * ((total_mm2 / 0.60) + sram_mm2) / report.die_budget_mm2;
-			if (t.brams > 0) {
-				md << std::format(" | `{:.2f}%` StdCell / `{:.2f}%` with SRAM of {} (@60% stdcell density)",
-				                  die_pct_std, die_pct_tot, report.die_budget_label);
-			} else {
-				md << std::format(" | `{:.2f}%` of {} (@60% stdcell density)", die_pct_std, report.die_budget_label);
+			const double total_mm2 = t.area_um2 / 1e6;
+			const double sram_mm2 = t.sram_area_um2 / 1e6;
+			const double total_kge = (report.nand2_area_um2 > 0.0) ? (t.area_um2 / report.nand2_area_um2 / 1000.0) : 0.0;
+
+			md << std::format("- **StdCell Area**: **{:.1f} µm²** (`{:.4f} mm²`)", t.area_um2, total_mm2);
+			if (t.delta_area_um2.has_value()) {
+				md << std::format(" [Δ `{} µm²`]", fmt_delta_um2(t.delta_area_um2, false));
 			}
+			if (total_kge > 0.0) {
+				md << std::format(" | **Gate Equiv**: **{:.2f} kGE**", total_kge);
+			}
+			const double tot_seq_pct = (t.area_um2 > 0.0) ? (100.0 * t.seq_area_um2 / t.area_um2) : 0.0;
+			md << std::format(" | **Comb / Seq**: `{:.1f}` / `{:.1f} µm²` (`{:.1f}%` Seq) | **StdCells**: **{}** | **FFs**: **{}**",
+			                  t.comb_area_um2, t.seq_area_um2, tot_seq_pct, t.stdcells, t.ffs);
+			if (t.delta_ffs.has_value()) {
+				md << std::format(" [Δ `{}`]", format_delta_cell(t.delta_ffs, false));
+			}
+			md << "\n";
+
+			if (t.brams > 0) {
+				const double sram_kb = static_cast<double>(t.brams) * 0.5;
+				md << std::format("- **Est. SRAM Macros**: **{} × 512×8** (`{:.1f} KB`) ≈ **{:.3f} mm²** → **Total Est. Silicon**: **{:.3f} mm²** *(StdCell {:.3f} + SRAM {:.3f})*\n",
+				                  t.brams, sram_kb, sram_mm2, total_mm2 + sram_mm2, total_mm2, sram_mm2);
+			}
+
+			// Shuttle die budget & Tiny Tapeout tile estimate (~16,000 µm² per tile, @ 60% target density = 9,600 µm² stdcell area)
+			const double tt_tiles_std = (t.area_um2 / 0.60) / 16000.0;
+			const double tt_tiles_tot = (t.area_um2 / 0.60 + t.sram_area_um2) / 16000.0;
+			if (t.brams > 0) {
+				md << std::format("- **Shuttle Fit**: ~`{:.2f}` TT tiles StdCell / ~`{:.2f}` with SRAM (@60% stdcell density)",
+				                  tt_tiles_std, tt_tiles_tot);
+			} else {
+				md << std::format("- **Shuttle Fit**: ~`{:.2f}` Tiny Tapeout tiles (@60% stdcell density)", tt_tiles_std);
+			}
+			if (report.die_budget_mm2 > 0.0) {
+				const double die_pct_std = 100.0 * (total_mm2 / 0.60) / report.die_budget_mm2;
+				const double die_pct_tot = 100.0 * ((total_mm2 / 0.60) + sram_mm2) / report.die_budget_mm2;
+				if (t.brams > 0) {
+					md << std::format(" | `{:.2f}%` StdCell / `{:.2f}%` with SRAM of {} (@60% stdcell density)",
+					                  die_pct_std, die_pct_tot, report.die_budget_label);
+				} else {
+					md << std::format(" | `{:.2f}%` of {} (@60% stdcell density)", die_pct_std, report.die_budget_label);
+				}
+			}
+			if (report.has_previous && !report.baseline_label.empty()) {
+				md << std::format(" | **Δ Baseline**: `{}`", report.baseline_label);
+			}
+			md << "\n\n";
 		}
-		if (report.has_previous && !report.baseline_label.empty()) {
-			md << std::format(" | **Δ Baseline**: `{}`", report.baseline_label);
-		}
-		md << "\n\n";
 
 		const bool show_sram = (t.brams > 0);
 		if (!report.instances.empty()) {
@@ -1510,7 +1517,9 @@ std::string render_report_markdown(const area_analysis_report &report,
 			md << "\n";
 		}
 	} else {
-		md << std::format("## FPGA Area Analysis: `{}`", report.module_name);
+		md << std::format("## {}: `{}`",
+		                  report.smells_only ? "Pre-ABC Area Smells (Fast / Unmapped)" : "FPGA Area Analysis",
+		                  report.module_name);
 		if (!report.target.empty()) {
 			md << std::format(" ({}", report.target);
 			if (!cap.label.empty()) {
@@ -1522,28 +1531,32 @@ std::string render_report_markdown(const area_analysis_report &report,
 		}
 		md << "\n\n";
 
-		// Headline utilization summary
-		md << std::format("- **LUTs**: **{}**", t.luts);
-		if (cap.luts > 0) md << std::format(" / {} ({})", cap.luts, format_pct(t.luts, cap.luts));
-		if (t.delta_luts.has_value()) md << std::format(" [Δ `{}`]", format_delta_cell(t.delta_luts, false));
+		if (report.smells_only) {
+			md << "- **Mode**: Fast pre-ABC RTLIL pass (`smells_only=true`) — mapped LUT/FF/BRAM synthesis was intentionally skipped.\n";
+		} else {
+			// Headline utilization summary
+			md << std::format("- **LUTs**: **{}**", t.luts);
+			if (cap.luts > 0) md << std::format(" / {} ({})", cap.luts, format_pct(t.luts, cap.luts));
+			if (t.delta_luts.has_value()) md << std::format(" [Δ `{}`]", format_delta_cell(t.delta_luts, false));
 
-		md << std::format(" | **FFs**: **{}**", t.ffs);
-		if (cap.ffs > 0) md << std::format(" / {} ({})", cap.ffs, format_pct(t.ffs, cap.ffs));
-		if (t.delta_ffs.has_value()) md << std::format(" [Δ `{}`]", format_delta_cell(t.delta_ffs, false));
+			md << std::format(" | **FFs**: **{}**", t.ffs);
+			if (cap.ffs > 0) md << std::format(" / {} ({})", cap.ffs, format_pct(t.ffs, cap.ffs));
+			if (t.delta_ffs.has_value()) md << std::format(" [Δ `{}`]", format_delta_cell(t.delta_ffs, false));
 
-		md << std::format(" | **LUT/FF**: `{:.1f}` | **Control Sets**: `{}`\n", t.lut_ff_ratio(), t.control_sets);
+			md << std::format(" | **LUT/FF**: `{:.1f}` | **Control Sets**: `{}`\n", t.lut_ff_ratio(), t.control_sets);
 
-		md << std::format("- **Carry**: `{}` | **Mux (PFUMX/L6MUX)**: `{}`", t.carries, t.muxes);
-		if (t.delta_muxes.has_value() && (t.muxes > 0 || *t.delta_muxes != 0)) {
-			md << std::format(" [Δ `{}`]", format_delta_cell(t.delta_muxes, false));
-		}
-		md << std::format(" | **BRAM**: `{}`", t.brams);
-		if (cap.brams > 0) md << std::format(" / {} ({})", cap.brams, format_pct(t.brams, cap.brams));
-		if (t.lutrams > 0) md << std::format(" | **LUTRAM**: `{}`", t.lutrams);
-		md << std::format(" | **DSP**: `{}`", t.dsps);
-		if (cap.dsps > 0) md << std::format(" / {} ({})", cap.dsps, format_pct(t.dsps, cap.dsps));
-		if (report.has_previous && !report.baseline_label.empty()) {
-			md << std::format(" | **Δ Baseline**: `{}`", report.baseline_label);
+			md << std::format("- **Carry**: `{}` | **Mux (PFUMX/L6MUX)**: `{}`", t.carries, t.muxes);
+			if (t.delta_muxes.has_value() && (t.muxes > 0 || *t.delta_muxes != 0)) {
+				md << std::format(" [Δ `{}`]", format_delta_cell(t.delta_muxes, false));
+			}
+			md << std::format(" | **BRAM**: `{}`", t.brams);
+			if (cap.brams > 0) md << std::format(" / {} ({})", cap.brams, format_pct(t.brams, cap.brams));
+			if (t.lutrams > 0) md << std::format(" | **LUTRAM**: `{}`", t.lutrams);
+			md << std::format(" | **DSP**: `{}`", t.dsps);
+			if (cap.dsps > 0) md << std::format(" / {} ({})", cap.dsps, format_pct(t.dsps, cap.dsps));
+			if (report.has_previous && !report.baseline_label.empty()) {
+				md << std::format(" | **Δ Baseline**: `{}`", report.baseline_label);
+			}
 		}
 		md << "\n\n";
 

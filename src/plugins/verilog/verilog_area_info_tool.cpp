@@ -504,6 +504,7 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 			}
 		}
 	}
+	report.smells_only = args_.smells_only;
 
 	// Annotate display module name with active parameter overrides (e.g. "mem_subsystem #(NUM_SLOTS=8)")
 	// and isolate per-parameter-set delta snapshots so NUM_SLOTS=8 doesn't skew deltas against NUM_SLOTS=4.
@@ -794,7 +795,11 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 	}
 
 	out_ok = true;
-	if (report.is_asic) {
+	if (report.smells_only) {
+		out_summary = std::format("Area smells (pre-ABC) {}: {} hotspots, {} smells",
+		                          report.module_name, report.hotspots.size(),
+		                          report.pmux_smells.size() + report.ram_smells.size());
+	} else if (report.is_asic) {
 		out_summary = std::format("ASIC area {}: {:.1f} µm² ({} cells, {} FFs)",
 		                          report.module_name, report.totals.area_um2, report.totals.stdcells, report.totals.ffs);
 	} else {

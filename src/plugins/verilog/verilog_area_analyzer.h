@@ -132,6 +132,7 @@ struct area_analysis_report {
 	double die_budget_mm2{0.0}; // Reference shuttle die area in mm² (e.g. 19.7 for wafer.space GF180)
 	std::string die_budget_label;
 	bool ran_smell_pass{false};
+	bool smells_only{false};           // True when full LUT/ABC9 mapping was intentionally skipped (fast pre-ABC mode)
 	bool hotspots_from_pre_abc{false}; // True when LUT4 cell/net src was stripped by abc9 and Section 2 uses pre-ABC RTLIL LUT estimates
 };
 
