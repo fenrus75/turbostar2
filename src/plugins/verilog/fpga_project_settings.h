@@ -78,8 +78,10 @@ struct fpga_system_tools {
 	std::string nextpnr_generic_path;
 	std::string nextpnr_ecp5_path;
 	std::string nextpnr_himbaechel_path;
-	std::string nextpnr_xilinx_path;
-	std::vector<std::string> xilinx_chipdbs; // Discovered `xc7*.bin` chipdbs for nextpnr-xilinx
+	std::string nextpnr_himbaechel_xilinx_path;         // `nextpnr-himbaechel` binary built with `xilinx` uarch (preferred over legacy nextpnr-xilinx)
+	std::string nextpnr_xilinx_path;                    // Legacy `nextpnr-xilinx` fallback
+	std::vector<std::string> himbaechel_xilinx_chipdbs; // Discovered `chipdb-xc7*.bin` for nextpnr-himbaechel
+	std::vector<std::string> xilinx_chipdbs;            // Discovered `xc7*.bin` chipdbs for legacy nextpnr-xilinx
 
 	// Formal verification & equivalence toolchain
 	std::string sby_path;
@@ -141,12 +143,32 @@ public:
 	// Return true if target is a Xilinx 7-Series / Artix-7 target ("xc7", "artix7", "artix-7", "xilinx").
 	static bool is_xc7_target(std::string_view target) noexcept;
 
-	// Discover installed `nextpnr-xilinx` `.bin` chipdb files (project root, $NEXTPNR_XILINX_CHIPDB,
+	// Find a `nextpnr-himbaechel` executable supporting the requested uarch (e.g. "xilinx"),
+	// scanning all PATH entries plus ~/.local/bin so a Xilinx-enabled build is found even when
+	// an OSS CAD Suite `nextpnr-himbaechel` (without xilinx uarch) appears earlier on PATH.
+	[[nodiscard]] static std::string find_himbaechel_with_uarch(std::string_view uarch);
+
+	// Discover installed `nextpnr-himbaechel` Xilinx `chipdb-xc7*.bin` files.
+	[[nodiscard]] static std::vector<std::string> detect_himbaechel_xilinx_chipdbs(
+	    std::string_view project_root = "",
+	    std::string_view himbaechel_bin = "");
+
+	// Resolve a short/friendly Xilinx device + optional package into a full `nextpnr-himbaechel`
+	// part name (e.g. "xc7a100t" -> "xc7a100tcsg324-1", "xc7a50t" -> "xc7a50tcsg324-1").
+	[[nodiscard]] static std::string resolve_himbaechel_xilinx_device(std::string_view device,
+	                                                                  std::string_view package = "");
+
+	// Generate a small `--pre-pack` Python script for `nextpnr-himbaechel` (xilinx uarch) that
+	// assigns free `IOB33.PAD` BELs + `LVCMOS33` to any unconstrained top-level I/O ports so
+	// unconstrained designs and standalone submodules pack and route cleanly without a board XDC.
+	static bool generate_himbaechel_autopins_script(std::string_view out_py_path);
+
+	// Discover installed legacy `nextpnr-xilinx` `.bin` chipdb files (project root, $NEXTPNR_XILINX_CHIPDB,
 	// ~/.local/share/nextpnr-xilinx, /usr/local/share/nextpnr-xilinx, /usr/share/nextpnr-xilinx,
 	// /usr/share/nextpnr/xilinx).
 	[[nodiscard]] static std::vector<std::string> detect_xilinx_chipdbs(std::string_view project_root = "");
 
-	// Resolve the best matching `nextpnr-xilinx` `.bin` chipdb path for `device` (e.g. "xc7a100t",
+	// Resolve the best matching legacy `nextpnr-xilinx` `.bin` chipdb path for `device` (e.g. "xc7a100t",
 	// "100t", "xc7a100tcsg324-1"). Returns empty string if no chipdb is installed.
 	[[nodiscard]] static std::string find_xilinx_chipdb(std::string_view device,
 	                                                    std::string_view project_root = "");

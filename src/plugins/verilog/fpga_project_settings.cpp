@@ -147,6 +147,247 @@ bool fpga_project_settings::is_xc7_target(std::string_view target) noexcept
 	return low == "xc7" || low == "artix7" || low == "artix-7" || low == "xilinx";
 }
 
+std::string fpga_project_settings::find_himbaechel_with_uarch(std::string_view uarch)
+{
+	if (uarch.empty()) {
+		return "";
+	}
+	std::string want(uarch);
+	for (char &c : want) {
+		c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+	}
+
+	// Collect all candidate `nextpnr-himbaechel` binaries across PATH + standard install locations
+	std::vector<fs::path> candidates;
+	if (const char *path_env = std::getenv("PATH"); path_env && *path_env) {
+		std::string_view pv(path_env);
+		size_t pos = 0;
+		while (pos <= pv.size()) {
+			size_t colon = pv.find(':', pos);
+			std::string_view dir = (colon == std::string_view::npos) ? pv.substr(pos) : pv.substr(pos, colon - pos);
+			if (!dir.empty()) {
+				candidates.push_back(fs::path(dir) / "nextpnr-himbaechel");
+			}
+			if (colon == std::string_view::npos) break;
+			pos = colon + 1;
+		}
+	}
+	if (const char *home = std::getenv("HOME"); home && *home) {
+		candidates.push_back(fs::path(home) / ".local" / "bin" / "nextpnr-himbaechel");
+	}
+	candidates.emplace_back("/usr/local/bin/nextpnr-himbaechel");
+	candidates.emplace_back("/usr/bin/nextpnr-himbaechel");
+
+	static std::mutex cache_mtx;
+	static std::unordered_map<std::string, std::string> uarch_cache;
+
+	std::set<std::string> seen;
+	std::error_code ec;
+	for (const auto &cand : candidates) {
+		if (!fs::is_regular_file(cand, ec) || ::access(cand.c_str(), X_OK) != 0) {
+			ec.clear();
+			continue;
+		}
+		fs::path canon = fs::weakly_canonical(cand, ec);
+		if (ec) {
+			canon = cand;
+			ec.clear();
+		}
+		const std::string key = canon.string();
+		if (!seen.insert(key).second) {
+			continue;
+		}
+
+		std::string uarches_out;
+		{
+			std::lock_guard<std::mutex> lock(cache_mtx);
+			auto it = uarch_cache.find(key);
+			if (it != uarch_cache.end()) {
+				uarches_out = it->second;
+			}
+		}
+		if (uarches_out.empty()) {
+			const std::string cmd = std::format("{} --list-uarch 2>&1", fs_utils::escape_shell_arg(key));
+			uarches_out = fs_utils::execute_command_sync(cmd, 5);
+			for (char &c : uarches_out) {
+				c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+			}
+			std::lock_guard<std::mutex> lock(cache_mtx);
+			uarch_cache[key] = uarches_out;
+		}
+
+		// Parse "info: supported uarches: ..." token-by-token to avoid substring false positives
+		size_t pos = uarches_out.find("supported uarches:");
+		if (pos != std::string::npos) {
+			std::string_view rest = std::string_view(uarches_out).substr(pos + 18);
+			size_t nl = rest.find('\n');
+			if (nl != std::string_view::npos) rest = rest.substr(0, nl);
+			size_t i = 0;
+			while (i < rest.size()) {
+				while (i < rest.size() && (rest[i] == ' ' || rest[i] == '\t' || rest[i] == ',' || rest[i] == '\r')) ++i;
+				size_t j = i;
+				while (j < rest.size() && rest[j] != ' ' && rest[j] != '\t' && rest[j] != ',' && rest[j] != '\r') ++j;
+				if (j > i && rest.substr(i, j - i) == want) {
+					return key;
+				}
+				i = j;
+			}
+		}
+	}
+	return "";
+}
+
+std::vector<std::string> fpga_project_settings::detect_himbaechel_xilinx_chipdbs(
+    std::string_view project_root,
+    std::string_view himbaechel_bin)
+{
+	std::vector<std::string> found;
+	std::set<std::string> seen;
+	std::error_code ec;
+
+	auto add_file = [&](const fs::path &p) {
+		if (!fs::is_regular_file(p, ec)) {
+			ec.clear();
+			return;
+		}
+		fs::path canon = fs::weakly_canonical(p, ec);
+		if (ec) {
+			canon = p;
+			ec.clear();
+		}
+		if (seen.insert(canon.string()).second) {
+			found.push_back(canon.string());
+		}
+	};
+
+	std::vector<fs::path> search_dirs;
+	if (!project_root.empty()) {
+		search_dirs.emplace_back(project_root);
+	}
+	if (const char *home = std::getenv("HOME"); home && *home) {
+		search_dirs.push_back(fs::path(home) / ".local" / "share" / "nextpnr" / "himbaechel" / "xilinx");
+	}
+	if (!himbaechel_bin.empty()) {
+		fs::path bin_dir = fs::path(himbaechel_bin).parent_path();
+		if (!bin_dir.empty()) {
+			search_dirs.push_back(bin_dir.parent_path() / "share" / "nextpnr" / "himbaechel" / "xilinx");
+		}
+	}
+	search_dirs.emplace_back("/usr/local/share/nextpnr/himbaechel/xilinx");
+	search_dirs.emplace_back("/usr/share/nextpnr/himbaechel/xilinx");
+
+	for (const auto &dir : search_dirs) {
+		if (!fs::is_directory(dir, ec)) {
+			ec.clear();
+			continue;
+		}
+		for (const auto &entry : fs::directory_iterator(dir, fs::directory_options::skip_permission_denied, ec)) {
+			if (!entry.is_regular_file(ec)) {
+				ec.clear();
+				continue;
+			}
+			std::string low = entry.path().filename().string();
+			for (char &c : low) {
+				c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+			}
+			if (low.starts_with("chipdb-xc7") && low.ends_with(".bin")) {
+				add_file(entry.path());
+			}
+		}
+		ec.clear();
+	}
+
+	std::sort(found.begin(), found.end());
+	return found;
+}
+
+std::string fpga_project_settings::resolve_himbaechel_xilinx_device(std::string_view device, std::string_view package)
+{
+	std::string dev(device);
+	for (char &c : dev) {
+		c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+	}
+	if (dev.starts_with("chipdb-")) {
+		dev = dev.substr(7);
+	}
+	if (dev.ends_with(".bin")) {
+		dev = dev.substr(0, dev.size() - 4);
+	}
+
+	std::string pkg(package);
+	for (char &c : pkg) {
+		c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+	}
+
+	// Normalize shorthand device names (e.g. "a100t" / "100t" -> "xc7a100t")
+	if (!dev.starts_with("xc7")) {
+		if ((dev.starts_with("a") || dev.starts_with("s") || dev.starts_with("z")) && dev.size() >= 3 &&
+		    std::isdigit(static_cast<unsigned char>(dev[1]))) {
+			dev = "xc7" + dev;
+		} else if (!dev.empty() && std::isdigit(static_cast<unsigned char>(dev[0])) && dev.ends_with("t")) {
+			dev = "xc7a" + dev;
+		} else {
+			// Empty or leftover non-Xilinx device (e.g. "85k" from ECP5 config)
+			dev = "xc7a100t";
+		}
+	}
+
+	// If already a full part name with package & speed grade (e.g. "xc7a100tcsg324-1"), validate & return it
+	auto is_safe_part = [](std::string_view s) {
+		if (s.empty() || s.size() > 32) return false;
+		for (char c : s) {
+			if (!std::isalnum(static_cast<unsigned char>(c)) && c != '-') return false;
+		}
+		return true;
+	};
+	if (dev.find('-') != std::string::npos && is_safe_part(dev)) {
+		return dev;
+	}
+
+	// Combine die + explicit package if provided (e.g. device="xc7a100t", package="fgg484-1" or "fgg484")
+	if (!pkg.empty() && is_safe_part(pkg) && is_safe_part(dev)) {
+		std::string combined = dev + pkg;
+		if (combined.find('-') == std::string::npos) {
+			combined += "-1";
+		}
+		return combined;
+	}
+
+	// Default common package + speed grade per Xilinx 7-Series die
+	if (dev == "xc7a100t") return "xc7a100tcsg324-1";
+	if (dev == "xc7a50t") return "xc7a50tcsg324-1";
+	if (dev == "xc7a35t") return "xc7a35tcpg236-1";
+	if (dev == "xc7a200t") return "xc7a200tfbg484-1";
+	if (dev == "xc7s50") return "xc7s50csga324-1";
+	if (dev == "xc7z010") return "xc7z010clg400-1";
+	if (dev == "xc7z020") return "xc7z020clg400-1";
+	if (is_safe_part(dev) && dev.size() > 8) {
+		return dev + "-1";
+	}
+	return "xc7a100tcsg324-1";
+}
+
+bool fpga_project_settings::generate_himbaechel_autopins_script(std::string_view out_py_path)
+{
+	std::ofstream ofs{std::string(out_py_path), std::ios::binary | std::ios::trunc};
+	if (!ofs) {
+		return false;
+	}
+	// Assign free single-ended IOB33.PAD BELs and LVCMOS33 to any unconstrained top-level I/O buffers.
+	// Respects any explicit BEL/LOC/PACKAGE_PIN/IOSTANDARD attributes already set via XDC.
+	ofs << "pads = [b for b in ctx.getBels() if ctx.getBelType(b) == 'PAD' and '.IOB33.PAD' in str(b)]\n"
+	       "idx = 0\n"
+	       "for name, cell in ctx.cells:\n"
+	       "    if cell.type in ('$nextpnr_ibuf', '$nextpnr_obuf', '$nextpnr_iobuf'):\n"
+	       "        if 'BEL' not in cell.attrs and 'LOC' not in cell.attrs and 'PACKAGE_PIN' not in cell.attrs:\n"
+	       "            if idx < len(pads):\n"
+	       "                cell.setAttr('BEL', str(pads[idx]))\n"
+	       "                idx += 1\n"
+	       "        if 'IOSTANDARD' not in cell.attrs:\n"
+	       "            cell.setAttr('IOSTANDARD', 'LVCMOS33')\n";
+	return static_cast<bool>(ofs);
+}
+
 std::vector<std::string> fpga_project_settings::detect_xilinx_chipdbs(std::string_view project_root)
 {
 	std::vector<std::string> found;
@@ -956,6 +1197,7 @@ fpga_system_tools fpga_project_settings::detect_system_tools(std::string_view co
 	tools.nextpnr_generic_path = find_eda_tool("nextpnr-generic");
 	tools.nextpnr_ecp5_path = find_eda_tool("nextpnr-ecp5");
 	tools.nextpnr_himbaechel_path = find_eda_tool("nextpnr-himbaechel");
+	tools.nextpnr_himbaechel_xilinx_path = find_himbaechel_with_uarch("xilinx");
 	tools.nextpnr_xilinx_path = find_eda_tool("nextpnr-xilinx");
 
 	// Formal verification & equivalence
@@ -1007,9 +1249,15 @@ fpga_system_tools fpga_project_settings::detect_system_tools(std::string_view co
 	if (!tools.nextpnr_himbaechel_path.empty()) {
 		tools.available_targets.push_back("himbaechel");
 	}
-	if (!tools.nextpnr_xilinx_path.empty()) {
+	if (!tools.nextpnr_himbaechel_xilinx_path.empty() || !tools.nextpnr_xilinx_path.empty()) {
 		tools.available_targets.push_back("xilinx");
-		tools.xilinx_chipdbs = detect_xilinx_chipdbs();
+		if (!tools.nextpnr_himbaechel_xilinx_path.empty()) {
+			tools.himbaechel_xilinx_chipdbs =
+			    detect_himbaechel_xilinx_chipdbs("", tools.nextpnr_himbaechel_xilinx_path);
+		}
+		if (!tools.nextpnr_xilinx_path.empty()) {
+			tools.xilinx_chipdbs = detect_xilinx_chipdbs();
+		}
 	}
 
 	if (probe_versions) {
@@ -1730,7 +1978,10 @@ std::string fpga_project_settings::format_summary(const fpga_target_config &cfg,
 			if (tgt == "ecp5") return tools.nextpnr_ecp5_path;
 			if (tgt == "generic") return tools.nextpnr_generic_path;
 			if (tgt == "himbaechel") return tools.nextpnr_himbaechel_path;
-			if (tgt == "xilinx") return tools.nextpnr_xilinx_path;
+			if (tgt == "xilinx") {
+				return !tools.nextpnr_himbaechel_xilinx_path.empty() ? tools.nextpnr_himbaechel_xilinx_path
+				                                                     : tools.nextpnr_xilinx_path;
+			}
 			return "";
 		};
 		std::string targets_str;
@@ -1744,13 +1995,16 @@ std::string fpga_project_settings::format_summary(const fpga_target_config &cfg,
 			}
 		}
 		md += std::format("- **Installed nextpnr Targets**: {}\n", targets_str);
-		if (!tools.xilinx_chipdbs.empty()) {
+		const auto &active_cdbs = !tools.himbaechel_xilinx_chipdbs.empty() ? tools.himbaechel_xilinx_chipdbs
+		                                                                    : tools.xilinx_chipdbs;
+		if (!active_cdbs.empty()) {
 			std::string cdb_str;
-			for (size_t i = 0; i < tools.xilinx_chipdbs.size(); ++i) {
+			for (size_t i = 0; i < active_cdbs.size(); ++i) {
 				if (i > 0) cdb_str += ", ";
-				cdb_str += std::format("`{}`", fs::path(tools.xilinx_chipdbs[i]).filename().string());
+				cdb_str += std::format("`{}`", fs::path(active_cdbs[i]).filename().string());
 			}
-			md += std::format("- **Installed Xilinx ChipDBs**: {}\n", cdb_str);
+			md += std::format("- **Installed Xilinx ChipDBs{}**: {}\n",
+			                  !tools.himbaechel_xilinx_chipdbs.empty() ? " (himbaechel)" : "", cdb_str);
 		}
 	} else {
 		md += "- **Installed nextpnr Targets**: *None found on PATH*\n";

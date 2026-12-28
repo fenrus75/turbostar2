@@ -2696,6 +2696,32 @@ void test_xilinx_chipdb_and_default_xdc(const fs::path &tmp_dir)
 	assert(xdc.find("set_property IOSTANDARD LVCMOS33 [get_ports {clk}]") != std::string::npos);
 	assert(xdc.find("set_property IOSTANDARD LVCMOS33 [get_ports {a[0]}]") != std::string::npos);
 	assert(xdc.find("set_property IOSTANDARD LVCMOS33 [get_ports {a[1]}]") != std::string::npos);
+
+	// nextpnr-himbaechel (xilinx uarch) device resolution, chipdb discovery, and autopins script
+	assert(verilog::fpga_project_settings::resolve_himbaechel_xilinx_device("") == "xc7a100tcsg324-1");
+	assert(verilog::fpga_project_settings::resolve_himbaechel_xilinx_device("xc7a100t") == "xc7a100tcsg324-1");
+	assert(verilog::fpga_project_settings::resolve_himbaechel_xilinx_device("a100t") == "xc7a100tcsg324-1");
+	assert(verilog::fpga_project_settings::resolve_himbaechel_xilinx_device("100t") == "xc7a100tcsg324-1");
+	assert(verilog::fpga_project_settings::resolve_himbaechel_xilinx_device("xc7a50t") == "xc7a50tcsg324-1");
+	assert(verilog::fpga_project_settings::resolve_himbaechel_xilinx_device("xc7a200t") == "xc7a200tfbg484-1");
+	assert(verilog::fpga_project_settings::resolve_himbaechel_xilinx_device("xc7a100tfgg484-2") == "xc7a100tfgg484-2");
+	assert(verilog::fpga_project_settings::resolve_himbaechel_xilinx_device("xc7a100t", "fgg484") == "xc7a100tfgg484-1");
+	assert(verilog::fpga_project_settings::resolve_himbaechel_xilinx_device("85k") == "xc7a100tcsg324-1");
+
+	write_text_file(proj / "chipdb-xc7a100t.bin", "fake-himbaechel-chipdb");
+	const auto himb_cdbs = verilog::fpga_project_settings::detect_himbaechel_xilinx_chipdbs(proj.string());
+	bool found_proj_himb = false;
+	for (const auto &p : himb_cdbs) {
+		if (p.ends_with("chipdb-xc7a100t.bin")) found_proj_himb = true;
+	}
+	assert(found_proj_himb);
+
+	const fs::path out_py = proj / "autopins.py";
+	assert(verilog::fpga_project_settings::generate_himbaechel_autopins_script(out_py.string()));
+	std::ifstream py_ifs(out_py);
+	std::string py_src((std::istreambuf_iterator<char>(py_ifs)), std::istreambuf_iterator<char>());
+	assert(py_src.find("IOB33.PAD") != std::string::npos);
+	assert(py_src.find("setAttr('BEL'") != std::string::npos);
 }
 
 void test_vcd_signal_not_found_suggestions()

@@ -227,9 +227,23 @@ std::string verilog_pnr_timing_tool::execute_with_handle(agentlib::tool_context 
 	if (cfg.target.empty() && sys_tools.available_targets.size() == 1) {
 		cfg.target = sys_tools.available_targets.front();
 	}
-	if (verilog::fpga_project_settings::is_xc7_target(cfg.target) && cfg.device.empty() &&
-	    !sys_tools.xilinx_chipdbs.empty()) {
-		cfg.device = fs::path(sys_tools.xilinx_chipdbs.front()).stem().string();
+	if (verilog::fpga_project_settings::is_xc7_target(cfg.target) && cfg.device.empty()) {
+		if (!sys_tools.himbaechel_xilinx_chipdbs.empty()) {
+			// Prefer xc7a100t if installed, otherwise use the first discovered himbaechel chipdb
+			std::string picked = fs::path(sys_tools.himbaechel_xilinx_chipdbs.front()).stem().string();
+			for (const auto &cdb : sys_tools.himbaechel_xilinx_chipdbs) {
+				if (cdb.find("xc7a100t") != std::string::npos) {
+					picked = "xc7a100t";
+					break;
+				}
+			}
+			if (picked.starts_with("chipdb-")) {
+				picked = picked.substr(7);
+			}
+			cfg.device = picked;
+		} else if (!sys_tools.xilinx_chipdbs.empty()) {
+			cfg.device = fs::path(sys_tools.xilinx_chipdbs.front()).stem().string();
+		}
 	}
 
 	std::string configured_top = cfg.top_module;
