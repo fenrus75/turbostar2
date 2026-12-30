@@ -342,7 +342,7 @@ std::string verilog_sim_build_cache::compute_build_signature(std::span<const std
 	std::sort(entries.begin(), entries.end());
 
 	uint64_t h = 14695981039346656037ULL;
-	h = fnv1a_hash_update(h, "v3|");
+	h = fnv1a_hash_update(h, "v4|");
 	h = fnv1a_hash_update(h, top_mod);
 	h = fnv1a_hash_update(h, enable_coverage ? "|cov1" : "|cov0");
 	h = fnv1a_hash_update(h, has_formal ? "|frm1" : "|frm0");
@@ -558,35 +558,61 @@ sim_compile_result verilog_sim_build_cache::compile_or_join(const sim_compile_re
 	const std::string resolved_verilator = fs_utils::find_executable("verilator");
 	const std::string verilator_cmd = resolved_verilator.empty() ? std::string("verilator")
 	                                                             : fs_utils::escape_shell_arg(resolved_verilator);
+	const std::string clang_bin = fs_utils::find_executable("clang++");
 
-	// Optimize Verilator's hot eval loop (OPT_FAST) and shared runtime (OPT_GLOBAL, cached via ccache)
-	// with -O2 -march=native instead of Verilator's default -Os, keeping __Slow.cpp unoptimized for fast builds.
-	std::string compile_cmd = std::format(
-		"cd {} && {} {} --binary --assert --build-jobs {} --timing --trace --timescale 1ns/1ps -Wno-TIMESCALEMOD{} "
-		"-MAKEFLAGS OPT_FAST=-O2 -MAKEFLAGS OPT_GLOBAL=-O2 -CFLAGS -march=native --Mdir {} --top-module {}",
-		fs_utils::escape_shell_arg(req.project_root),
-		ccache_env,
-		verilator_cmd,
-		std::max<size_t>(1, req.build_jobs),
-		req.enable_coverage ? " --coverage-line --coverage-toggle --coverage-user" : "",
-		fs_utils::escape_shell_arg(req.mdir.string()),
-		fs_utils::escape_shell_arg(req.top_mod)
-	);
+	std::string src_args;
 	for (const auto &src : req.all_sources) {
 		fs::path rel_src = fs::relative(src, req.root_path, ec);
 		std::string src_arg = (!ec && !rel_src.empty()) ? rel_src.string() : fs::weakly_canonical(src, ec).string();
 		ec.clear();
-		compile_cmd += " " + fs_utils::escape_shell_arg(src_arg);
+		src_args += " " + fs_utils::escape_shell_arg(src_arg);
 	}
-	compile_cmd += " 2>&1";
 
+	// Optimize Verilator's hot eval loop (OPT_FAST) and shared runtime (OPT_GLOBAL, cached via ccache)
+	// with -O2 -march=native instead of Verilator's default -Os, keeping __Slow.cpp unoptimized for fast builds.
+	// Prefer clang++ when installed (~25% faster compile on large designs); fall back to g++ if clang++ fails.
+	auto build_cmd = [&](bool use_clang) -> std::string {
+		std::string compiler_flags;
+		if (use_clang) {
+			compiler_flags = std::format(
+			    "--compiler clang -MAKEFLAGS OPT_FAST=-O2 -MAKEFLAGS OPT_GLOBAL=-O2 "
+			    "-MAKEFLAGS {} -MAKEFLAGS {} -CFLAGS {}",
+			    fs_utils::escape_shell_arg("CXX=" + clang_bin),
+			    fs_utils::escape_shell_arg("LINK=" + clang_bin),
+			    fs_utils::escape_shell_arg("-march=native -std=c++20"));
+		} else {
+			compiler_flags = "-MAKEFLAGS OPT_FAST=-O2 -MAKEFLAGS OPT_GLOBAL=-O2 -CFLAGS -march=native";
+		}
+		return std::format(
+		    "cd {} && {} {} --binary --assert --build-jobs {} --timing --trace --timescale 1ns/1ps -Wno-TIMESCALEMOD{} "
+		    "{} --Mdir {} --top-module {}{} 2>&1",
+		    fs_utils::escape_shell_arg(req.project_root),
+		    ccache_env,
+		    verilator_cmd,
+		    std::max<size_t>(1, req.build_jobs),
+		    req.enable_coverage ? " --coverage-line --coverage-toggle --coverage-user" : "",
+		    compiler_flags,
+		    fs_utils::escape_shell_arg(req.mdir.string()),
+		    fs_utils::escape_shell_arg(req.top_mod),
+		    src_args);
+	};
+
+	const bool tried_clang = !clang_bin.empty();
 	std::string compile_out;
 	{
 		scoped_eda_permit permit(*this);
-		compile_out = fs_utils::execute_command_sync(compile_cmd, 600, [this, &is_cancelled]() {
+		auto cancelled_cb = [this, &is_cancelled]() {
 			return shutdown_requested_.load(std::memory_order_relaxed) ||
 			       (is_cancelled && is_cancelled());
-		});
+		};
+		compile_out = fs_utils::execute_command_sync(build_cmd(tried_clang), 600, cancelled_cb);
+		// If clang++ failed during C++ compile/link (Verilator already emitted V<top>.mk), retry cleanly with g++
+		if (tried_clang && !fs::exists(req.sim_bin, ec) && !cancelled_cb() &&
+		    fs::exists(req.mdir / ("V" + req.top_mod + ".mk"), ec)) {
+			fs::remove_all(req.mdir, ec);
+			ec.clear();
+			compile_out = fs_utils::execute_command_sync(build_cmd(false), 600, cancelled_cb);
+		}
 	}
 	if (!fs::exists(req.sim_bin, ec)) {
 		res.compile_failed = true;

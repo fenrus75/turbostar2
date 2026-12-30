@@ -1013,15 +1013,32 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 			add_search_dir(dir);
 		}
 
-		std::string vcmd = std::format(
-		    "cd {} && PATH={} {} --binary --sv --timing --assert --trace -Wno-fatal -Wno-WIDTH -Wno-UNOPTFLAT -Wno-ENUMVALUE{} "
-		    "-MAKEFLAGS OPT_FAST=-O2 -MAKEFLAGS OPT_GLOBAL=-O2 -CFLAGS -march=native --Mdir {} -o Vmut_tb {} 2>&1",
-		    fs_utils::escape_shell_arg(tb_dir.string()),
-		    fs_utils::escape_shell_arg(path_prefix),
-		    fs_utils::escape_shell_arg(cfg.verilator_bin),
-		    inc_flags,
-		    fs_utils::escape_shell_arg(obj_dir.string()),
-		    compile_files);
+		const std::string clang_bin = fs_utils::find_executable("clang++");
+		auto build_mut_vcmd = [&](bool use_clang) -> std::string {
+			std::string compiler_flags;
+			if (use_clang) {
+				compiler_flags = std::format(
+				    "--compiler clang -MAKEFLAGS OPT_FAST=-O2 -MAKEFLAGS OPT_GLOBAL=-O2 "
+				    "-MAKEFLAGS {} -MAKEFLAGS {} -CFLAGS {}",
+				    fs_utils::escape_shell_arg("CXX=" + clang_bin),
+				    fs_utils::escape_shell_arg("LINK=" + clang_bin),
+				    fs_utils::escape_shell_arg("-march=native -std=c++20"));
+			} else {
+				compiler_flags = "-MAKEFLAGS OPT_FAST=-O2 -MAKEFLAGS OPT_GLOBAL=-O2 -CFLAGS -march=native";
+			}
+			return std::format(
+			    "cd {} && PATH={} {} --binary --sv --timing --assert --trace -Wno-fatal -Wno-WIDTH -Wno-UNOPTFLAT -Wno-ENUMVALUE{} "
+			    "{} --Mdir {} -o Vmut_tb {} 2>&1",
+			    fs_utils::escape_shell_arg(tb_dir.string()),
+			    fs_utils::escape_shell_arg(path_prefix),
+			    fs_utils::escape_shell_arg(cfg.verilator_bin),
+			    inc_flags,
+			    compiler_flags,
+			    fs_utils::escape_shell_arg(obj_dir.string()),
+			    compile_files);
+		};
+		fs::path sim_bin = obj_dir / "Vmut_tb";
+		const bool tried_clang = !clang_bin.empty();
 		std::string vout;
 		{
 			scoped_worker_slot slot(cfg.shared_worker_slots, handle);
@@ -1029,9 +1046,16 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 				fs::remove_all(tb_dir, lec);
 				return;
 			}
-			vout = fs_utils::execute_command_sync(vcmd, 90, [&handle]() { return handle.is_cancelled(); });
+			vout = fs_utils::execute_command_sync(
+			    build_mut_vcmd(tried_clang), 90, [&handle]() { return handle.is_cancelled(); });
+			if (tried_clang && !fs::is_regular_file(sim_bin, lec) && !handle.is_cancelled() &&
+			    fs::is_regular_file(obj_dir / "Vmut_tb.mk", lec)) {
+				fs::remove_all(obj_dir, lec);
+				lec.clear();
+				vout = fs_utils::execute_command_sync(
+				    build_mut_vcmd(false), 90, [&handle]() { return handle.is_cancelled(); });
+			}
 		}
-		fs::path sim_bin = obj_dir / "Vmut_tb";
 		if (!fs::is_regular_file(sim_bin, lec)) {
 			std::lock_guard<std::mutex> lk(outcome_mu);
 			if (out_skip_reason.empty()) {
