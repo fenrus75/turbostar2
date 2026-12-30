@@ -157,6 +157,12 @@ std::string verilog_project_map_tool::execute(agentlib::tool_context &ctx)
 
 	std::ostringstream ss;
 	ss << "### Verilog Project Map\n\n";
+	if (rtl_files.empty() && !has_cfg) {
+		ss << "> [!TIP] Empty SystemVerilog workspace detected. Call "
+		      "`verilog_project_settings(init=true, target=\"xc7\"|\"ecp5\"|\"ice40\"|\"generic\")` "
+		      "(or `turbostar-verilog init` in the CLI) to scaffold `AGENTS.md`, `turbostar.json`, "
+		      "`.gitignore`, and starter `src/top.sv` + `tb/top_tb.sv`.\n\n";
+	}
 	if (has_cfg && !cfg.target.empty()) {
 		ss << std::format("- **Target**: `{}` | **Device**: `{}` | **Package**: `{}` | **Freq**: {:.1f} MHz\n",
 				  cfg.target, cfg.device.empty() ? "auto" : cfg.device,

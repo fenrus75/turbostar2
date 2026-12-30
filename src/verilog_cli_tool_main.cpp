@@ -501,6 +501,7 @@ int main(int argc, char **argv)
 	CLI::App app{
 		"TurboStar SystemVerilog, FPGA & VCD Toolkit (turbostar-verilog)\n"
 		"  Subcommands:\n"
+		"    init          Scaffold a SystemVerilog project (AGENTS.md, turbostar.json, starter RTL/TB)\n"
 		"    config        Inspect or update turbostar.json FPGA & testbench settings\n"
 		"    timing        Logic depth (default), physical PnR (--pnr), or in-place port annotations (-u)\n"
 		"    compile       Run Verilator lint, Yosys synthesis & nextpnr triage\n"
@@ -605,6 +606,25 @@ int main(int argc, char **argv)
 	// Subcommand: tool-status (read-only alias for EDA toolchain & project configuration diagnostics)
 	auto *sub_tool_status = app.add_subcommand("tool-status", "Report installed EDA tools, versions, paths, and current FPGA project configuration");
 	sub_tool_status->fallthrough();
+
+	// Subcommand: init (scaffold SystemVerilog template: AGENTS.md, turbostar.json, starter RTL/TB)
+	auto *sub_init = app.add_subcommand("init", "Scaffold a SystemVerilog project template (AGENTS.md, turbostar.json, .gitignore, starter RTL/TB)");
+	std::string init_dir;
+	std::string init_name;
+	std::string init_target;
+	std::string init_device;
+	std::string init_package;
+	bool init_minimal = false;
+	bool init_no_git = false;
+	bool init_force = false;
+	sub_init->add_option("dir", init_dir, "Target directory to initialize (default: current directory)");
+	sub_init->add_option("-n,--name", init_name, "Project name for AGENTS.md (default: directory basename)");
+	sub_init->add_option("-t,--target", init_target, "Target FPGA/ASIC ('ice40', 'ecp5', 'xc7', 'generic', 'gf180mcu', 'sky130', 'ihp_sg13g2')");
+	sub_init->add_option("--device", init_device, "Optional device override (e.g. 'xc7a100t', '85k', 'hx8k')");
+	sub_init->add_option("--package", init_package, "Optional package override (e.g. 'csg324', 'CABGA381', 'cb132')");
+	sub_init->add_flag("--minimal", init_minimal, "Only write AGENTS.md, turbostar.json, and .gitignore (skip starter RTL/TB)");
+	sub_init->add_flag("--no-git", init_no_git, "Do not initialize a git repository");
+	sub_init->add_flag("-f,--force", init_force, "Overwrite existing files instead of skipping them");
 
 	// Subcommand: setup (register turbostar-verilog mcp in installed MCP clients)
 	auto *sub_setup = app.add_subcommand("setup", "Register turbostar-verilog MCP server with installed AI coding clients (Claude Code, Gemini CLI, Antigravity, Cursor, VS Code)");
@@ -964,6 +984,52 @@ int main(int argc, char **argv)
 	}
 
 	// Dispatch subcommands
+	if (*sub_init) {
+		turbostar::project_template_manager::systemverilog_init_options init_opts;
+		init_opts.target_directory = init_dir.empty() ? fs::path(cwd_str) : fs::path(init_dir);
+		init_opts.project_name = init_name;
+		init_opts.target = init_target;
+		init_opts.device = init_device;
+		init_opts.package = init_package;
+		init_opts.minimal = init_minimal;
+		init_opts.init_git = !init_no_git;
+		init_opts.force = init_force;
+
+		turbostar::project_template_manager::systemverilog_init_result init_res;
+		std::string init_err;
+		if (!turbostar::project_template_manager::init_systemverilog_project(init_opts, init_res, init_err)) {
+			std::cerr << std::format("Error: {}\n", init_err);
+			return 1;
+		}
+
+		std::cout << std::format("Initialized SystemVerilog project in {}\n",
+		                         fs::weakly_canonical(init_opts.target_directory, ec).string());
+		if (!init_res.created_files.empty()) {
+			std::cout << "  Created:\n";
+			for (const auto &f : init_res.created_files) {
+				std::cout << std::format("    {}\n", f);
+			}
+		}
+		if (!init_res.skipped_files.empty()) {
+			std::cout << "  Skipped (already exists; pass --force to overwrite):\n";
+			for (const auto &f : init_res.skipped_files) {
+				std::cout << std::format("    {}\n", f);
+			}
+		}
+		if (init_res.auto_minimal) {
+			std::cout << "  Note: Existing RTL detected — skipped starter src/top.sv and tb/top_tb.sv.\n";
+		}
+		if (init_res.git_initialized) {
+			std::cout << "  Initialized git repository (branch: main).\n";
+		}
+		std::cout << "\nNext steps:\n"
+		             "  turbostar-verilog tool-status   # verify EDA toolchain\n"
+		             "  turbostar-verilog compile       # lint & synthesize\n"
+		             "  turbostar-verilog sim           # run testbenches\n"
+		             "  turbostar-verilog setup         # register MCP server with AI clients\n";
+		return 0;
+	}
+
 	if (*sub_setup) {
 		agentlib::mcp_server_spec spec;
 		spec.server_name = "turbostar-verilog";

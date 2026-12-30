@@ -23,6 +23,10 @@ struct verilog_project_settings_args {
 	std::optional<int> port_depth_goal; // 0 = always exact depth; >0 = show `comb` for 1..goal and `N!` for >goal
 	std::optional<bool> no_flatten;     // true = pass -noflatten during Yosys LUT mapping by default
 	std::optional<bool> no_abc9;        // true = replace abc9 with classic abc -lut {4,6} by splitting around map_luts
+	bool init{false};                   // Scaffold templates/systemverilog/ files (AGENTS.md, turbostar.json, starter RTL/TB)
+	bool minimal{false};                // When init=true, write only AGENTS.md + turbostar.json + .gitignore
+	bool force{false};                  // When init=true, overwrite existing files
+	std::string project_name;           // Optional @@PROJECT_NAME@@ for init=true
 };
 
 class verilog_project_settings_tool : public agentlib::llm_tool_action

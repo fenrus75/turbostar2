@@ -9,6 +9,7 @@
 #include <format>
 #include <fstream>
 #include <map>
+#include "fs_basics.h"
 #include "project_templates_embedded.h"
 #include "utf8.h"
 
@@ -294,6 +295,166 @@ std::string project_template_manager::render_systemverilog_agents_md(std::string
 	std::string rendered(*raw);
 	std::string effective_name = project_name.empty() ? "SystemVerilog" : std::string(project_name);
 	return replace_all(std::move(rendered), "@@PROJECT_NAME@@", effective_name);
+}
+
+bool project_template_manager::init_systemverilog_project(const systemverilog_init_options &opts,
+                                                          systemverilog_init_result &out_result,
+                                                          std::string &out_error)
+{
+	out_result = systemverilog_init_result{};
+	out_error.clear();
+
+	if (opts.target_directory.empty()) {
+		out_error = "Target directory must not be empty.";
+		return false;
+	}
+
+	std::error_code ec;
+	std::filesystem::create_directories(opts.target_directory, ec);
+	if (ec) {
+		out_error = std::format("Failed to create directory '{}': {}", opts.target_directory.string(), ec.message());
+		return false;
+	}
+
+	std::filesystem::path canon_dir = std::filesystem::weakly_canonical(opts.target_directory, ec);
+	if (ec) {
+		canon_dir = opts.target_directory;
+		ec.clear();
+	}
+
+	std::string proj_name = opts.project_name;
+	if (proj_name.empty()) {
+		proj_name = canon_dir.filename().string();
+		if (proj_name.empty() || proj_name == "." || proj_name == "/") {
+			proj_name = "systemverilog_project";
+		}
+	}
+
+	// Normalize target name and pick sensible device/package defaults
+	std::string tgt = utf8::to_lower(opts.target);
+	if (tgt.empty()) {
+		tgt = "ice40";
+	} else if (tgt == "artix7" || tgt == "artix-7" || tgt == "xilinx") {
+		tgt = "xc7";
+	} else if (tgt == "gf180") {
+		tgt = "gf180mcu";
+	} else if (tgt == "ihp-sg13g2" || tgt == "sg13g2") {
+		tgt = "ihp_sg13g2";
+	}
+
+	const bool is_ice40 = (tgt == "ice40");
+	std::string def_dev;
+	std::string def_pkg;
+	if (tgt == "ice40") {
+		def_dev = "hx8k";
+		def_pkg = "cb132";
+	} else if (tgt == "ecp5") {
+		def_dev = "25k";
+		def_pkg = "CABGA381";
+	} else if (tgt == "xc7") {
+		def_dev = "xc7a100t";
+		def_pkg = "csg324";
+	}
+	const std::string eff_dev = opts.device.empty() ? def_dev : opts.device;
+	const std::string eff_pkg = opts.package.empty() ? def_pkg : opts.package;
+
+	// Detect existing RTL files so we don't drop a dummy blinker into an existing chip repo
+	bool has_existing_rtl = false;
+	for (const char *sub : {"src", "rtl", "sv"}) {
+		std::filesystem::path rtl_dir = canon_dir / sub;
+		if (!std::filesystem::is_directory(rtl_dir, ec)) {
+			ec.clear();
+			continue;
+		}
+		for (auto it = std::filesystem::recursive_directory_iterator(
+		         rtl_dir, std::filesystem::directory_options::skip_permission_denied, ec);
+		     !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+			if (it->is_regular_file(ec)) {
+				std::string ext = it->path().extension().string();
+				if (ext == ".sv" || ext == ".v") {
+					has_existing_rtl = true;
+					break;
+				}
+			}
+		}
+		ec.clear();
+		if (has_existing_rtl) break;
+	}
+
+	const bool skip_starter_rtl = opts.minimal || (!opts.force && has_existing_rtl);
+	out_result.auto_minimal = (!opts.minimal && has_existing_rtl && !opts.force);
+
+	const std::string prefix = "systemverilog/";
+	for (size_t i = 0; i < EMBEDDED_TEMPLATES_COUNT; ++i) {
+		std::string_view rel_path = EMBEDDED_TEMPLATES[i].relative_path;
+		if (!rel_path.starts_with(prefix)) {
+			continue;
+		}
+		std::string sub_path(rel_path.substr(prefix.length()));
+
+		// Skip iCE40-specific board files for non-iCE40 targets
+		if (!is_ice40 && (sub_path == "pins.pcf" || sub_path == "8segbits.txt")) {
+			continue;
+		}
+		// Skip starter RTL/TB when retrofitting an existing repo or in --minimal mode
+		if (skip_starter_rtl && (sub_path == "src/top.sv" || sub_path == "tb/top_tb.sv" ||
+		                         sub_path == "pins.pcf" || sub_path == "8segbits.txt")) {
+			continue;
+		}
+
+		std::filesystem::path dest_file = canon_dir / sub_path;
+		if (!opts.force && std::filesystem::exists(dest_file, ec)) {
+			out_result.skipped_files.push_back(sub_path);
+			ec.clear();
+			continue;
+		}
+		ec.clear();
+
+		std::string content(EMBEDDED_TEMPLATES[i].content, EMBEDDED_TEMPLATES[i].size);
+		content = replace_all(std::move(content), "@@PROJECT_NAME@@", proj_name);
+		content = replace_all(std::move(content), "@@PROJECT_NAME_LOWER@@", utf8::to_lower(proj_name));
+		content = replace_all(std::move(content), "@@EXECUTABLE_NAME@@", proj_name);
+
+		if (sub_path == "turbostar.json") {
+			content = replace_all(std::move(content), "\"target\": \"ice40\"", std::format("\"target\": \"{}\"", tgt));
+			content = replace_all(std::move(content), "\"device\": \"hx8k\"", std::format("\"device\": \"{}\"", eff_dev));
+			content = replace_all(std::move(content), "\"package\": \"cb132\"", std::format("\"package\": \"{}\"", eff_pkg));
+			if (!is_ice40 || skip_starter_rtl) {
+				content = replace_all(std::move(content), "\"pcf_file\": \"pins.pcf\"", "\"pcf_file\": \"\"");
+			}
+			if (skip_starter_rtl) {
+				content = replace_all(std::move(content), "\"top_module\": \"top\"", "\"top_module\": \"\"");
+			}
+		}
+
+		std::filesystem::create_directories(dest_file.parent_path(), ec);
+		if (ec) {
+			out_error = std::format("Failed to create parent directory for '{}': {}", sub_path, ec.message());
+			return false;
+		}
+		std::ofstream ofs(dest_file, std::ios::binary | std::ios::trunc);
+		if (!ofs.is_open()) {
+			out_error = std::format("Failed to write '{}'", dest_file.string());
+			return false;
+		}
+		ofs << content;
+		if (!ofs) {
+			out_error = std::format("Failed while writing '{}'", dest_file.string());
+			return false;
+		}
+		out_result.created_files.push_back(sub_path);
+	}
+
+	if (opts.init_git && !std::filesystem::exists(canon_dir / ".git", ec)) {
+		ec.clear();
+		std::string esc_dir = fs_utils::escape_shell_arg(canon_dir.string());
+		(void)get_cmd_output(std::format("git -C {} init -b main 2>&1", esc_dir));
+		if (std::filesystem::exists(canon_dir / ".git", ec)) {
+			out_result.git_initialized = true;
+		}
+	}
+
+	return true;
 }
 
 } // namespace turbostar

@@ -24,8 +24,8 @@ nlohmann::json verilog_project_settings_validator::get_parameters_schema() const
 		{"properties", {
 			{"action", {
 				{"type", "string"},
-				{"enum", {"get", "set"}},
-				{"description", "Optional action: 'get' to inspect current configuration and environment (default), or 'set' to update."}
+				{"enum", {"get", "set", "init"}},
+				{"description", "Optional action: 'get' to inspect current configuration and environment (default), 'set' to update, or 'init' to scaffold a SystemVerilog project template (AGENTS.md, turbostar.json, starter RTL/TB)."}
 			}},
 			{"target", {
 				{"type", "string"},
@@ -87,6 +87,22 @@ nlohmann::json verilog_project_settings_validator::get_parameters_schema() const
 			{"no_abc9", {
 				{"type", "boolean"},
 				{"description", "Optional. When true, replace Yosys abc9 with classic abc -lut {4,6} (splitting synth_<target> around map_luts for Yosys 0.71+) across verilog_compile, verilog_pnr_timing, and verilog_logic_depth (default: false)."}
+			}},
+			{"init", {
+				{"type", "boolean"},
+				{"description", "Optional. When true (or action='init'), scaffold the embedded SystemVerilog project template (AGENTS.md, turbostar.json, .gitignore, plus starter src/top.sv and tb/top_tb.sv if no RTL exists yet). Existing files are skipped safely unless force=true."}
+			}},
+			{"minimal", {
+				{"type", "boolean"},
+				{"description", "Optional (with init=true). Only write AGENTS.md, turbostar.json, and .gitignore without starter RTL/testbench files."}
+			}},
+			{"force", {
+				{"type", "boolean"},
+				{"description", "Optional (with init=true). Overwrite existing template files instead of skipping them (default: false)."}
+			}},
+			{"project_name", {
+				{"type", "string"},
+				{"description", "Optional (with init=true). Project name substituted for @@PROJECT_NAME@@ in AGENTS.md (defaults to workspace directory name)."}
 			}}
 		}},
 		{"required", nlohmann::json::array()}
@@ -98,6 +114,8 @@ std::unordered_map<std::string, std::string> verilog_project_settings_validator:
 	return {
 		{"SbyPath", "sby_path"},
 		{"sby", "sby_path"},
+		{"Init", "init"},
+		{"scaffold", "init"},
 	};
 }
 
@@ -109,8 +127,8 @@ bool verilog_project_settings_validator::validate_args_impl(const nlohmann::json
 
 	if (untrusted_args.contains("action") && untrusted_args["action"].is_string()) {
 		std::string act = untrusted_args["action"].get<std::string>();
-		if (act != "get" && act != "set") {
-			out_error = "Parameter 'action' must be 'get' or 'set'";
+		if (act != "get" && act != "set" && act != "init") {
+			out_error = "Parameter 'action' must be 'get', 'set', or 'init'";
 			return false;
 		}
 		args_.action = act;
@@ -119,7 +137,7 @@ bool verilog_project_settings_validator::validate_args_impl(const nlohmann::json
 	if (untrusted_args.contains("target") && untrusted_args["target"].is_string()) {
 		std::string untrusted_target = untrusted_args["target"].get<std::string>();
 		if (!untrusted_target.empty() && !verilog::fpga_project_settings::is_valid_target(untrusted_target)) {
-			out_error = "Invalid 'target' parameter: must be one of 'ice40', 'ecp5', 'xc7', 'artix7', 'xilinx', 'generic', or 'gowin'";
+			out_error = "Invalid 'target' parameter: must be one of 'ice40', 'ecp5', 'xc7', 'artix7', 'xilinx', 'generic', 'gowin', 'gf180mcu', 'sky130', or 'ihp_sg13g2'";
 			return false;
 		}
 		args_.target = untrusted_target;
@@ -241,8 +259,28 @@ bool verilog_project_settings_validator::validate_args_impl(const nlohmann::json
 	if (untrusted_args.contains("no_abc9") && untrusted_args["no_abc9"].is_boolean()) {
 		args_.no_abc9 = untrusted_args["no_abc9"].get<bool>();
 	}
+	if (untrusted_args.contains("init") && untrusted_args["init"].is_boolean()) {
+		args_.init = untrusted_args["init"].get<bool>();
+	}
+	if (args_.action == "init") {
+		args_.init = true;
+	}
+	if (untrusted_args.contains("minimal") && untrusted_args["minimal"].is_boolean()) {
+		args_.minimal = untrusted_args["minimal"].get<bool>();
+	}
+	if (untrusted_args.contains("force") && untrusted_args["force"].is_boolean()) {
+		args_.force = untrusted_args["force"].get<bool>();
+	}
+	if (untrusted_args.contains("project_name") && untrusted_args["project_name"].is_string()) {
+		std::string untrusted_name = untrusted_args["project_name"].get<std::string>();
+		if (!untrusted_name.empty() && !fs_utils::is_safe_for_ui(untrusted_name)) {
+			out_error = "Invalid characters in 'project_name' parameter";
+			return false;
+		}
+		args_.project_name = untrusted_name;
+	}
 
-	const bool is_set_action = (args_.action == "set") ||
+	const bool is_set_action = args_.init || (args_.action == "set") ||
 	                           !args_.target.empty() || !args_.device.empty() || args_.package.has_value() ||
 	                           !args_.top_module.empty() || (args_.freq_mhz > 0.0) || args_.pcf_file.has_value() ||
 	                           args_.sv_path.has_value() || args_.yosys_synth_args.has_value() ||
@@ -253,6 +291,12 @@ bool verilog_project_settings_validator::validate_args_impl(const nlohmann::json
 		std::string safe_cfg;
 		if (!ctx.fs_security.validate_access("turbostar.json", agentlib::access_type::write, safe_cfg, out_error)) {
 			return false;
+		}
+		if (args_.init) {
+			std::string safe_agents;
+			if (!ctx.fs_security.validate_access("AGENTS.md", agentlib::access_type::write, safe_agents, out_error)) {
+				return false;
+			}
 		}
 	}
 

@@ -27,6 +27,7 @@
 #include "plugins/verilog/verilog_area_info_validator.h"
 #include "plugins/verilog/yosys_netlist_reader.h"
 #include "plugins/verilog/yosys_ooc_synthesizer.h"
+#include "project_template_manager.h"
 #include "test_watchdog.h"
 
 #include <atomic>
@@ -2796,6 +2797,61 @@ void test_simulate_bare_tb_name_and_area_smells_only(const fs::path &tmp_dir)
 	assert(md.find("LUTs**: **0**") == std::string::npos);
 }
 
+void test_systemverilog_project_init(const fs::path &tmp_dir)
+{
+	// 1. Fresh directory with target=xc7 scaffolds AGENTS.md, turbostar.json, .gitignore, src/top.sv, tb/top_tb.sv
+	//    and omits iCE40-only pins.pcf / 8segbits.txt
+	const fs::path fresh = tmp_dir / "init_fresh_xc7";
+	turbostar::project_template_manager::systemverilog_init_options opts;
+	opts.target_directory = fresh;
+	opts.project_name = "my_xc7_cpu";
+	opts.target = "xc7";
+	opts.init_git = false;
+
+	turbostar::project_template_manager::systemverilog_init_result res;
+	std::string err;
+	assert(turbostar::project_template_manager::init_systemverilog_project(opts, res, err));
+	assert(!res.auto_minimal);
+	assert(fs::exists(fresh / "AGENTS.md"));
+	assert(fs::exists(fresh / "turbostar.json"));
+	assert(fs::exists(fresh / ".gitignore"));
+	assert(fs::exists(fresh / "src" / "top.sv"));
+	assert(fs::exists(fresh / "tb" / "top_tb.sv"));
+	assert(!fs::exists(fresh / "pins.pcf"));
+	assert(!fs::exists(fresh / "8segbits.txt"));
+
+	verilog::fpga_target_config cfg;
+	assert(verilog::fpga_project_settings::load_from_project(fresh.string(), cfg, err));
+	assert(cfg.target == "xc7");
+	assert(cfg.device == "xc7a100t");
+
+	// 2. Re-running without force skips all existing files safely
+	turbostar::project_template_manager::systemverilog_init_result res2;
+	assert(turbostar::project_template_manager::init_systemverilog_project(opts, res2, err));
+	assert(res2.created_files.empty());
+	assert(res2.skipped_files.size() >= 3);
+
+	// 3. Existing RTL repo triggers auto_minimal (writes AGENTS.md + turbostar.json, skips starter top.sv/top_tb.sv)
+	const fs::path existing = tmp_dir / "init_existing_rtl";
+	fs::create_directories(existing / "src");
+	write_text_file(existing / "src" / "my_alu.sv", "module my_alu; endmodule\n");
+
+	agentlib::tool_context ctx;
+	ctx.fs_security.set_working_directory(existing.string());
+	ctx.fs_security.add_allowed_root(existing, agentlib::access_type::write);
+
+	tools::verilog_project_settings_validator ps_val;
+	nlohmann::json init_args{{"init", true}, {"target", "ecp5"}, {"project_name", "my_alu_proj"}};
+	assert(ps_val.validate_args(init_args, ctx, err));
+	auto tool = ps_val.create_tool(init_args);
+	std::string out = tool->execute(ctx);
+	assert(out.find("SystemVerilog Project Initialized") != std::string::npos);
+	assert(fs::exists(existing / "AGENTS.md"));
+	assert(fs::exists(existing / "turbostar.json"));
+	assert(!fs::exists(existing / "src" / "top.sv"));
+	assert(!fs::exists(existing / "tb" / "top_tb.sv"));
+}
+
 } // namespace
 
 int main()
@@ -2837,6 +2893,7 @@ int main()
 	test_xilinx_chipdb_and_default_xdc(tmp_dir);
 	test_vcd_signal_not_found_suggestions();
 	test_simulate_bare_tb_name_and_area_smells_only(tmp_dir);
+	test_systemverilog_project_init(tmp_dir);
 
 	fs::remove_all(tmp_dir, ec);
 	std::cout << "All test_verilog_security tests passed!\n";
