@@ -1015,7 +1015,7 @@ void run_sim_screening_on_survivors(const mutation_run_config &cfg,
 
 		std::string vcmd = std::format(
 		    "cd {} && PATH={} {} --binary --sv --timing --assert --trace -Wno-fatal -Wno-WIDTH -Wno-UNOPTFLAT -Wno-ENUMVALUE{} "
-		    "--Mdir {} -o Vmut_tb {} 2>&1",
+		    "-MAKEFLAGS OPT_FAST=-O2 -MAKEFLAGS OPT_GLOBAL=-O2 -CFLAGS -march=native --Mdir {} -o Vmut_tb {} 2>&1",
 		    fs_utils::escape_shell_arg(tb_dir.string()),
 		    fs_utils::escape_shell_arg(path_prefix),
 		    fs_utils::escape_shell_arg(cfg.verilator_bin),

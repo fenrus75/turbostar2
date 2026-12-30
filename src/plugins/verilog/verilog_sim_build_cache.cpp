@@ -342,7 +342,7 @@ std::string verilog_sim_build_cache::compute_build_signature(std::span<const std
 	std::sort(entries.begin(), entries.end());
 
 	uint64_t h = 14695981039346656037ULL;
-	h = fnv1a_hash_update(h, "v2|");
+	h = fnv1a_hash_update(h, "v3|");
 	h = fnv1a_hash_update(h, top_mod);
 	h = fnv1a_hash_update(h, enable_coverage ? "|cov1" : "|cov0");
 	h = fnv1a_hash_update(h, has_formal ? "|frm1" : "|frm0");
@@ -559,8 +559,11 @@ sim_compile_result verilog_sim_build_cache::compile_or_join(const sim_compile_re
 	const std::string verilator_cmd = resolved_verilator.empty() ? std::string("verilator")
 	                                                             : fs_utils::escape_shell_arg(resolved_verilator);
 
+	// Optimize Verilator's hot eval loop (OPT_FAST) and shared runtime (OPT_GLOBAL, cached via ccache)
+	// with -O2 -march=native instead of Verilator's default -Os, keeping __Slow.cpp unoptimized for fast builds.
 	std::string compile_cmd = std::format(
-		"cd {} && {} {} --binary --assert --build-jobs {} --timing --trace --timescale 1ns/1ps -Wno-TIMESCALEMOD{} --Mdir {} --top-module {}",
+		"cd {} && {} {} --binary --assert --build-jobs {} --timing --trace --timescale 1ns/1ps -Wno-TIMESCALEMOD{} "
+		"-MAKEFLAGS OPT_FAST=-O2 -MAKEFLAGS OPT_GLOBAL=-O2 -CFLAGS -march=native --Mdir {} --top-module {}",
 		fs_utils::escape_shell_arg(req.project_root),
 		ccache_env,
 		verilator_cmd,
