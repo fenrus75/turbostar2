@@ -1328,7 +1328,7 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 		yosys_file_args += " " + quoted_src;
 	}
 	const std::string_view xc7_pre_read = verilog::fpga_project_settings::yosys_xilinx_pre_read_cmd(cfg.target);
-	const std::string_view xc7_slang_flags = verilog::fpga_project_settings::yosys_xilinx_slang_flags(cfg.target);
+	const std::string xc7_slang_flags = verilog::fpga_project_settings::yosys_xilinx_slang_flags(cfg.target, yosys_bin);
 	const std::string yosys_read_cmd =
 	    use_slang
 	        ? std::format("{}read_slang --single-unit{}{}{} --top {}{}",

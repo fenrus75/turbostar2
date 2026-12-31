@@ -169,17 +169,18 @@ public:
 	// elaborate PLLE2_BASE, BUFG, ISERDESE2, OSERDESE2, IDELAYE2, IDELAYCTRL, OBUFDS, IOBUFDS, etc.
 	[[nodiscard]] static std::vector<std::string> find_yosys_xilinx_cell_libs(std::string_view yosys_bin);
 
-	// Return the Yosys pre-read command that loads Xilinx 7-Series primitives as true Yosys blackboxes
-	// (`read_verilog -lib -specify +/xilinx/cells_sim.v +/xilinx/cells_xtra.v; `) for xc7 targets,
-	// or empty string for non-xc7 targets. Using `read_verilog -lib` before `read_slang` (instead of
-	// passing `-v cells_xtra.v` to `read_slang`) prevents `read_slang` from elaborating PLLE2_BASE,
-	// ISERDESE2, OSERDESE2, IDELAYE2, IDELAYCTRL, OBUFDS, IOBUFDS as empty regular modules that
-	// `opt_clean` would prune.
+	// Return the Yosys pre-read command that loads Xilinx 7-Series core primitives (`cells_sim.v`)
+	// as Yosys blackboxes/whiteboxes (`read_verilog -lib -specify +/xilinx/cells_sim.v; `) for xc7 targets,
+	// or empty string for non-xc7 targets.
 	[[nodiscard]] static std::string_view yosys_xilinx_pre_read_cmd(std::string_view target) noexcept;
 
-	// Return extra `read_slang` flags needed when Xilinx blackboxes are pre-loaded via `read_verilog -lib`
-	// (` -Wno-undefined-param-override`) for xc7 targets, or empty string otherwise.
-	[[nodiscard]] static std::string_view yosys_xilinx_slang_flags(std::string_view target) noexcept;
+	// Return `read_slang` flags for xc7 targets: `-Wno-undefined-param-override`, `-v <cells_xtra_slang.v>`
+	// (a cached copy of Yosys's `cells_xtra.v` with `parameter real` lines stripped so `read_slang` does not
+	// fail converting `real` to bits), and `--blackboxed-module <PRIM>` for Xilinx 7-Series hard primitives
+	// (PLLE2_BASE, ISERDESE2, OSERDESE2, IDELAYE2, IDELAYCTRL, IOBUFDS, OBUFDS, etc.) so 100% of their
+	// integer/string parameter overrides are preserved through `synth_xilinx` into `nextpnr-himbaechel`.
+	[[nodiscard]] static std::string yosys_xilinx_slang_flags(std::string_view target,
+	                                                          std::string_view yosys_bin);
 
 	// Expand project-relative `extra_sources` entries (files or directories) into deduplicated
 	// synthesizable `.sv`/`.v` file paths inside `project_root`.

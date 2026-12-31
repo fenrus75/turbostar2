@@ -414,7 +414,7 @@ bool yosys_ooc_synthesizer::synthesize(const yosys_ooc_options &opts, yosys_ooc_
 	}
 
 	const std::string_view xc7_pre_read = fpga_project_settings::yosys_xilinx_pre_read_cmd(opts.target);
-	const std::string_view xc7_slang_flags = fpga_project_settings::yosys_xilinx_slang_flags(opts.target);
+	const std::string xc7_slang_flags = fpga_project_settings::yosys_xilinx_slang_flags(opts.target, yosys_bin);
 	const std::string read_cmd =
 	    opts.use_slang
 	        ? std::format("{}read_slang --single-unit --keep-hierarchy{}{}{} --top {}{}",
@@ -555,7 +555,7 @@ bool yosys_ooc_synthesizer::synthesize(const yosys_ooc_options &opts, yosys_ooc_
 			}
 		}
 		std::string key_material = std::format(
-		    "v7|{}|{}|{}|{}|{}|{:.0f}|{}\n",
+		    "v8|{}|{}|{}|{}|{}|{:.0f}|{}\n",
 		    yosys_ver, opts.target, opts.safe_yosys_args, opts.no_abc9 ? "noabc9" : "abc9",
 		    opts.quoted_liberty_file, opts.clock_period_ps, m);
 		for (const auto &sm : subtree) {

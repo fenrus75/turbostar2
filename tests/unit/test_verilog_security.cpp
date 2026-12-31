@@ -2947,11 +2947,16 @@ void test_xc7_board_xdc_extra_sources_and_unisim_libs(const fs::path &tmp_dir)
 	    (fake_yosys_root / "bin" / "yosys").string());
 	assert(xlibs.size() == 2);
 	const std::string_view xpre = verilog::fpga_project_settings::yosys_xilinx_pre_read_cmd("xc7");
-	assert(xpre.find("read_verilog -lib -specify +/xilinx/cells_sim.v +/xilinx/cells_xtra.v") != std::string_view::npos);
+	assert(xpre.find("read_verilog -lib -specify +/xilinx/cells_sim.v;") != std::string_view::npos);
 	assert(verilog::fpga_project_settings::yosys_xilinx_pre_read_cmd("ecp5").empty());
-	assert(verilog::fpga_project_settings::yosys_xilinx_slang_flags("xc7").find("-Wno-undefined-param-override") !=
-	       std::string_view::npos);
-	assert(verilog::fpga_project_settings::yosys_xilinx_slang_flags("ecp5").empty());
+	const std::string xflags = verilog::fpga_project_settings::yosys_xilinx_slang_flags(
+	    "xc7", (fake_yosys_root / "bin" / "yosys").string());
+	assert(xflags.find("-Wno-undefined-param-override") != std::string::npos);
+	assert(xflags.find("--blackboxed-module PLLE2_BASE") != std::string::npos);
+	assert(xflags.find("--blackboxed-module ISERDESE2") != std::string::npos);
+	assert(verilog::fpga_project_settings::yosys_xilinx_slang_flags(
+	           "ecp5", (fake_yosys_root / "bin" / "yosys").string())
+	           .empty());
 
 	// 5. verilog_compile_validator accepts emit_fasm and fasm alias
 	tools::verilog_compile_validator c_val;

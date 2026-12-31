@@ -427,13 +427,90 @@ std::vector<std::string> fpga_project_settings::find_yosys_xilinx_cell_libs(std:
 std::string_view fpga_project_settings::yosys_xilinx_pre_read_cmd(std::string_view target) noexcept
 {
 	return is_xc7_target(target)
-	           ? std::string_view("read_verilog -lib -specify +/xilinx/cells_sim.v +/xilinx/cells_xtra.v; ")
+	           ? std::string_view("read_verilog -lib -specify +/xilinx/cells_sim.v; ")
 	           : std::string_view{};
 }
 
-std::string_view fpga_project_settings::yosys_xilinx_slang_flags(std::string_view target) noexcept
+std::string fpga_project_settings::yosys_xilinx_slang_flags(std::string_view target, std::string_view yosys_bin)
 {
-	return is_xc7_target(target) ? std::string_view(" -Wno-undefined-param-override") : std::string_view{};
+	if (!is_xc7_target(target)) {
+		return "";
+	}
+	std::string out = " -Wno-undefined-param-override";
+
+	// Locate cells_xtra.v next to yosys and generate a cached copy without `parameter real` lines
+	// (read_slang errors when converting `real` blackbox parameters to RTLIL bitvectors).
+	std::string xtra_path;
+	for (const auto &lib : find_yosys_xilinx_cell_libs(yosys_bin)) {
+		if (lib.ends_with("cells_xtra.v")) {
+			xtra_path = lib;
+			break;
+		}
+	}
+	if (xtra_path.empty()) {
+		return out;
+	}
+
+	std::error_code ec;
+	fs::path cache_dir(fs_utils::get_project_tmp_dir());
+	if (cache_dir.empty()) {
+		cache_dir = fs::temp_directory_path(ec);
+		ec.clear();
+	}
+	fs::create_directories(cache_dir, ec);
+	ec.clear();
+	const fs::path slang_xtra = cache_dir / "yosys_xilinx_cells_xtra_slang.v";
+
+	bool need_gen = !fs::is_regular_file(slang_xtra, ec);
+	if (!need_gen) {
+		auto src_t = fs::last_write_time(xtra_path, ec);
+		auto dst_t = fs::last_write_time(slang_xtra, ec);
+		if (!ec && src_t > dst_t) {
+			need_gen = true;
+		}
+		ec.clear();
+	}
+	if (need_gen) {
+		std::ifstream ifs(xtra_path);
+		if (ifs.is_open()) {
+			const fs::path tmp_out = cache_dir / std::format("yosys_xilinx_cells_xtra_slang.{}.tmp",
+			                                                 static_cast<long>(getpid()));
+			std::ofstream ofs(tmp_out, std::ios::binary | std::ios::trunc);
+			std::string line;
+			while (std::getline(ifs, line)) {
+				if (line.find("parameter real ") != std::string::npos) {
+					continue;
+				}
+				ofs << line << "\n";
+			}
+			ofs.close();
+			if (ofs) {
+				fs::rename(tmp_out, slang_xtra, ec);
+				ec.clear();
+			} else {
+				fs::remove(tmp_out, ec);
+				ec.clear();
+			}
+		}
+	}
+
+	std::string quoted_xtra, qerr;
+	if (fs::is_regular_file(slang_xtra, ec) && quote_yosys_path(slang_xtra.string(), quoted_xtra, qerr)) {
+		out += " -v " + quoted_xtra;
+		static constexpr const char *kXc7BlackboxPrims[] = {
+		    "PLLE2_BASE", "PLLE2_ADV", "MMCME2_BASE", "MMCME2_ADV",
+		    "ISERDESE2",  "OSERDESE2", "IDELAYE2",    "ODELAYE2",   "IDELAYCTRL",
+		    "IOBUFDS",    "OBUFDS",    "IBUFDS",      "IBUFDS_DIFF_OUT", "OBUFTDS",
+		    "ODDR",       "IDDR",      "IDDR_2CLK",
+		    "BUFGCE",     "BUFGCTRL",  "BUFH",        "BUFHCE",     "BUFIO", "BUFR", "BUFMR",
+		    "STARTUPE2",  "BSCANE2",   "DNA_PORT",    "EFUSE_USR",  "ICAPE2", "XADC",
+		};
+		for (const char *prim : kXc7BlackboxPrims) {
+			out += " --blackboxed-module ";
+			out += prim;
+		}
+	}
+	return out;
 }
 
 std::vector<std::string> fpga_project_settings::expand_extra_sources(

@@ -1171,7 +1171,7 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 
 	if (!ran_ooc) {
 		const std::string_view xc7_pre_read = fpga_project_settings::yosys_xilinx_pre_read_cmd(cfg.target);
-		const std::string_view xc7_slang_flags = fpga_project_settings::yosys_xilinx_slang_flags(cfg.target);
+		const std::string xc7_slang_flags = fpga_project_settings::yosys_xilinx_slang_flags(cfg.target, yosys_bin);
 		const std::string yosys_read_cmd =
 		    use_slang
 		        ? std::format("{}read_slang --single-unit{}{}{} --top {}{}",

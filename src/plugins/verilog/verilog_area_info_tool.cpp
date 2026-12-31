@@ -419,8 +419,8 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 				}
 				const std::string_view mapped_xc7_pre =
 				    verilog::fpga_project_settings::yosys_xilinx_pre_read_cmd(effective_target);
-				const std::string_view mapped_xc7_flags =
-				    verilog::fpga_project_settings::yosys_xilinx_slang_flags(effective_target);
+				const std::string mapped_xc7_flags =
+				    verilog::fpga_project_settings::yosys_xilinx_slang_flags(effective_target, yosys_bin);
 				const std::string read_cmd =
 				    use_slang
 				        ? std::format("{}read_slang --single-unit{}{}{}{} --top {}{}",
@@ -492,8 +492,8 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 			if (verilog::fpga_project_settings::quote_yosys_path(pre_abc_json.string(), quoted_pre_abc, qerr)) {
 				const std::string_view smell_xc7_pre =
 				    verilog::fpga_project_settings::yosys_xilinx_pre_read_cmd(effective_target);
-				const std::string_view smell_xc7_flags =
-				    verilog::fpga_project_settings::yosys_xilinx_slang_flags(effective_target);
+				const std::string smell_xc7_flags =
+				    verilog::fpga_project_settings::yosys_xilinx_slang_flags(effective_target, yosys_bin);
 				const std::string read_cmd =
 				    use_slang
 				        ? std::format("{}read_slang --single-unit --keep-hierarchy{}{}{} --top {}{}",
@@ -742,8 +742,8 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 				}
 				const std::string_view base_xc7_pre =
 				    verilog::fpga_project_settings::yosys_xilinx_pre_read_cmd(effective_target);
-				const std::string_view base_xc7_flags =
-				    verilog::fpga_project_settings::yosys_xilinx_slang_flags(effective_target);
+				const std::string base_xc7_flags =
+				    verilog::fpga_project_settings::yosys_xilinx_slang_flags(effective_target, synth_yosys_bin);
 				const std::string read_cmd =
 				    synth_use_slang
 				        ? std::format("{}read_slang --single-unit{}{}{}{} --top {}{}",
