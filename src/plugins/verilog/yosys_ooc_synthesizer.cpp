@@ -866,11 +866,20 @@ bool yosys_ooc_synthesizer::synthesize(const yosys_ooc_options &opts, yosys_ooc_
 		rd_cmds += std::format("read_rtlil -overwrite {}; ", q_cpath);
 	}
 
+	const bool is_xc7 = fpga_project_settings::is_xc7_target(opts.target);
+	const bool user_requested_noiopad = (opts.safe_yosys_args.find("-noiopad") != std::string::npos);
+	std::string top_yosys_args(opts.safe_yosys_args);
+	if (is_xc7 && !user_requested_noiopad) {
+		// Defer Xilinx iopadmap until AFTER linking OOC submodules so Yosys sees IOBUF/IOBUFDS/OBUFDS
+		// instantiated inside submodules (e.g. DDR3 PHY) and does not double-insert I/O pads.
+		if (!top_yosys_args.empty()) top_yosys_args += " ";
+		top_yosys_args += "-noiopad";
+	}
 	const std::string top_synth = fpga_project_settings::build_yosys_fpga_synth_script({
 	    .target = opts.target,
 	    .top_module = opts.top_module,
 	    .quoted_out_json = "",
-	    .safe_yosys_args = opts.safe_yosys_args,
+	    .safe_yosys_args = top_yosys_args,
 	    .quoted_liberty_file = opts.quoted_liberty_file,
 	    .clock_period_ps = opts.clock_period_ps,
 	    .no_flatten = true,
@@ -878,13 +887,18 @@ bool yosys_ooc_synthesizer::synthesize(const yosys_ooc_options &opts, yosys_ooc_
 	    .run_check = false,
 	});
 
+	const std::string post_link_iopad =
+	    (is_xc7 && !user_requested_noiopad)
+	        ? "iopadmap -bits -outpad OBUF I:O -inpad IBUF O:I -toutpad OBUFT ~T:I:O -tinoutpad IOBUF ~T:O:I:IO A:top; opt_clean; "
+	        : "";
 	const std::string link_script = std::format(
-	    "read_rtlil {}; {}{}; {}hierarchy -top {}; flatten; opt_clean; {}write_json {}",
+	    "read_rtlil {}; {}{}; {}hierarchy -top {}; flatten; opt_clean; {}{}write_json {}",
 	    quoted_elab_il,
 	    bb_cmds,
 	    top_synth,
 	    rd_cmds,
 	    opts.top_module,
+	    post_link_iopad,
 	    opts.run_check ? "check; stat; " : "",
 	    quoted_out_json);
 
