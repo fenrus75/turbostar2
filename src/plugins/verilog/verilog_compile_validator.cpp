@@ -55,6 +55,10 @@ nlohmann::json verilog_compile_validator::get_parameters_schema() const
 			{"wait_sec", {
 				{"type", "integer"},
 				{"description", "Optional seconds to wait synchronously before auto-backgrounding and returning a task_id (0 = immediate async; default: 30s native / 90s MCP; range 0..120). Check progress with manage_task."}
+			}},
+			{"emit_fasm", {
+				{"type", "boolean"},
+				{"description", "Optional (XC7/Artix-7). When true, emit a .fasm file from nextpnr-himbaechel / nextpnr-xilinx into build/<module>.fasm (default: false)."}
 			}}
 		}},
 		{"required", nlohmann::json::array()}
@@ -73,7 +77,9 @@ std::unordered_map<std::string, std::string> verilog_compile_validator::get_cust
 		{"log", "output_file"},
 		{"out", "output_file"},
 		{"style_check", "style"},
-		{"check_style", "style"}
+		{"check_style", "style"},
+		{"fasm", "emit_fasm"},
+		{"bitstream", "emit_fasm"}
 	};
 }
 
@@ -119,6 +125,10 @@ bool verilog_compile_validator::validate_args_impl(const nlohmann::json &untrust
 
 	if (untrusted_args.contains("style") && untrusted_args["style"].is_boolean()) {
 		args_.style = untrusted_args["style"].get<bool>();
+	}
+
+	if (untrusted_args.contains("emit_fasm") && untrusted_args["emit_fasm"].is_boolean()) {
+		args_.emit_fasm = untrusted_args["emit_fasm"].get<bool>();
 	}
 
 	std::string untrusted_out = "tmp://synthesis.log";

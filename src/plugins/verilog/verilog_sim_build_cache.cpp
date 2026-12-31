@@ -290,13 +290,17 @@ std::string verilog_sim_build_cache::compute_build_signature(std::span<const std
 	entries.reserve(all_sources.size());
 
 	std::set<std::string> seen_canon;
-	auto add_file_entry = [&](const fs::path &raw_path) {
+	std::vector<fs::path> worklist;
+	worklist.reserve(all_sources.size() * 2);
+
+	auto enqueue_file = [&](const fs::path &raw_path) {
 		fs::path p = fs::weakly_canonical(raw_path, ec);
 		std::string canon = ec ? raw_path.string() : p.string();
 		ec.clear();
 		if (!seen_canon.insert(canon).second) {
 			return;
 		}
+		worklist.emplace_back(canon);
 		std::string map_err;
 		if (auto mf = mapped_file::get_cached(canon, map_err, /*populate=*/false)) {
 			uint64_t content_hash = hash_rtl_ignoring_timing_comments(mf->string_view());
@@ -315,12 +319,17 @@ std::string verilog_sim_build_cache::compute_build_signature(std::span<const std
 	};
 
 	for (const auto &src : all_sources) {
-		fs::path sp(src);
-		add_file_entry(sp);
+		enqueue_file(fs::path(src));
+	}
 
-		// Also hash any `include "..." headers referenced by this source file
+	const fs::path proj_dir(fs_utils::get_project_dir());
+	for (size_t idx = 0; idx < worklist.size(); ++idx) {
+		const fs::path sp = worklist[idx];
+		// Recursively hash any `include "..." headers referenced by this source/header file.
+		// Resolve relative to the file's directory, ancestor directories (e.g. tb/core -> tb -> project root
+		// for `include "tb/common/..."`), and the active project directory.
 		std::string err;
-		if (auto mf = mapped_file::get_cached(src, err, /*populate=*/false)) {
+		if (auto mf = mapped_file::get_cached(sp.string(), err, /*populate=*/false)) {
 			std::string_view sv = mf->string_view();
 			const char *start = sv.data();
 			const char *end = sv.data() + sv.size();
@@ -330,11 +339,29 @@ std::string verilog_sim_build_cache::compute_build_signature(std::span<const std
 					break;
 				}
 				std::string inc_rel = m.get<1>().to_string();
-				fs::path cand = sp.parent_path() / inc_rel;
-				if (fs::is_regular_file(cand, ec)) {
-					add_file_entry(cand);
+				fs::path resolved;
+				fs::path base = sp.parent_path();
+				for (int depth = 0; depth < 5 && !base.empty(); ++depth) {
+					fs::path cand = base / inc_rel;
+					if (fs::is_regular_file(cand, ec)) {
+						resolved = cand;
+						break;
+					}
+					ec.clear();
+					fs::path parent = base.parent_path();
+					if (parent == base) break;
+					base = parent;
 				}
-				ec.clear();
+				if (resolved.empty() && !proj_dir.empty()) {
+					fs::path cand = proj_dir / inc_rel;
+					if (fs::is_regular_file(cand, ec)) {
+						resolved = cand;
+					}
+					ec.clear();
+				}
+				if (!resolved.empty()) {
+					enqueue_file(resolved);
+				}
 				start = m.data() + m.size();
 			}
 		}

@@ -27,6 +27,7 @@ struct verilog_project_settings_args {
 	bool minimal{false};                // When init=true, write only AGENTS.md + turbostar.json + .gitignore
 	bool force{false};                  // When init=true, overwrite existing files
 	std::string project_name;           // Optional @@PROJECT_NAME@@ for init=true
+	std::optional<std::vector<std::string>> extra_sources; // Additional project-relative board/IP files or dirs for synthesis/PnR/area
 };
 
 class verilog_project_settings_tool : public agentlib::llm_tool_action

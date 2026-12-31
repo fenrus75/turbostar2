@@ -20,6 +20,7 @@
 #include "plugins/verilog/verilog_project_map_tool.h"
 #include "plugins/verilog/verilog_project_map_validator.h"
 #include "plugins/verilog/verilog_project_settings_validator.h"
+#include "plugins/verilog/verilog_sim_build_cache.h"
 #include "plugins/verilog/verilog_simulate_validator.h"
 #include "plugins/verilog/verilog_update_timing_validator.h"
 #include "plugins/verilog/verilog_area_analyzer.h"
@@ -2852,6 +2853,110 @@ void test_systemverilog_project_init(const fs::path &tmp_dir)
 	assert(!fs::exists(existing / "tb" / "top_tb.sv"));
 }
 
+void test_sim_build_cache_include_invalidation(const fs::path &tmp_dir)
+{
+	const fs::path proj = tmp_dir / "sim_inc_cache";
+	fs::create_directories(proj / "tb" / "core");
+	fs::create_directories(proj / "tb" / "common");
+	write_text_file(proj / "tb" / "common" / "nested.svh", "localparam int X = 1;\n");
+	write_text_file(proj / "tb" / "common" / "sim_ext_mem.sv",
+	                "`include \"nested.svh\"\nmodule sim_ext_mem; endmodule\n");
+	write_text_file(proj / "tb" / "core" / "linux_tb.sv",
+	                "`include \"tb/common/sim_ext_mem.sv\"\nmodule linux_tb; endmodule\n");
+
+	std::vector<std::string> srcs = {(proj / "tb" / "core" / "linux_tb.sv").string()};
+	const std::string sig1 =
+	    verilog::verilog_sim_build_cache::compute_build_signature(srcs, "linux_tb", false, false);
+
+	// Modifying project-root-relative `included TB helper must invalidate build signature
+	write_text_file(proj / "tb" / "common" / "sim_ext_mem.sv",
+	                "`include \"nested.svh\"\nmodule sim_ext_mem; int y = 2; endmodule\n");
+	const std::string sig2 =
+	    verilog::verilog_sim_build_cache::compute_build_signature(srcs, "linux_tb", false, false);
+	assert(sig1 != sig2);
+
+	// Modifying a nested `included header must also invalidate build signature
+	write_text_file(proj / "tb" / "common" / "nested.svh", "localparam int X = 42;\n");
+	const std::string sig3 =
+	    verilog::verilog_sim_build_cache::compute_build_signature(srcs, "linux_tb", false, false);
+	assert(sig2 != sig3);
+}
+
+void test_xc7_board_xdc_extra_sources_and_unisim_libs(const fs::path &tmp_dir)
+{
+	const fs::path proj = tmp_dir / "xc7_board_proj";
+	fs::create_directories(proj / "boards" / "au_plus");
+	fs::create_directories(proj / "ip" / "ddr3");
+	fs::create_directories(proj / "constraints");
+	write_text_file(proj / "boards" / "au_plus" / "board_top.sv", "module board_top; endmodule\n");
+	write_text_file(proj / "ip" / "ddr3" / "ddr3_top.v", "module ddr3_top; endmodule\n");
+	write_text_file(proj / "constraints" / "au_plus.xdc", "set_property PACKAGE_PIN N14 [get_ports {clk}]\n");
+	write_text_file(tmp_dir / "outside_secret.sv", "module secret; endmodule\n");
+
+	// 1. expand_extra_sources expands files & dirs inside project root and blocks escapes
+	const std::vector<std::string> extra_req = {"boards/au_plus/board_top.sv", "ip/ddr3", "../outside_secret.sv"};
+	const auto expanded = verilog::fpga_project_settings::expand_extra_sources(proj.string(), extra_req);
+	assert(expanded.size() == 2);
+	bool has_board = false, has_ddr3 = false;
+	for (const auto &p : expanded) {
+		if (p.ends_with("board_top.sv")) has_board = true;
+		if (p.ends_with("ddr3_top.v")) has_ddr3 = true;
+		assert(p.find("outside_secret") == std::string::npos);
+	}
+	assert(has_board && has_ddr3);
+
+	// 2. verilog_project_settings accepts xdc_file + extra_sources aliases and persists them
+	agentlib::tool_context ctx;
+	ctx.fs_security.set_working_directory(proj.string());
+	ctx.fs_security.add_allowed_root(proj, agentlib::access_type::write);
+
+	tools::verilog_project_settings_validator ps_val;
+	std::string err;
+	nlohmann::json set_args{
+	    {"target", "xc7"},
+	    {"device", "xc7a100t"},
+	    {"package", "ftg256"},
+	    {"xdc_file", "constraints/au_plus.xdc"},
+	    {"synth_sources", nlohmann::json::array({"boards/au_plus", "ip/ddr3"})},
+	};
+	assert(ps_val.validate_args(set_args, ctx, err));
+	auto ps_tool = ps_val.create_tool(set_args);
+	(void)ps_tool->execute(ctx);
+
+	verilog::fpga_target_config loaded;
+	assert(verilog::fpga_project_settings::load_from_project(proj.string(), loaded, err));
+	assert(loaded.pcf_file == "constraints/au_plus.xdc");
+	assert(loaded.extra_sources.size() == 2);
+	assert(loaded.extra_sources[0] == "boards/au_plus");
+	assert(loaded.extra_sources[1] == "ip/ddr3");
+
+	// 3. XDC diagnostic hints detect Vivado-only directives cleanly
+	const std::string hints = verilog::fpga_project_settings::format_xdc_unsupported_hints(
+	    "Info: Loading XDC...\nWarning: Ignoring XDC directive set_false_path\nWarning: Unknown property IN_TERM\n");
+	assert(hints.find("set_false_path") != std::string::npos);
+	assert(hints.find("IN_TERM") != std::string::npos);
+
+	// 4. Xilinx unisim library discovery finds cells_sim.v + cells_xtra.v next to yosys
+	const fs::path fake_yosys_root = tmp_dir / "fake_yosys";
+	fs::create_directories(fake_yosys_root / "bin");
+	fs::create_directories(fake_yosys_root / "share" / "yosys" / "xilinx");
+	write_text_file(fake_yosys_root / "bin" / "yosys", "#!/bin/sh\n");
+	write_text_file(fake_yosys_root / "share" / "yosys" / "xilinx" / "cells_sim.v", "module BUFG; endmodule\n");
+	write_text_file(fake_yosys_root / "share" / "yosys" / "xilinx" / "cells_xtra.v", "module PLLE2_BASE; endmodule\n");
+	const auto xlibs = verilog::fpga_project_settings::find_yosys_xilinx_cell_libs(
+	    (fake_yosys_root / "bin" / "yosys").string());
+	assert(xlibs.size() == 2);
+	const std::string xflags = verilog::fpga_project_settings::format_yosys_xilinx_lib_flags(
+	    (fake_yosys_root / "bin" / "yosys").string());
+	assert(xflags.find("cells_sim.v") != std::string::npos);
+	assert(xflags.find("cells_xtra.v") != std::string::npos);
+
+	// 5. verilog_compile_validator accepts emit_fasm and fasm alias
+	tools::verilog_compile_validator c_val;
+	assert(c_val.validate_args(nlohmann::json{{"emit_fasm", true}}, ctx, err));
+	assert(c_val.validate_args(nlohmann::json{{"fasm", true}}, ctx, err));
+}
+
 } // namespace
 
 int main()
@@ -2894,6 +2999,8 @@ int main()
 	test_vcd_signal_not_found_suggestions();
 	test_simulate_bare_tb_name_and_area_smells_only(tmp_dir);
 	test_systemverilog_project_init(tmp_dir);
+	test_sim_build_cache_include_invalidation(tmp_dir);
+	test_xc7_board_xdc_extra_sources_and_unisim_libs(tmp_dir);
 
 	fs::remove_all(tmp_dir, ec);
 	std::cout << "All test_verilog_security tests passed!\n";

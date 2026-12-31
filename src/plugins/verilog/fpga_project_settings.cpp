@@ -388,6 +388,182 @@ bool fpga_project_settings::generate_himbaechel_autopins_script(std::string_view
 	return static_cast<bool>(ofs);
 }
 
+std::vector<std::string> fpga_project_settings::find_yosys_xilinx_cell_libs(std::string_view yosys_bin)
+{
+	std::vector<std::string> libs;
+	std::error_code ec;
+	std::vector<fs::path> share_dirs;
+
+	if (!yosys_bin.empty()) {
+		fs::path ypath(yosys_bin);
+		fs::path canon = fs::weakly_canonical(ypath, ec);
+		if (!ec) ypath = canon;
+		ec.clear();
+		if (ypath.has_parent_path()) {
+			fs::path bin_dir = ypath.parent_path();
+			if (bin_dir.has_parent_path()) {
+				share_dirs.push_back(bin_dir.parent_path() / "share" / "yosys" / "xilinx");
+			}
+		}
+	}
+	share_dirs.emplace_back("/usr/local/share/yosys/xilinx");
+	share_dirs.emplace_back("/usr/share/yosys/xilinx");
+
+	for (const auto &dir : share_dirs) {
+		fs::path sim_v = dir / "cells_sim.v";
+		fs::path xtra_v = dir / "cells_xtra.v";
+		if (fs::is_regular_file(sim_v, ec)) {
+			libs.push_back(sim_v.string());
+			if (fs::is_regular_file(xtra_v, ec)) {
+				libs.push_back(xtra_v.string());
+			}
+			return libs;
+		}
+		ec.clear();
+	}
+	return libs;
+}
+
+std::string fpga_project_settings::format_yosys_xilinx_lib_flags(std::string_view yosys_bin)
+{
+	const auto libs = find_yosys_xilinx_cell_libs(yosys_bin);
+	std::string out;
+	for (const auto &lib : libs) {
+		std::string quoted, qerr;
+		if (quote_yosys_path(lib, quoted, qerr)) {
+			out += " -v " + quoted;
+		}
+	}
+	return out;
+}
+
+std::vector<std::string> fpga_project_settings::expand_extra_sources(
+    std::string_view project_root,
+    std::span<const std::string> extra_sources)
+{
+	std::vector<std::string> result;
+	if (extra_sources.empty()) {
+		return result;
+	}
+	std::error_code ec;
+	fs::path root = fs::weakly_canonical(fs::path(project_root.empty() ? "." : project_root), ec);
+	if (ec) {
+		root = fs::path(project_root.empty() ? "." : project_root);
+		ec.clear();
+	}
+
+	std::set<std::string> seen;
+	auto add_rtl_file = [&](const fs::path &p) {
+		fs::path canon = fs::weakly_canonical(p, ec);
+		if (ec || !fs::is_regular_file(canon, ec)) {
+			ec.clear();
+			return;
+		}
+		// Enforce workspace boundary so extra_sources cannot escape project_root
+		if (!fs_utils::is_path_within_root(canon, root)) {
+			return;
+		}
+		std::string ext = canon.extension().string();
+		for (char &c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+		if (ext != ".sv" && ext != ".v") {
+			return;
+		}
+		if (seen.insert(canon.string()).second) {
+			result.push_back(canon.string());
+		}
+	};
+
+	for (const auto &entry : extra_sources) {
+		if (entry.empty()) continue;
+		fs::path raw(entry);
+		fs::path cand = raw.is_absolute() ? raw : (root / raw);
+		if (fs::is_regular_file(cand, ec)) {
+			add_rtl_file(cand);
+			continue;
+		}
+		ec.clear();
+		if (fs::is_directory(cand, ec)) {
+			std::vector<fs::path> dir_files;
+			for (auto it = fs::recursive_directory_iterator(
+			         cand, fs::directory_options::skip_permission_denied, ec);
+			     !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+				if (it->is_directory(ec)) {
+					std::string dn = it->path().filename().string();
+					if (!dn.empty() && dn[0] == '.') {
+						it.disable_recursion_pending();
+					}
+					continue;
+				}
+				if (it->is_regular_file(ec)) {
+					dir_files.push_back(it->path());
+				}
+			}
+			ec.clear();
+			std::sort(dir_files.begin(), dir_files.end());
+			for (const auto &f : dir_files) {
+				add_rtl_file(f);
+			}
+		}
+		ec.clear();
+	}
+	return result;
+}
+
+std::string fpga_project_settings::format_xdc_unsupported_hints(std::string_view pnr_output)
+{
+	if (pnr_output.empty()) {
+		return "";
+	}
+	std::vector<std::string> xdc_lines;
+	std::set<std::string> seen;
+	size_t pos = 0;
+	while (pos < pnr_output.size()) {
+		size_t nl = pnr_output.find('\n', pos);
+		std::string_view line = (nl == std::string_view::npos)
+		                            ? pnr_output.substr(pos)
+		                            : pnr_output.substr(pos, nl - pos);
+		pos = (nl == std::string_view::npos) ? pnr_output.size() : (nl + 1);
+		while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.remove_suffix(1);
+		if (line.empty()) continue;
+
+		std::string low(line);
+		for (char &c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+		const bool is_warn_or_err =
+		    (low.find("warning:") != std::string::npos || low.find("error:") != std::string::npos);
+		if (!is_warn_or_err) continue;
+
+		const bool is_xdc_related =
+		    low.find("xdc") != std::string::npos ||
+		    low.find("set_false_path") != std::string::npos ||
+		    low.find("set_max_delay") != std::string::npos ||
+		    low.find("set_multicycle_path") != std::string::npos ||
+		    low.find("set_input_delay") != std::string::npos ||
+		    low.find("set_output_delay") != std::string::npos ||
+		    low.find("in_term") != std::string::npos ||
+		    low.find("slew") != std::string::npos ||
+		    low.find("diff_term") != std::string::npos ||
+		    low.find("unrecognized constraint") != std::string::npos ||
+		    low.find("unsupported constraint") != std::string::npos ||
+		    low.find("unknown property") != std::string::npos ||
+		    low.find("ignoring xdc") != std::string::npos;
+		if (is_xdc_related && seen.insert(std::string(line)).second) {
+			xdc_lines.emplace_back(line);
+			if (xdc_lines.size() >= 8) break;
+		}
+	}
+	if (xdc_lines.empty()) {
+		return "";
+	}
+	std::string out = "> [!NOTE] **XDC Constraint Diagnostics (`nextpnr-himbaechel` / `nextpnr-xilinx`)**:\n"
+	                  "> Open-source Xilinx PnR supports `PACKAGE_PIN` / `LOC`, `IOSTANDARD`, and `create_clock`; "
+	                  "Vivado-only timing/IO directives (e.g. `set_false_path`, `IN_TERM`, `SLEW`, `DRIVE`) may be ignored or rejected:\n";
+	for (const auto &l : xdc_lines) {
+		out += std::format("> - `{}`\n", l);
+	}
+	out += "\n";
+	return out;
+}
+
 std::vector<std::string> fpga_project_settings::detect_xilinx_chipdbs(std::string_view project_root)
 {
 	std::vector<std::string> found;
@@ -1734,6 +1910,12 @@ bool fpga_project_settings::load_from_project(std::string_view project_root, fpg
 
 	if (fpga.contains("pcf_file")) {
 		out_cfg.pcf_file = fpga.value("pcf_file", "");
+	} else if (fpga.contains("xdc_file")) {
+		out_cfg.pcf_file = fpga.value("xdc_file", "");
+	} else if (fpga.contains("lpf_file")) {
+		out_cfg.pcf_file = fpga.value("lpf_file", "");
+	} else if (fpga.contains("constraint_file")) {
+		out_cfg.pcf_file = fpga.value("constraint_file", "");
 	} else if (fpga.contains("pcf")) {
 		out_cfg.pcf_file = fpga.value("pcf", "");
 	}
@@ -1771,6 +1953,20 @@ bool fpga_project_settings::load_from_project(std::string_view project_root, fpg
 	}
 	if (fpga.contains("liberty_file") && fpga["liberty_file"].is_string()) {
 		out_cfg.liberty_file = fpga["liberty_file"].get<std::string>();
+	}
+	out_cfg.extra_sources.clear();
+	for (const char *key : {"extra_sources", "synth_sources", "board_sources"}) {
+		if (fpga.contains(key) && fpga[key].is_array()) {
+			for (const auto &item : fpga[key]) {
+				if (item.is_string()) {
+					std::string s = item.get<std::string>();
+					if (!s.empty()) {
+						out_cfg.extra_sources.push_back(std::move(s));
+					}
+				}
+			}
+			break;
+		}
 	}
 	return true;
 }
@@ -1849,6 +2045,13 @@ bool fpga_project_settings::save_to_project(std::string_view project_root, const
 	if (!cfg.liberty_file.empty()) {
 		fpga_obj["liberty_file"] = cfg.liberty_file;
 	}
+	if (!cfg.extra_sources.empty()) {
+		fpga_obj["extra_sources"] = cfg.extra_sources;
+	} else {
+		fpga_obj.erase("extra_sources");
+		fpga_obj.erase("synth_sources");
+		fpga_obj.erase("board_sources");
+	}
 
 	j["fpga"] = fpga_obj;
 
@@ -1892,8 +2095,16 @@ std::string fpga_project_settings::format_summary(const fpga_target_config &cfg,
 	md += std::format("- **Package**: {}\n", cfg.package.empty() ? "*None / Unset*" : std::format("`{}`", cfg.package));
 	md += std::format("- **Top Module**: {}\n", cfg.top_module.empty() ? "*Unset*" : std::format("`{}`", cfg.top_module));
 	md += std::format("- **Clock Frequency**: {}\n", cfg.freq_mhz > 0.0 ? std::format("{:.1f} MHz", cfg.freq_mhz) : "*Unset*");
-	md += std::format("- **PCF Pin Constraints**: {}\n", cfg.pcf_file.empty() ? "*None*" : std::format("`{}`", cfg.pcf_file));
+	md += std::format("- **Pin Constraints (.pcf/.lpf/.xdc)**: {}\n", cfg.pcf_file.empty() ? "*None*" : std::format("`{}`", cfg.pcf_file));
 	md += std::format("- **RTL Source Directory**: {}\n", cfg.sv_path.empty() ? "*Auto-detect (*.sv)*" : std::format("`{}`", cfg.sv_path));
+	if (!cfg.extra_sources.empty()) {
+		std::string extra_str;
+		for (size_t i = 0; i < cfg.extra_sources.size(); ++i) {
+			if (i > 0) extra_str += ", ";
+			extra_str += std::format("`{}`", cfg.extra_sources[i]);
+		}
+		md += std::format("- **Extra Synthesis Sources (`extra_sources`)**: {}\n", extra_str);
+	}
 	if (!cfg.yosys_synth_args.empty()) {
 		md += std::format("- **Synthesis Args**: `{}`\n", cfg.yosys_synth_args);
 	}

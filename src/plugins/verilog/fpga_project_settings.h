@@ -28,6 +28,7 @@ struct fpga_target_config {
 	bool no_flatten{false};              // Keep module hierarchy during Yosys abc9 synthesis (-noflatten) to avoid giant AIGs
 	bool no_abc9{false};                 // Replace abc9 with classic abc -lut {4,6} by splitting synth_<target> around map_luts
 	std::string liberty_file;            // Optional explicit standard-cell .lib path for ASIC targets (auto-resolved if empty)
+	std::vector<std::string> extra_sources; // Additional project-relative board/IP files or dirs for synthesis/PnR/area (excluded from unit sim/formal)
 	std::string active_config_file; // Source file path loaded from or written to
 };
 
@@ -162,6 +163,24 @@ public:
 	// assigns free `IOB33.PAD` BELs + `LVCMOS33` to any unconstrained top-level I/O ports so
 	// unconstrained designs and standalone submodules pack and route cleanly without a board XDC.
 	static bool generate_himbaechel_autopins_script(std::string_view out_py_path);
+
+	// Locate Yosys's Xilinx 7-Series primitive cell libraries (`xilinx/cells_sim.v` and `xilinx/cells_xtra.v`)
+	// relative to `yosys_bin` (or `yosys-config --datdir`) so `read_slang` and `verilator --lint-only`
+	// elaborate PLLE2_BASE, BUFG, ISERDESE2, OSERDESE2, IDELAYE2, IDELAYCTRL, OBUFDS, IOBUFDS, etc.
+	[[nodiscard]] static std::vector<std::string> find_yosys_xilinx_cell_libs(std::string_view yosys_bin);
+
+	// Format `-v <cells_sim.v> -v <cells_xtra.v>` flags for Yosys `read_slang` (or empty if not found).
+	[[nodiscard]] static std::string format_yosys_xilinx_lib_flags(std::string_view yosys_bin);
+
+	// Expand project-relative `extra_sources` entries (files or directories) into deduplicated
+	// synthesizable `.sv`/`.v` file paths inside `project_root`.
+	[[nodiscard]] static std::vector<std::string> expand_extra_sources(
+	    std::string_view project_root,
+	    std::span<const std::string> extra_sources);
+
+	// Inspect `nextpnr-himbaechel` / `nextpnr-xilinx` output for Vivado-specific XDC directive
+	// warnings/errors (e.g. set_false_path, IN_TERM, SLEW) and return a concise Markdown callout.
+	[[nodiscard]] static std::string format_xdc_unsupported_hints(std::string_view pnr_output);
 
 	// Discover installed legacy `nextpnr-xilinx` `.bin` chipdb files (project root, $NEXTPNR_XILINX_CHIPDB,
 	// ~/.local/share/nextpnr-xilinx, /usr/local/share/nextpnr-xilinx, /usr/share/nextpnr-xilinx,

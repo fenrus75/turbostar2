@@ -413,10 +413,14 @@ bool yosys_ooc_synthesizer::synthesize(const yosys_ooc_options &opts, yosys_ooc_
 		chparam_cmds += std::format("; chparam -set {} {} {}", pk, pv, opts.top_module);
 	}
 
+	const std::string xc7_lib_flags =
+	    fpga_project_settings::is_xc7_target(opts.target)
+	        ? fpga_project_settings::format_yosys_xilinx_lib_flags(yosys_bin)
+	        : std::string{};
 	const std::string read_cmd =
 	    opts.use_slang
-	        ? std::format("read_slang --single-unit --keep-hierarchy{}{} --top {}{}",
-	                      opts.yosys_inc_flags, slang_param_flags, opts.top_module, yosys_file_args)
+	        ? std::format("read_slang --single-unit --keep-hierarchy{}{}{} --top {}{}",
+	                      opts.yosys_inc_flags, xc7_lib_flags, slang_param_flags, opts.top_module, yosys_file_args)
 	        : std::format("read_verilog -sv{}{}{}", opts.yosys_inc_flags, yosys_file_args, chparam_cmds);
 	const std::string elab_script = std::format(
 	    "{}; hierarchy -check -top {}; write_rtlil {}; write_json {}",

@@ -317,6 +317,11 @@ std::string verilog_pnr_timing_tool::execute_with_handle(agentlib::tool_context 
 
 	std::vector<std::string> sources = can_scan_dir ? verilog::verilog_module_scanner::find_synthesizable_files(scan_root)
 	                                                : std::vector<std::string>{};
+	for (const auto &extra : verilog::fpga_project_settings::expand_extra_sources(project_root, cfg.extra_sources)) {
+		if (std::find(sources.begin(), sources.end(), extra) == sources.end()) {
+			sources.push_back(extra);
+		}
+	}
 	if (sources.empty() && !args_.safe_file.empty()) {
 		sources.push_back(args_.safe_file);
 	}

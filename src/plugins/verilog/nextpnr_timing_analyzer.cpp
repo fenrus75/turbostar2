@@ -1170,10 +1170,15 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 	}
 
 	if (!ran_ooc) {
+		const std::string xc7_lib_flags =
+		    fpga_project_settings::is_xc7_target(cfg.target)
+		        ? fpga_project_settings::format_yosys_xilinx_lib_flags(yosys_bin)
+		        : std::string{};
 		const std::string yosys_read_cmd =
 		    use_slang
-		        ? std::format("read_slang --single-unit{}{} --top {}{}",
-		                      cfg.no_flatten ? " --keep-hierarchy" : "", yosys_inc_flags, top_mod, yosys_file_args)
+		        ? std::format("read_slang --single-unit{}{}{} --top {}{}",
+		                      cfg.no_flatten ? " --keep-hierarchy" : "", yosys_inc_flags, xc7_lib_flags, top_mod,
+		                      yosys_file_args)
 		        : std::format("read_verilog -sv{}{}", yosys_inc_flags, yosys_file_args);
 		std::string yosys_cmd = std::format("{}{} -p {}",
 		                                    fs_utils::escape_shell_arg(yosys_bin),

@@ -139,6 +139,13 @@ parsed_verilator_diagnostics parse_verilator_output(std::string_view raw_out)
 		if (!line.empty() && line.back() == '\r') {
 			line.pop_back();
 		}
+		// Suppress diagnostics originating inside Yosys's Xilinx unisim cell library stubs
+		const bool is_vendor_lib =
+		    line.find("/xilinx/cells_sim.v:") != std::string::npos ||
+		    line.find("/xilinx/cells_xtra.v:") != std::string::npos;
+		if (is_vendor_lib) {
+			continue;
+		}
 		if (line.starts_with("%Error")) {
 			if (line.find("Exiting due to") == std::string::npos && seen_err.insert(line).second) {
 				res.errors.push_back(line);
@@ -977,7 +984,12 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 	}
 
 	std::vector<std::string> sources = verilog::verilog_module_scanner::find_synthesizable_files(scan_root);
-	if (sources.empty() && !args_.safe_file.empty()) {
+	for (const auto &extra : verilog::fpga_project_settings::expand_extra_sources(project_root, cfg.extra_sources)) {
+		if (std::find(sources.begin(), sources.end(), extra) == sources.end()) {
+			sources.push_back(extra);
+		}
+	}
+	if (!args_.safe_file.empty() && std::find(sources.begin(), sources.end(), args_.safe_file) == sources.end()) {
 		sources.push_back(args_.safe_file);
 	}
 
@@ -1093,9 +1105,16 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 	std::string lint_tool_name = "Verilator";
 	if (!verilator_bin.empty()) {
 		verilator_ran = true;
-		std::string v_cmd = std::format("{} --lint-only -Wall --Wno-fatal -Wno-DECLFILENAME -Wno-EOFNEWLINE --timing{} --top-module {}",
+		std::string v_xc7_libs;
+		if (verilog::fpga_project_settings::is_xc7_target(cfg.target)) {
+			for (const auto &lib : verilog::fpga_project_settings::find_yosys_xilinx_cell_libs(yosys_bin)) {
+				v_xc7_libs += " -v " + fs_utils::escape_shell_arg(lib);
+			}
+		}
+		std::string v_cmd = std::format("{} --lint-only -Wall --Wno-fatal -Wno-DECLFILENAME -Wno-EOFNEWLINE --timing{}{} --top-module {}",
 		                                fs_utils::escape_shell_arg(verilator_bin),
 		                                shell_inc_flags,
+		                                v_xc7_libs,
 		                                fs_utils::escape_shell_arg(target_mod));
 		for (const auto &src : active_sources) {
 			v_cmd += " " + fs_utils::escape_shell_arg(src);
@@ -1308,10 +1327,15 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 		}
 		yosys_file_args += " " + quoted_src;
 	}
+	const std::string xc7_slang_lib_flags =
+	    verilog::fpga_project_settings::is_xc7_target(cfg.target)
+	        ? verilog::fpga_project_settings::format_yosys_xilinx_lib_flags(yosys_bin)
+	        : std::string{};
 	const std::string yosys_read_cmd =
 	    use_slang
-	        ? std::format("read_slang --single-unit{}{} --top {}{}",
-	                      effective_no_flatten ? " --keep-hierarchy" : "", yosys_inc_flags, target_mod, yosys_file_args)
+	        ? std::format("read_slang --single-unit{}{}{} --top {}{}",
+	                      effective_no_flatten ? " --keep-hierarchy" : "", yosys_inc_flags, xc7_slang_lib_flags,
+	                      target_mod, yosys_file_args)
 	        : std::format("read_verilog -sv{}{}", yosys_inc_flags, yosys_file_args);
 	const std::string yosys_module_flag(
 	    use_slang ? verilog::fpga_project_settings::yosys_slang_cli_flag(yosys_bin) : std::string_view{});
@@ -1526,6 +1550,9 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 	bool pnr_ran = false;
 	bool pnr_ok = true;
 	std::string pnr_skip_guidance;
+	std::string xdc_hints_md;
+	fs::path requested_fasm_file;
+	std::string fasm_output_path;
 	parsed_pnr_diagnostics p_diag;
 	std::map<std::string, std::pair<double, double>> domain_fmax; // domain -> (achieved_mhz, constraint_mhz)
 
@@ -1639,6 +1666,12 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 						pnr_args += std::format(" --freq {:.1f}", cfg.freq_mhz);
 					}
 				} else if (is_xc7_target) {
+					if (args_.emit_fasm) {
+						fs::path fasm_dir = fs::path(project_root) / "build";
+						std::error_code fasm_ec;
+						fs::create_directories(fasm_dir, fasm_ec);
+						requested_fasm_file = fasm_dir / std::format("{}.fasm", target_mod);
+					}
 					if (use_himbaechel_xc7) {
 						const std::string himb_dev =
 						    verilog::fpga_project_settings::resolve_himbaechel_xilinx_device(cfg.device, cfg.package);
@@ -1659,6 +1692,9 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 								pnr_args += " --pre-pack " + fs_utils::escape_shell_arg(auto_pins.string());
 							}
 						}
+						if (!requested_fasm_file.empty()) {
+							pnr_args += " -o " + fs_utils::escape_shell_arg("fasm=" + requested_fasm_file.string());
+						}
 					} else {
 						pnr_args += " --chipdb " + fs_utils::escape_shell_arg(xc7_chipdb);
 						if (!cfg.pcf_file.empty()) {
@@ -1677,6 +1713,9 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 							        synth_json.string(), target_mod, auto_xdc.string())) {
 								pnr_args += " --xdc " + fs_utils::escape_shell_arg(auto_xdc.string());
 							}
+						}
+						if (!requested_fasm_file.empty()) {
+							pnr_args += " --fasm " + fs_utils::escape_shell_arg(requested_fasm_file.string());
 						}
 					}
 					if (cfg.freq_mhz > 0.0) {
@@ -1736,6 +1775,12 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 				combined_raw_log += "=== Command: " + full_pnr_cmd + "\n";
 				combined_raw_log += "================================================================================\n";
 				combined_raw_log += p_out + "\n";
+				if (is_xc7_target) {
+					xdc_hints_md = verilog::fpga_project_settings::format_xdc_unsupported_hints(p_out);
+					if (!requested_fasm_file.empty() && fs::exists(requested_fasm_file, ec_rm)) {
+						fasm_output_path = requested_fasm_file.string();
+					}
+				}
 
 				p_diag = parse_nextpnr_output(p_out);
 				pnr_ok = fs::exists(timing_json) && p_diag.errors.empty();
@@ -1825,6 +1870,13 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 	}
 	out += std::format("- **Diagnostics Summary**: {} error(s), {} correctness/synthesis warning(s), {} style/unused note(s), {} inferred latch note(s), {}\n",
 	                   p_diag.errors.size(), corr_warnings, v_diag.style_warnings.size(), y_diag.latch_notes.size(), loop_summary);
+
+	if (!fasm_output_path.empty()) {
+		out += std::format("- **FASM Output**: `{}`\n", fasm_output_path);
+	}
+	if (!xdc_hints_md.empty()) {
+		out += "\n" + xdc_hints_md;
+	}
 
 	if (!p_diag.errors.empty()) {
 		out += "\n## Place-and-Route Errors\n\n";

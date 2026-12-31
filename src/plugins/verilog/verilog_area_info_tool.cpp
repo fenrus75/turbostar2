@@ -187,6 +187,11 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 		if (all_sources.empty() && scan_root != fs::path(project_root)) {
 			all_sources = verilog::verilog_module_scanner::find_synthesizable_files(project_root);
 		}
+		for (const auto &extra : verilog::fpga_project_settings::expand_extra_sources(project_root, cfg.extra_sources)) {
+			if (std::find(all_sources.begin(), all_sources.end(), extra) == all_sources.end()) {
+				all_sources.push_back(extra);
+			}
+		}
 		if (!args_.safe_file.empty()) {
 			if (std::find(all_sources.begin(), all_sources.end(), args_.safe_file) == all_sources.end()) {
 				all_sources.push_back(args_.safe_file);
@@ -412,10 +417,14 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 					    "abc -lut 4 -dress; flatten; opt_clean; write_json {}",
 					    target_mod, q_out_json);
 				}
+				const std::string mapped_xc7_libs =
+				    verilog::fpga_project_settings::is_xc7_target(effective_target)
+				        ? verilog::fpga_project_settings::format_yosys_xilinx_lib_flags(yosys_bin)
+				        : std::string{};
 				const std::string read_cmd =
 				    use_slang
-				        ? std::format("read_slang --single-unit{}{}{} --top {}{}",
-				                      effective_no_flatten ? " --keep-hierarchy" : "", inc_flags,
+				        ? std::format("read_slang --single-unit{}{}{}{} --top {}{}",
+				                      effective_no_flatten ? " --keep-hierarchy" : "", inc_flags, mapped_xc7_libs,
 				                      slang_param_flags, target_mod, file_args)
 				        : std::format("read_verilog -sv{}{}{}", inc_flags, file_args, chparam_cmds);
 				const std::string cmd = std::format(
@@ -481,10 +490,14 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 			handle.set_stage(std::format("Scanning RTL area smells ({})", target_mod));
 			std::string quoted_pre_abc;
 			if (verilog::fpga_project_settings::quote_yosys_path(pre_abc_json.string(), quoted_pre_abc, qerr)) {
+				const std::string smell_xc7_libs =
+				    verilog::fpga_project_settings::is_xc7_target(effective_target)
+				        ? verilog::fpga_project_settings::format_yosys_xilinx_lib_flags(yosys_bin)
+				        : std::string{};
 				const std::string read_cmd =
 				    use_slang
-				        ? std::format("read_slang --single-unit --keep-hierarchy{}{} --top {}{}",
-				                      yosys_inc_flags, slang_param_flags, target_mod, yosys_file_args)
+				        ? std::format("read_slang --single-unit --keep-hierarchy{}{}{} --top {}{}",
+				                      yosys_inc_flags, smell_xc7_libs, slang_param_flags, target_mod, yosys_file_args)
 				        : std::format("read_verilog -sv{}{}{}", yosys_inc_flags, yosys_file_args, chparam_cmds);
 				// Run opt_muxtree + opt_dff + opt_expr before dumping so `if (rst)` muxes absorb into
 				// FF reset pins and identity/dead decode branches collapse before line-weight estimation.
@@ -726,10 +739,14 @@ std::string verilog_area_info_tool::execute_with_handle(agentlib::tool_context &
 					    "abc -lut 4 -dress; flatten; opt_clean; write_json {}",
 					    synth_target_mod, q_base_json);
 				}
+				const std::string base_xc7_libs =
+				    verilog::fpga_project_settings::is_xc7_target(effective_target)
+				        ? verilog::fpga_project_settings::format_yosys_xilinx_lib_flags(synth_yosys_bin)
+				        : std::string{};
 				const std::string read_cmd =
 				    synth_use_slang
-				        ? std::format("read_slang --single-unit{}{}{} --top {}{}",
-				                      synth_no_flatten ? " --keep-hierarchy" : "", base_inc_flags,
+				        ? std::format("read_slang --single-unit{}{}{}{} --top {}{}",
+				                      synth_no_flatten ? " --keep-hierarchy" : "", base_inc_flags, base_xc7_libs,
 				                      synth_slang_param_flags, synth_target_mod, base_file_args)
 				        : std::format("read_verilog -sv{}{}{}", base_inc_flags, base_file_args, synth_chparam_cmds);
 				const std::string cmd = std::format(

@@ -49,7 +49,7 @@ nlohmann::json verilog_project_settings_validator::get_parameters_schema() const
 			}},
 			{"pcf_file", {
 				{"type", "string"},
-				{"description", "Path to physical pin constraint file (*.pcf), e.g. 'pcf/cu.pcf'."}
+				{"description", "Path to physical pin constraint file (*.pcf for iCE40, *.lpf for ECP5, *.xdc for Artix-7/XC7), e.g. 'constraints/alchitry_au_plus.xdc'. Aliases: xdc_file, lpf_file, constraint_file."}
 			}},
 			{"sv_path", {
 				{"type", "string"},
@@ -103,6 +103,11 @@ nlohmann::json verilog_project_settings_validator::get_parameters_schema() const
 			{"project_name", {
 				{"type", "string"},
 				{"description", "Optional (with init=true). Project name substituted for @@PROJECT_NAME@@ in AGENTS.md (defaults to workspace directory name)."}
+			}},
+			{"extra_sources", {
+				{"type", "array"},
+				{"items", {{"type", "string"}}},
+				{"description", "Optional list of project-relative board top-level or vendored IP files/directories outside sv_path (e.g. ['boards/alchitry_au_plus', 'ip/uberddr3']) to include in Yosys synthesis, PnR, and area analysis without pulling them into unit testbenches or formal runs. Pass [] to clear."}
 			}}
 		}},
 		{"required", nlohmann::json::array()}
@@ -116,6 +121,12 @@ std::unordered_map<std::string, std::string> verilog_project_settings_validator:
 		{"sby", "sby_path"},
 		{"Init", "init"},
 		{"scaffold", "init"},
+		{"xdc_file", "pcf_file"},
+		{"xdc", "pcf_file"},
+		{"lpf_file", "pcf_file"},
+		{"constraint_file", "pcf_file"},
+		{"synth_sources", "extra_sources"},
+		{"board_sources", "extra_sources"},
 	};
 }
 
@@ -279,6 +290,23 @@ bool verilog_project_settings_validator::validate_args_impl(const nlohmann::json
 		}
 		args_.project_name = untrusted_name;
 	}
+	if (untrusted_args.contains("extra_sources") && untrusted_args["extra_sources"].is_array()) {
+		std::vector<std::string> validated_extra;
+		for (const auto &item : untrusted_args["extra_sources"]) {
+			if (!item.is_string()) {
+				out_error = "All entries in 'extra_sources' must be strings";
+				return false;
+			}
+			std::string untrusted_src = item.get<std::string>();
+			if (untrusted_src.empty()) continue;
+			std::string safe_src;
+			if (!ctx.fs_security.validate_access(untrusted_src, agentlib::access_type::read, safe_src, out_error)) {
+				return false;
+			}
+			validated_extra.push_back(untrusted_src);
+		}
+		args_.extra_sources = std::move(validated_extra);
+	}
 
 	const bool is_set_action = args_.init || (args_.action == "set") ||
 	                           !args_.target.empty() || !args_.device.empty() || args_.package.has_value() ||
@@ -286,7 +314,8 @@ bool verilog_project_settings_validator::validate_args_impl(const nlohmann::json
 	                           args_.sv_path.has_value() || args_.yosys_synth_args.has_value() ||
 	                           args_.nextpnr_args.has_value() || args_.sby_path.has_value() ||
 	                           !args_.toggle_info.empty() || args_.port_depth_goal.has_value() ||
-	                           args_.no_flatten.has_value() || args_.no_abc9.has_value();
+	                           args_.no_flatten.has_value() || args_.no_abc9.has_value() ||
+	                           args_.extra_sources.has_value();
 	if (is_set_action) {
 		std::string safe_cfg;
 		if (!ctx.fs_security.validate_access("turbostar.json", agentlib::access_type::write, safe_cfg, out_error)) {

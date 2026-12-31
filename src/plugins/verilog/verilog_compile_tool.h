@@ -19,6 +19,7 @@ struct verilog_compile_args {
 	bool lint_only{false};
 	bool synth_only{false};
 	bool style{false};
+	bool emit_fasm{false};          // For XC7/Artix-7: emit .fasm from nextpnr-himbaechel / nextpnr-xilinx
 	std::optional<bool> no_flatten; // Overrides turbostar.json fpga.no_flatten when set
 	std::optional<bool> no_abc9;    // Overrides turbostar.json fpga.no_abc9 when set
 	std::string requested_output_file{"tmp://synthesis.log"};
