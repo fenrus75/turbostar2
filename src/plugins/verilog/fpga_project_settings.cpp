@@ -424,17 +424,16 @@ std::vector<std::string> fpga_project_settings::find_yosys_xilinx_cell_libs(std:
 	return libs;
 }
 
-std::string fpga_project_settings::format_yosys_xilinx_lib_flags(std::string_view yosys_bin)
+std::string_view fpga_project_settings::yosys_xilinx_pre_read_cmd(std::string_view target) noexcept
 {
-	const auto libs = find_yosys_xilinx_cell_libs(yosys_bin);
-	std::string out;
-	for (const auto &lib : libs) {
-		std::string quoted, qerr;
-		if (quote_yosys_path(lib, quoted, qerr)) {
-			out += " -v " + quoted;
-		}
-	}
-	return out;
+	return is_xc7_target(target)
+	           ? std::string_view("read_verilog -lib -specify +/xilinx/cells_sim.v +/xilinx/cells_xtra.v; ")
+	           : std::string_view{};
+}
+
+std::string_view fpga_project_settings::yosys_xilinx_slang_flags(std::string_view target) noexcept
+{
+	return is_xc7_target(target) ? std::string_view(" -Wno-undefined-param-override") : std::string_view{};
 }
 
 std::vector<std::string> fpga_project_settings::expand_extra_sources(

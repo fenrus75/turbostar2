@@ -169,8 +169,17 @@ public:
 	// elaborate PLLE2_BASE, BUFG, ISERDESE2, OSERDESE2, IDELAYE2, IDELAYCTRL, OBUFDS, IOBUFDS, etc.
 	[[nodiscard]] static std::vector<std::string> find_yosys_xilinx_cell_libs(std::string_view yosys_bin);
 
-	// Format `-v <cells_sim.v> -v <cells_xtra.v>` flags for Yosys `read_slang` (or empty if not found).
-	[[nodiscard]] static std::string format_yosys_xilinx_lib_flags(std::string_view yosys_bin);
+	// Return the Yosys pre-read command that loads Xilinx 7-Series primitives as true Yosys blackboxes
+	// (`read_verilog -lib -specify +/xilinx/cells_sim.v +/xilinx/cells_xtra.v; `) for xc7 targets,
+	// or empty string for non-xc7 targets. Using `read_verilog -lib` before `read_slang` (instead of
+	// passing `-v cells_xtra.v` to `read_slang`) prevents `read_slang` from elaborating PLLE2_BASE,
+	// ISERDESE2, OSERDESE2, IDELAYE2, IDELAYCTRL, OBUFDS, IOBUFDS as empty regular modules that
+	// `opt_clean` would prune.
+	[[nodiscard]] static std::string_view yosys_xilinx_pre_read_cmd(std::string_view target) noexcept;
+
+	// Return extra `read_slang` flags needed when Xilinx blackboxes are pre-loaded via `read_verilog -lib`
+	// (` -Wno-undefined-param-override`) for xc7 targets, or empty string otherwise.
+	[[nodiscard]] static std::string_view yosys_xilinx_slang_flags(std::string_view target) noexcept;
 
 	// Expand project-relative `extra_sources` entries (files or directories) into deduplicated
 	// synthesizable `.sv`/`.v` file paths inside `project_root`.

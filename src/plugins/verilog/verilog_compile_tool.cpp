@@ -1327,15 +1327,13 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 		}
 		yosys_file_args += " " + quoted_src;
 	}
-	const std::string xc7_slang_lib_flags =
-	    verilog::fpga_project_settings::is_xc7_target(cfg.target)
-	        ? verilog::fpga_project_settings::format_yosys_xilinx_lib_flags(yosys_bin)
-	        : std::string{};
+	const std::string_view xc7_pre_read = verilog::fpga_project_settings::yosys_xilinx_pre_read_cmd(cfg.target);
+	const std::string_view xc7_slang_flags = verilog::fpga_project_settings::yosys_xilinx_slang_flags(cfg.target);
 	const std::string yosys_read_cmd =
 	    use_slang
-	        ? std::format("read_slang --single-unit{}{}{} --top {}{}",
-	                      effective_no_flatten ? " --keep-hierarchy" : "", yosys_inc_flags, xc7_slang_lib_flags,
-	                      target_mod, yosys_file_args)
+	        ? std::format("{}read_slang --single-unit{}{}{} --top {}{}",
+	                      xc7_pre_read, effective_no_flatten ? " --keep-hierarchy" : "", yosys_inc_flags,
+	                      xc7_slang_flags, target_mod, yosys_file_args)
 	        : std::format("read_verilog -sv{}{}", yosys_inc_flags, yosys_file_args);
 	const std::string yosys_module_flag(
 	    use_slang ? verilog::fpga_project_settings::yosys_slang_cli_flag(yosys_bin) : std::string_view{});
