@@ -1469,6 +1469,54 @@ fpga_system_tools fpga_project_settings::detect_system_tools(std::string_view co
 	// Optional hardware-in-the-loop & ecosystem tools
 	tools.icepack_path = find_eda_tool("icepack");
 	tools.ecppack_path = find_eda_tool("ecppack");
+	tools.xc7frames2bit_path = find_eda_tool("xc7frames2bit");
+	tools.fasm2frames_path = find_eda_tool("fasm2frames");
+	{
+		std::error_code ec;
+		const char *home = std::getenv("HOME");
+		if (tools.fasm2frames_path.empty()) {
+			std::vector<fs::path> f2f_cands;
+			if (const char *env_xray = std::getenv("PRJXRAY_DIR"); env_xray && *env_xray) {
+				f2f_cands.push_back(fs::path(env_xray) / "utils" / "fasm2frames.py");
+			}
+			if (home && *home) {
+				f2f_cands.push_back(fs::path(home) / "git" / "prjxray" / "utils" / "fasm2frames.py");
+				f2f_cands.push_back(fs::path(home) / ".local" / "share" / "prjxray" / "utils" / "fasm2frames.py");
+			}
+			f2f_cands.emplace_back("/usr/share/prjxray/utils/fasm2frames.py");
+			f2f_cands.emplace_back("/usr/local/share/prjxray/utils/fasm2frames.py");
+			for (const auto &c : f2f_cands) {
+				if (fs::is_regular_file(c, ec)) {
+					tools.fasm2frames_path = c.string();
+					break;
+				}
+				ec.clear();
+			}
+		}
+		std::vector<fs::path> db_cands;
+		if (const char *env_db = std::getenv("PRJXRAY_DB"); env_db && *env_db) {
+			db_cands.emplace_back(env_db);
+		}
+		if (const char *env_db_dir = std::getenv("PRJXRAY_DB_DIR"); env_db_dir && *env_db_dir) {
+			db_cands.emplace_back(env_db_dir);
+		}
+		if (home && *home) {
+			db_cands.push_back(fs::path(home) / "git" / "prjxray-db");
+			db_cands.push_back(fs::path(home) / ".local" / "share" / "prjxray-db");
+		}
+		db_cands.emplace_back("/usr/share/prjxray/database");
+		db_cands.emplace_back("/usr/local/share/prjxray/database");
+		for (const auto &d : db_cands) {
+			if (fs::is_directory(d, ec) &&
+			    (fs::is_directory(d / "artix7", ec) || fs::is_directory(d / "spartan7", ec) ||
+			     fs::is_directory(d / "zynq7", ec) || fs::is_regular_file(d / "settings.sh", ec) ||
+			     d.filename() == "artix7" || d.filename() == "spartan7" || d.filename() == "zynq7")) {
+				tools.prjxray_db_dir = d.string();
+				break;
+			}
+			ec.clear();
+		}
+	}
 	tools.openfpgaloader_path = find_eda_tool("openFPGALoader");
 	tools.verible_lint_path = find_eda_tool("verible-verilog-lint");
 	tools.svlint_path = find_eda_tool("svlint");
@@ -2321,6 +2369,8 @@ std::string fpga_project_settings::format_summary(const fpga_target_config &cfg,
 	add_opt("eqy", tools.eqy_path);
 	add_opt("icepack", tools.icepack_path);
 	add_opt("ecppack", tools.ecppack_path);
+	add_opt("xc7frames2bit", tools.xc7frames2bit_path);
+	add_opt("fasm2frames", tools.fasm2frames_path);
 	add_opt("openFPGALoader", tools.openfpgaloader_path);
 	add_opt("verible-verilog-lint", tools.verible_lint_path);
 	add_opt("svlint", tools.svlint_path);
@@ -2333,6 +2383,24 @@ std::string fpga_project_settings::format_summary(const fpga_target_config &cfg,
 			opt_str += optional_tools[i];
 		}
 		md += std::format("- **Optional / Ecosystem Tools**: {}\n", opt_str);
+	}
+	if (!tools.xc7frames2bit_path.empty() || !tools.fasm2frames_path.empty() || !tools.prjxray_db_dir.empty()) {
+		std::vector<std::string> xray_parts;
+		if (!tools.fasm2frames_path.empty()) {
+			xray_parts.push_back(std::format("`fasm2frames` (`{}`)", tools.fasm2frames_path));
+		}
+		if (!tools.xc7frames2bit_path.empty()) {
+			xray_parts.push_back(std::format("`xc7frames2bit` (`{}`)", tools.xc7frames2bit_path));
+		}
+		if (!tools.prjxray_db_dir.empty()) {
+			xray_parts.push_back(std::format("db (`{}`)", tools.prjxray_db_dir));
+		}
+		std::string joined;
+		for (size_t i = 0; i < xray_parts.size(); ++i) {
+			if (i > 0) joined += ", ";
+			joined += xray_parts[i];
+		}
+		md += std::format("- **Project X-Ray (XC7 Bitstream)**: {}\n", joined);
 	}
 
 	// Open-source ASIC timing, physical implementation, and installed PDK summary

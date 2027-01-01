@@ -93,6 +93,9 @@ struct fpga_system_tools {
 	// Optional hardware-in-the-loop & ecosystem tools
 	std::string icepack_path;
 	std::string ecppack_path;
+	std::string xc7frames2bit_path; // Project X-Ray frames -> .bit packer for Xilinx 7-Series
+	std::string fasm2frames_path;   // Project X-Ray fasm2frames (executable or utils/fasm2frames.py)
+	std::string prjxray_db_dir;     // Project X-Ray database root (containing artix7/, spartan7/, zynq7/, kintex7/)
 	std::string openfpgaloader_path;
 	std::string verible_lint_path;
 	std::string svlint_path;
