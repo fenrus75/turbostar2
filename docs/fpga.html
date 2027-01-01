@@ -162,7 +162,7 @@
         <ul class="detail-list">
           <li><strong>Automatic Hierarchy Isolation:</strong> Pass <code>module="cpu"</code> and Turbostar automatically scopes the module's hierarchy across the RTL tree, resolves dependencies, and excludes unrelated testbenches—preventing duplicate symbol errors.</li>
           <li><strong>Structured Diagnostic Reporting:</strong> Compiler logs are cleanly separated into synthesis hazards vs. style and unused resource notes (<code>UNUSEDPARAM</code>, <code>UNUSEDSIGNAL</code>, <code>PINMISSING</code>) with exact <code>file.sv:line</code> locations.</li>
-          <li><strong>Fast Inner Loop to Full PnR:</strong> Use <code>lint_only=true</code> for lightning-fast sub-second syntax checks during coding, then run full synthesis + <code>nextpnr</code> place-and-route with cell statistics before committing.</li>
+          <li><strong>Fast Inner Loop to Full PnR &amp; Bitstream:</strong> Use <code>lint_only=true</code> for sub-second syntax checks during coding, then run full synthesis + best-of-N parallel <code>nextpnr</code> placement (<code>seeds=3</code>) and pack flashable bitstreams with <code>emit_bitstream=true</code>&mdash;including Artix-7 / XC7 via <code>nextpnr-himbaechel</code> + Project X-Ray (<code>fasm2frames</code> + <code>xc7frames2bit</code>), native <code>PLLE2_*</code>/<code>MMCME2_*</code>/<code>IDELAYE2</code> <code>parameter real</code> preservation, and optional fail-closed <code>post_fasm_script</code> board safety hooks.</li>
         </ul>
       </div>
       <div class="detail-visual">
@@ -480,7 +480,7 @@ Max Internal Reg -&gt; Reg Depth: 25
         </p>
         <ul class="detail-list">
           <li><strong>Timing &amp; In-Place Port Annotations (<code>timing</code> / default):</strong> Run <code>turbostar-verilog -m alu_mod</code> for instant LUT depth tables, <code>--pnr</code> for multi-seed Yosys + <code>nextpnr</code> physical timing closure, or <code>-u, --update</code> to write aligned <code>// [timing: ...]</code> port annotations directly in <code>.sv</code> files.</li>
-          <li><strong>Project Setup, Compile &amp; Simulate (<code>config</code>, <code>compile</code>, <code>sim</code>):</strong> Populate <code>turbostar.json</code> and register testbenches via <code>turbostar-verilog config --target ice40 --device hx8k --top main</code>, lint/synthesize with <code>compile</code>, and run simulations with <code>sim</code>.</li>
+          <li><strong>Project Setup, Compile &amp; Bitstream (<code>init</code>, <code>config</code>, <code>compile</code>, <code>sim</code>):</strong> Scaffold new projects with <code>init</code>, configure <code>turbostar.json</code> via <code>config</code>, run lint/synthesis/multi-seed PnR and pack flashable bitstreams with <code>compile --emit-bitstream --seeds 3</code>, and run simulations with <code>sim</code>.</li>
           <li><strong>VCD Waveform Inspection (<code>vcd-*</code>):</strong> Inspect and debug simulation dumps from the command line with <code>vcd-info</code>, <code>vcd-wave</code>, <code>vcd-search</code>, <code>vcd-compare</code>, <code>vcd-trace</code>, <code>vcd-labels</code>, and <code>vcd-qualifier</code>—all rendered with UTF-8 box-drawing tables.</li>
         </ul>
         <a href="turbostar-verilog.html" class="btn btn-primary" id="btn-cli-getting-started">Getting Started with turbostar-verilog &rarr;</a>
@@ -590,9 +590,9 @@ Max Internal Reg -&gt; Reg Depth: 25
           <h3 class="card-title">Lint, Synthesis &amp; Config</h3>
           <p class="card-desc">Fast static verification and persistent FPGA target configuration without manual Makefiles.</p>
           <ul class="detail-list" style="margin-bottom: 1rem;">
-            <li><code>verilog_compile</code>: Dual Verilator lint (<code>lint_only=true</code> in ~0.13s) + Yosys synthesis with submodule scoping.</li>
+            <li><code>verilog_compile</code>: Dual Verilator lint (<code>lint_only=true</code> in ~0.13s), Yosys synthesis (with Xilinx 7-Series unisim blackbox + <code>parameter real</code> preservation), best-of-N parallel <code>nextpnr</code> placement (<code>seeds=N</code>), and unified bitstream packing (<code>emit_bitstream=true</code> for iCE40, ECP5, and Artix-7 via Project X-Ray).</li>
             <li><code>verilog_project_map</code>: Instant RTL hierarchy tree with module ports, parameters, testbench bindings, and formal status.</li>
-            <li><code>verilog_project_settings</code>: Inspect host EDA toolchain status (Verilator, <code>verilator_coverage</code>, C++ build tools, Yosys, installed <code>nextpnr</code> targets, SymbiYosys <code>sby</code>, SMT solvers, optional tools, versions, paths, and remediation hints) and configure target FPGA family, part, package, top module, target clock MHz, and optional <code>sby_path</code>.</li>
+            <li><code>verilog_project_settings</code>: Inspect host EDA toolchain status (Verilator, Yosys, <code>nextpnr</code> / <code>nextpnr-himbaechel</code>, Project X-Ray, SymbiYosys <code>sby</code>, OpenSTA, ASIC PDKs) and configure target family, part, constraints (<code>.pcf</code>/<code>.lpf</code>/<code>.xdc</code>), <code>extra_sources</code>, and fail-closed <code>post_fasm_script</code> hooks.</li>
           </ul>
         </article>
 
@@ -744,7 +744,7 @@ Max Internal Reg -&gt; Reg Depth: 25
             <li><strong>Lint &amp; Simulation:</strong> <code>verilator</code>.</li>
             <li><strong>Formal Verification (Optional):</strong> <code>sby</code> (SymbiYosys), Yosys with <code>slang</code>, and an SMT solver (<code>bitwuzla</code>, <code>yices-smt2</code>, or <code>z3</code>) via OSS CAD Suite (auto-detected from <code>PATH</code> or <code>fpga.sby_path</code> in <code>turbostar.json</code>).</li>
             <li><strong>Synthesis &amp; Logic Depth:</strong> <code>yosys</code> (supports generic gate synthesis plus <code>ice40</code>, <code>ecp5</code>, <code>gowin</code>, and <code>xilinx</code> targets).</li>
-            <li><strong>Physical Place &amp; Route:</strong> <code>nextpnr-ice40</code>, <code>nextpnr-ecp5</code>, or <code>nextpnr-gowin</code> alongside <code>fpga-icestorm</code> / <code>prjtrellis</code>.</li>
+            <li><strong>Physical Place &amp; Route &amp; Bitstream:</strong> <code>nextpnr-ice40</code> (<code>fpga-icestorm</code>), <code>nextpnr-ecp5</code> (<code>prjtrellis</code>), <code>nextpnr-gowin</code>, or <code>nextpnr-himbaechel</code> (Xilinx 7-Series / Artix-7 with Project X-Ray <code>fasm2frames</code> + <code>xc7frames2bit</code> + <code>prjxray-db</code>).</li>
           </ul>
         </div>
 
