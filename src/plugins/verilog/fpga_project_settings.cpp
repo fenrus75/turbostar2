@@ -461,7 +461,15 @@ std::string fpga_project_settings::yosys_xilinx_slang_flags(std::string_view tar
 	ec.clear();
 	const fs::path slang_xtra = cache_dir / "yosys_xilinx_cells_xtra_slang.v";
 
+	const std::string expected_header = std::format("// turbostar-source: {}", xtra_path);
 	bool need_gen = !fs::is_regular_file(slang_xtra, ec);
+	if (!need_gen) {
+		std::ifstream hdr_in(slang_xtra);
+		std::string first_line;
+		if (!std::getline(hdr_in, first_line) || first_line != expected_header) {
+			need_gen = true;
+		}
+	}
 	if (!need_gen) {
 		auto src_t = fs::last_write_time(xtra_path, ec);
 		auto dst_t = fs::last_write_time(slang_xtra, ec);
@@ -476,6 +484,7 @@ std::string fpga_project_settings::yosys_xilinx_slang_flags(std::string_view tar
 			const fs::path tmp_out = cache_dir / std::format("yosys_xilinx_cells_xtra_slang.{}.tmp",
 			                                                 static_cast<long>(getpid()));
 			std::ofstream ofs(tmp_out, std::ios::binary | std::ios::trunc);
+			ofs << expected_header << "\n";
 			std::string line;
 			while (std::getline(ifs, line)) {
 				if (line.find("parameter real ") != std::string::npos) {

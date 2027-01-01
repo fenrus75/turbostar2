@@ -1337,9 +1337,9 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 	              : std::string{};
 	const std::string yosys_read_cmd =
 	    use_slang
-	        ? std::format("{}read_slang --single-unit{}{}{} --top {}{}; {}",
+	        ? std::format("{}read_slang --single-unit{}{}{} --top {}{}",
 	                      xc7_pre_read, effective_no_flatten ? " --keep-hierarchy" : "", yosys_inc_flags,
-	                      xc7_slang_flags, target_mod, yosys_file_args, xc7_real_setparam)
+	                      xc7_slang_flags, target_mod, yosys_file_args)
 	        : std::format("read_verilog -sv{}{}", yosys_inc_flags, yosys_file_args);
 	const std::string yosys_module_flag(
 	    use_slang ? verilog::fpga_project_settings::yosys_slang_cli_flag(yosys_bin) : std::string_view{});
@@ -1389,7 +1389,7 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 		std::string yosys_cmd = std::format("{}{} -p {}",
 		                                    fs_utils::escape_shell_arg(yosys_bin),
 		                                    yosys_module_flag,
-		                                    fs_utils::escape_shell_arg(std::format("{}; {}", yosys_read_cmd, synth_pass)));
+		                                    fs_utils::escape_shell_arg(std::format("{}; {}{}", yosys_read_cmd, xc7_real_setparam, synth_pass)));
 
 		y_out = fs_utils::execute_command_sync(yosys_cmd, args_.timeout_sec, [&handle]() { return handle.is_cancelled(); });
 		combined_raw_log += "================================================================================\n";

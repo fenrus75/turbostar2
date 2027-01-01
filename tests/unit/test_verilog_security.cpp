@@ -3042,6 +3042,81 @@ void test_xc7_real_params_prjxray_and_bitstream_options(const fs::path &tmp_dir)
 	tools::verilog_compile_validator c_val;
 	assert(c_val.validate_args(nlohmann::json{{"emit_bitstream", true}, {"seed", 3}, {"seeds", 4}}, ctx, err));
 	assert(c_val.validate_args(nlohmann::json{{"bitstream", true}, {"num_seeds", 2}}, ctx, err));
+
+	// 5. Regression: OOC Stage 0 must run `setparam` for XC7 `parameter real` overrides AFTER
+	//    `hierarchy -check`, otherwise `hierarchy` rejects parameters stripped from `cells_xtra_slang.v`
+	//    (e.g. REF_JITTER1, CLKOUT3_PHASE) before `synth_xilinx` loads the full `cells_xtra.v`.
+	auto sys_tools = verilog::fpga_project_settings::detect_system_tools("", /*probe_versions=*/true);
+	if (!sys_tools.yosys_path.empty() && sys_tools.yosys_has_slang) {
+		// Use a workspace-visible directory (systemd sandbox uses private /tmp)
+		const fs::path ooc_work = fs::current_path() / std::format(".turbostar_xc7_ooc_test_{}", static_cast<long>(getpid()));
+		fs::remove_all(ooc_work, ec);
+		fs::create_directories(ooc_work, ec);
+		const fs::path ooc_sv = ooc_work / "ooc_pll_top.sv";
+		write_text_file(ooc_sv,
+		                "module sub_cnt_a(input logic clk, output logic [7:0] q);\n"
+		                "  always_ff @(posedge clk) q <= q + 8'd1;\n"
+		                "endmodule\n"
+		                "module sub_cnt_b(input logic clk, output logic [7:0] q);\n"
+		                "  always_ff @(posedge clk) q <= q + 8'd3;\n"
+		                "endmodule\n"
+		                "module ooc_pll_top(input logic clk, output logic [7:0] q);\n"
+		                "  logic clk_i, fb, clk90, clk90_buf;\n"
+		                "  logic [7:0] qa, qb;\n"
+		                "  IBUF u_ib (.I(clk), .O(clk_i));\n"
+		                "  PLLE2_BASE #(\n"
+		                "    .BANDWIDTH(\"OPTIMIZED\"),\n"
+		                "    .CLKFBOUT_MULT(10),\n"
+		                "    .CLKIN1_PERIOD(10.0),\n"
+		                "    .DIVCLK_DIVIDE(1),\n"
+		                "    .CLKOUT3_DIVIDE(3),\n"
+		                "    .CLKOUT3_PHASE(90.0),\n"
+		                "    .CLKOUT3_DUTY_CYCLE(0.5),\n"
+		                "    .REF_JITTER1(0.01)\n"
+		                "  ) u_pll (\n"
+		                "    .CLKIN1(clk_i), .CLKFBIN(fb), .CLKFBOUT(fb), .CLKOUT3(clk90),\n"
+		                "    .RST(1'b0), .PWRDWN(1'b0)\n"
+		                "  );\n"
+		                "  BUFG u_bg (.I(clk90), .O(clk90_buf));\n"
+		                "  sub_cnt_a u_a (.clk(clk90_buf), .q(qa));\n"
+		                "  sub_cnt_b u_b (.clk(clk90_buf), .q(qb));\n"
+		                "  assign q = qa ^ qb;\n"
+		                "endmodule\n");
+		const fs::path out_json = ooc_work / "ooc_pll_top.json";
+		const std::vector<std::string> ooc_srcs = {ooc_sv.string()};
+		verilog::yosys_ooc_result ooc_res;
+		bool ok = verilog::yosys_ooc_synthesizer::synthesize(
+		    verilog::yosys_ooc_options{
+		        .yosys_bin = sys_tools.yosys_path,
+		        .use_slang = true,
+		        .yosys_inc_flags = "",
+		        .source_files = ooc_srcs,
+		        .target = "xc7",
+		        .top_module = "ooc_pll_top",
+		        .out_json_path = out_json.string(),
+		        .safe_yosys_args = "",
+		        .no_abc9 = false,
+		        .run_check = false,
+		        .timeout_sec = 60,
+		        .min_ooc_cells = 1,
+		        .cache_dir = (ooc_work / "ooc_cache").string(),
+		        .is_cancelled = {},
+		        .on_progress = {},
+		    },
+		    ooc_res);
+		if (!ok) {
+			std::cerr << "OOC error: " << ooc_res.error << "\n" << ooc_res.combined_log << "\n";
+		}
+		assert(ok);
+		assert(ooc_res.used_ooc);
+		assert(fs::is_regular_file(out_json));
+		std::ifstream ifs(out_json);
+		nlohmann::json j = nlohmann::json::parse(ifs);
+		const auto &pll_params = j["modules"]["ooc_pll_top"]["cells"]["u_pll"]["parameters"];
+		assert(pll_params.at("CLKOUT3_PHASE") == "90.0");
+		assert(pll_params.at("REF_JITTER1") == "0.01");
+		fs::remove_all(ooc_work, ec);
+	}
 }
 
 } // namespace

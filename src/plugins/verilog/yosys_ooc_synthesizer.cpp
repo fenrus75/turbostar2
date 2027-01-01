@@ -425,11 +425,13 @@ bool yosys_ooc_synthesizer::synthesize(const yosys_ooc_options &opts, yosys_ooc_
 	                      yosys_file_args)
 	        : std::format("read_verilog -sv{}{}{}", opts.yosys_inc_flags, yosys_file_args, chparam_cmds);
 	// Write full RTLIL (including pre-loaded Xilinx -lib blackbox/whitebox cells) for Stage 1,
-	// then drop blackbox/whitebox library modules before write_json so simulation processes inside
-	// cells_sim.v whiteboxes (e.g. FDCE) do not make write_json fail.
+	// injecting XC7 `parameter real` values via `setparam` AFTER `hierarchy -check` (so `hierarchy`
+	// does not reject parameters stripped from `cells_xtra_slang.v`), then drop blackbox/whitebox
+	// library modules before `write_json` so simulation processes inside `cells_sim.v` whiteboxes
+	// (e.g. FDCE) do not make `write_json` fail.
 	const std::string elab_script = std::format(
-	    "{}; {}hierarchy -check -top {}; write_rtlil {}; delete =A:blackbox; delete =A:whitebox; write_json {}",
-	    read_cmd, xc7_real_setparam, opts.top_module, quoted_elab_il, quoted_meta_json);
+	    "{}; hierarchy -check -top {}; {}write_rtlil {}; delete =A:blackbox; delete =A:whitebox; write_json {}",
+	    read_cmd, opts.top_module, xc7_real_setparam, quoted_elab_il, quoted_meta_json);
 	const std::string elab_cmd = std::format(
 	    "{}{} -q -p {}",
 	    fs_utils::escape_shell_arg(yosys_bin),
