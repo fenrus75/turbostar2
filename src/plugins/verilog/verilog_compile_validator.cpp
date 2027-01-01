@@ -59,6 +59,18 @@ nlohmann::json verilog_compile_validator::get_parameters_schema() const
 			{"emit_fasm", {
 				{"type", "boolean"},
 				{"description", "Optional (XC7/Artix-7). When true, emit a .fasm file from nextpnr-himbaechel / nextpnr-xilinx into build/<module>.fasm (default: false)."}
+			}},
+			{"emit_bitstream", {
+				{"type", "boolean"},
+				{"description", "Optional. When true, pack a flashable bitstream into build/<module>.bit (XC7 via fasm2frames+xc7frames2bit, ECP5 via ecppack) or build/<module>.bin (iCE40 via icepack). Implies emit_fasm on XC7 and runs fpga.post_fasm_script if configured (default: false)."}
+			}},
+			{"seed", {
+				{"type", "integer"},
+				{"description", "Optional starting placement seed passed to nextpnr --seed (default: 1, range 1..1000000)."}
+			}},
+			{"seeds", {
+				{"type", "integer"},
+				{"description", "Optional number of placement seeds (seed .. seed+seeds-1) to run in parallel, keeping the best-timing result and its FASM/bitstream (default: 1, range 1..8)."}
 			}}
 		}},
 		{"required", nlohmann::json::array()}
@@ -79,7 +91,9 @@ std::unordered_map<std::string, std::string> verilog_compile_validator::get_cust
 		{"style_check", "style"},
 		{"check_style", "style"},
 		{"fasm", "emit_fasm"},
-		{"bitstream", "emit_fasm"}
+		{"bitstream", "emit_bitstream"},
+		{"pack", "emit_bitstream"},
+		{"num_seeds", "seeds"}
 	};
 }
 
@@ -129,6 +143,15 @@ bool verilog_compile_validator::validate_args_impl(const nlohmann::json &untrust
 
 	if (untrusted_args.contains("emit_fasm") && untrusted_args["emit_fasm"].is_boolean()) {
 		args_.emit_fasm = untrusted_args["emit_fasm"].get<bool>();
+	}
+	if (untrusted_args.contains("emit_bitstream") && untrusted_args["emit_bitstream"].is_boolean()) {
+		args_.emit_bitstream = untrusted_args["emit_bitstream"].get<bool>();
+	}
+	if (untrusted_args.contains("seed") && untrusted_args["seed"].is_number_integer()) {
+		args_.seed = std::clamp(untrusted_args["seed"].get<int>(), 1, 1000000);
+	}
+	if (untrusted_args.contains("seeds") && untrusted_args["seeds"].is_number_integer()) {
+		args_.seeds = std::clamp(untrusted_args["seeds"].get<int>(), 1, 8);
 	}
 
 	std::string untrusted_out = "tmp://synthesis.log";

@@ -123,7 +123,9 @@ std::string verilog_project_settings_tool::execute(agentlib::tool_context &ctx)
 	                     args_.port_depth_goal.has_value() ||
 	                     args_.no_flatten.has_value() ||
 	                     args_.no_abc9.has_value() ||
-	                     args_.extra_sources.has_value();
+	                     args_.extra_sources.has_value() ||
+	                     args_.post_fasm_script.has_value() ||
+	                     args_.prjxray_db.has_value();
 
 	if (is_set_action) {
 		if (!args_.target.empty()) cfg.target = args_.target;
@@ -141,6 +143,8 @@ std::string verilog_project_settings_tool::execute(agentlib::tool_context &ctx)
 		if (args_.no_flatten.has_value()) cfg.no_flatten = *args_.no_flatten;
 		if (args_.no_abc9.has_value()) cfg.no_abc9 = *args_.no_abc9;
 		if (args_.extra_sources.has_value()) cfg.extra_sources = *args_.extra_sources;
+		if (args_.post_fasm_script.has_value()) cfg.post_fasm_script = *args_.post_fasm_script;
+		if (args_.prjxray_db.has_value()) cfg.prjxray_db = *args_.prjxray_db;
 
 		// Default PCF if not explicitly cleared and not set when exactly one is present
 		if (!args_.pcf_file.has_value() && cfg.pcf_file.empty() && pcfs.size() == 1) {

@@ -2964,6 +2964,86 @@ void test_xc7_board_xdc_extra_sources_and_unisim_libs(const fs::path &tmp_dir)
 	assert(c_val.validate_args(nlohmann::json{{"fasm", true}}, ctx, err));
 }
 
+void test_xc7_real_params_prjxray_and_bitstream_options(const fs::path &tmp_dir)
+{
+	const fs::path root = tmp_dir / "xc7_bitstream_test";
+	std::error_code ec;
+	fs::remove_all(root, ec);
+	fs::create_directories(root / "boards" / "au", ec);
+	fs::create_directories(root / "prjxray-db" / "artix7" / "xc7a100tftg256-1", ec);
+
+	// 1. yosys_xilinx_real_param_setparam_cmd extracts float parameters from PLLE2_BASE / IDELAYE2
+	//    while skipping comments and non-xc7 targets.
+	const fs::path pll_sv = root / "boards" / "au" / "top.sv";
+	write_text_file(pll_sv,
+	                "// PLLE2_BASE #(.CLKOUT3_PHASE(180.0)) u_commented ();\n"
+	                "module top(input logic clk);\n"
+	                "  /* MMCME2_ADV #(.CLKOUT0_PHASE(45.0)) u_block_comment (); */\n"
+	                "  PLLE2_BASE #(\n"
+	                "    .CLKFBOUT_MULT(10),\n"
+	                "    .CLKIN1_PERIOD(10.0),\n"
+	                "    .CLKOUT3_DIVIDE(3),\n"
+	                "    .CLKOUT3_PHASE(90.0),\n"
+	                "    .CLKOUT3_DUTY_CYCLE(0.5)\n"
+	                "  ) u_pll (.CLKIN1(clk));\n"
+	                "  IDELAYE2 #(.REFCLK_FREQUENCY(200.0)) u_idly ();\n"
+	                "endmodule\n");
+	const std::vector<std::string> srcs = {pll_sv.string()};
+	const std::string setparam_xc7 =
+	    verilog::fpga_project_settings::yosys_xilinx_real_param_setparam_cmd("xc7", srcs);
+	assert(setparam_xc7.find("setparam -set CLKOUT3_PHASE \"90.0\" */c:u_pll */c:*.u_pll %u */t:PLLE2_BASE %i;") != std::string::npos);
+	assert(setparam_xc7.find("setparam -set CLKIN1_PERIOD \"10.0\" */c:u_pll */c:*.u_pll %u */t:PLLE2_BASE %i;") != std::string::npos);
+	assert(setparam_xc7.find("setparam -set CLKOUT3_DUTY_CYCLE \"0.5\" */c:u_pll */c:*.u_pll %u */t:PLLE2_BASE %i;") != std::string::npos);
+	assert(setparam_xc7.find("setparam -set REFCLK_FREQUENCY \"200.0\" */c:u_idly */c:*.u_idly %u */t:IDELAYE2 %i;") != std::string::npos);
+	assert(setparam_xc7.find("u_commented") == std::string::npos);
+	assert(setparam_xc7.find("u_block_comment") == std::string::npos);
+	assert(verilog::fpga_project_settings::yosys_xilinx_real_param_setparam_cmd("ecp5", srcs).empty());
+
+	// 2. resolve_prjxray_family_db resolves both root DB and direct family DB
+	write_text_file(root / "prjxray-db" / "artix7" / "xc7a100tftg256-1" / "part.yaml", "idcode: 0x03631093\n");
+	std::string fam_db, part_yaml;
+	assert(verilog::fpga_project_settings::resolve_prjxray_family_db(
+	    (root / "prjxray-db").string(), "xc7a100tftg256-1", fam_db, part_yaml));
+	assert(fam_db.ends_with("/artix7"));
+	assert(part_yaml.ends_with("/artix7/xc7a100tftg256-1/part.yaml"));
+	assert(verilog::fpga_project_settings::resolve_prjxray_family_db(
+	    (root / "prjxray-db" / "artix7").string(), "xc7a100tftg256-1", fam_db, part_yaml));
+	assert(!verilog::fpga_project_settings::resolve_prjxray_family_db(
+	    (root / "prjxray-db").string(), "xc7a200tfbg484-1", fam_db, part_yaml));
+
+	// 3. post_fasm_script and prjxray_db roundtrip through verilog_project_settings
+	const fs::path hook_sh = root / "boards" / "au" / "check_fasm.sh";
+	write_text_file(hook_sh, "#!/usr/bin/env bash\nexit 0\n");
+
+	agentlib::tool_context ctx;
+	ctx.fs_security.set_working_directory(root.string());
+	ctx.fs_security.add_allowed_root(root, agentlib::access_type::write);
+
+	tools::verilog_project_settings_validator ps_val;
+	std::string err;
+	nlohmann::json set_args = {
+	    {"action", "set"},
+	    {"target", "xc7"},
+	    {"device", "xc7a100t"},
+	    {"package", "ftg256-1"},
+	    {"post_fasm_script", "boards/au/check_fasm.sh"},
+	    {"prjxray_db", (root / "prjxray-db").string()},
+	};
+	assert(ps_val.validate_args(set_args, ctx, err));
+	auto ps_tool = ps_val.create_tool(set_args);
+	(void)ps_tool->execute(ctx);
+
+	verilog::fpga_target_config loaded;
+	assert(verilog::fpga_project_settings::load_from_project(root.string(), loaded, err));
+	assert(loaded.post_fasm_script == "boards/au/check_fasm.sh");
+	assert(loaded.prjxray_db == (root / "prjxray-db").string());
+
+	// 4. verilog_compile_validator accepts emit_bitstream, bitstream alias, seed, and seeds
+	tools::verilog_compile_validator c_val;
+	assert(c_val.validate_args(nlohmann::json{{"emit_bitstream", true}, {"seed", 3}, {"seeds", 4}}, ctx, err));
+	assert(c_val.validate_args(nlohmann::json{{"bitstream", true}, {"num_seeds", 2}}, ctx, err));
+}
+
 } // namespace
 
 int main()
@@ -3008,6 +3088,7 @@ int main()
 	test_systemverilog_project_init(tmp_dir);
 	test_sim_build_cache_include_invalidation(tmp_dir);
 	test_xc7_board_xdc_extra_sources_and_unisim_libs(tmp_dir);
+	test_xc7_real_params_prjxray_and_bitstream_options(tmp_dir);
 
 	fs::remove_all(tmp_dir, ec);
 	std::cout << "All test_verilog_security tests passed!\n";

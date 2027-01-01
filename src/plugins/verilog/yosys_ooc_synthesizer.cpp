@@ -415,6 +415,9 @@ bool yosys_ooc_synthesizer::synthesize(const yosys_ooc_options &opts, yosys_ooc_
 
 	const std::string_view xc7_pre_read = fpga_project_settings::yosys_xilinx_pre_read_cmd(opts.target);
 	const std::string xc7_slang_flags = fpga_project_settings::yosys_xilinx_slang_flags(opts.target, yosys_bin);
+	const std::string xc7_real_setparam =
+	    opts.use_slang ? fpga_project_settings::yosys_xilinx_real_param_setparam_cmd(opts.target, opts.source_files)
+	                   : std::string{};
 	const std::string read_cmd =
 	    opts.use_slang
 	        ? std::format("{}read_slang --single-unit --keep-hierarchy{}{}{} --top {}{}",
@@ -425,8 +428,8 @@ bool yosys_ooc_synthesizer::synthesize(const yosys_ooc_options &opts, yosys_ooc_
 	// then drop blackbox/whitebox library modules before write_json so simulation processes inside
 	// cells_sim.v whiteboxes (e.g. FDCE) do not make write_json fail.
 	const std::string elab_script = std::format(
-	    "{}; hierarchy -check -top {}; write_rtlil {}; delete =A:blackbox; delete =A:whitebox; write_json {}",
-	    read_cmd, opts.top_module, quoted_elab_il, quoted_meta_json);
+	    "{}; {}hierarchy -check -top {}; write_rtlil {}; delete =A:blackbox; delete =A:whitebox; write_json {}",
+	    read_cmd, xc7_real_setparam, opts.top_module, quoted_elab_il, quoted_meta_json);
 	const std::string elab_cmd = std::format(
 	    "{}{} -q -p {}",
 	    fs_utils::escape_shell_arg(yosys_bin),
@@ -555,7 +558,7 @@ bool yosys_ooc_synthesizer::synthesize(const yosys_ooc_options &opts, yosys_ooc_
 			}
 		}
 		std::string key_material = std::format(
-		    "v8|{}|{}|{}|{}|{}|{:.0f}|{}\n",
+		    "v9|{}|{}|{}|{}|{}|{:.0f}|{}\n",
 		    yosys_ver, opts.target, opts.safe_yosys_args, opts.no_abc9 ? "noabc9" : "abc9",
 		    opts.quoted_liberty_file, opts.clock_period_ps, m);
 		for (const auto &sm : subtree) {

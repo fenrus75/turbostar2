@@ -3,8 +3,11 @@
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <cmath>
 #include <format>
 #include <fstream>
+#include <future>
+#include <limits>
 #include <map>
 #include <nlohmann/json.hpp>
 #include <set>
@@ -1329,11 +1332,14 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 	}
 	const std::string_view xc7_pre_read = verilog::fpga_project_settings::yosys_xilinx_pre_read_cmd(cfg.target);
 	const std::string xc7_slang_flags = verilog::fpga_project_settings::yosys_xilinx_slang_flags(cfg.target, yosys_bin);
+	const std::string xc7_real_setparam =
+	    use_slang ? verilog::fpga_project_settings::yosys_xilinx_real_param_setparam_cmd(cfg.target, active_sources)
+	              : std::string{};
 	const std::string yosys_read_cmd =
 	    use_slang
-	        ? std::format("{}read_slang --single-unit{}{}{} --top {}{}",
+	        ? std::format("{}read_slang --single-unit{}{}{} --top {}{}; {}",
 	                      xc7_pre_read, effective_no_flatten ? " --keep-hierarchy" : "", yosys_inc_flags,
-	                      xc7_slang_flags, target_mod, yosys_file_args)
+	                      xc7_slang_flags, target_mod, yosys_file_args, xc7_real_setparam)
 	        : std::format("read_verilog -sv{}{}", yosys_inc_flags, yosys_file_args);
 	const std::string yosys_module_flag(
 	    use_slang ? verilog::fpga_project_settings::yosys_slang_cli_flag(yosys_bin) : std::string_view{});
@@ -1549,8 +1555,15 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 	bool pnr_ok = true;
 	std::string pnr_skip_guidance;
 	std::string xdc_hints_md;
+	std::string multi_seed_summary_md;
 	fs::path requested_fasm_file;
 	std::string fasm_output_path;
+	bool bitstream_ran = false;
+	bool bitstream_ok = true;
+	std::string bitstream_output_path;
+	uintmax_t bitstream_size_bytes = 0;
+	std::vector<std::string> bitstream_errors;
+	int winning_seed = args_.seed;
 	parsed_pnr_diagnostics p_diag;
 	std::map<std::string, std::pair<double, double>> domain_fmax; // domain -> (achieved_mhz, constraint_mhz)
 
@@ -1584,14 +1597,21 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 				    cfg.device.empty() ? "xc7a100t" : cfg.device);
 			} else {
 				pnr_ran = true;
-				fs::path asc_file = fs::path(tmp_dir) / std::format("compile_{}_out.asc", target_mod);
-				fs::path timing_json = fs::path(tmp_dir) / std::format("compile_{}_timing.json", target_mod);
-				fs::remove(timing_json, ec_rm);
+				const bool want_fasm = is_xc7_target && (args_.emit_fasm || args_.emit_bitstream);
+				fs::path final_asc_file = fs::path(tmp_dir) / std::format("compile_{}_out.asc", target_mod);
+				fs::path final_cfg_file = fs::path(tmp_dir) / std::format("compile_{}_out.config", target_mod);
+				std::string himb_dev;
+				if (want_fasm) {
+					fs::path fasm_dir = fs::path(project_root) / "build";
+					std::error_code fasm_ec;
+					fs::create_directories(fasm_dir, fasm_ec);
+					requested_fasm_file = fasm_dir / std::format("{}.fasm", target_mod);
+				}
 
-				std::string pnr_args = "--json " + fs_utils::escape_shell_arg(synth_json.string());
+				// Build seed-independent base nextpnr arguments
+				std::string base_pnr_args = "--json " + fs_utils::escape_shell_arg(synth_json.string());
 				if (cfg.target == "ice40") {
-					pnr_args += " --asc " + fs_utils::escape_shell_arg(asc_file.string());
-					pnr_args += " --placer heap";
+					base_pnr_args += " --placer heap";
 					if (!cfg.device.empty()) {
 						std::string safe_dev;
 						std::string dev_err;
@@ -1599,9 +1619,9 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 							set_failure(ctx, std::format("Invalid device: {}", dev_err));
 							return std::format("Error: Invalid `device` in project configuration: {}", dev_err);
 						}
-						pnr_args += " " + safe_dev;
+						base_pnr_args += " " + safe_dev;
 					} else {
-						pnr_args += " --hx8k";
+						base_pnr_args += " --hx8k";
 					}
 					if (!cfg.package.empty()) {
 						std::string safe_pkg;
@@ -1610,7 +1630,7 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 							set_failure(ctx, std::format("Invalid package: {}", pkg_err));
 							return std::format("Error: Invalid `package` in project configuration: {}", pkg_err);
 						}
-						pnr_args += " " + safe_pkg;
+						base_pnr_args += " " + safe_pkg;
 					}
 					if (!cfg.pcf_file.empty()) {
 						std::string safe_pcf;
@@ -1621,14 +1641,12 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 							return std::format("Error: Invalid `pcf_file` in project configuration: {}",
 							                   pcf_err.empty() ? cfg.pcf_file : pcf_err);
 						}
-						pnr_args += " --pcf " + fs_utils::escape_shell_arg(safe_pcf);
+						base_pnr_args += " --pcf " + fs_utils::escape_shell_arg(safe_pcf);
 					}
 					if (cfg.freq_mhz > 0.0) {
-						pnr_args += std::format(" --freq {:.1f}", cfg.freq_mhz);
+						base_pnr_args += std::format(" --freq {:.1f}", cfg.freq_mhz);
 					}
 				} else if (cfg.target == "ecp5") {
-					fs::path cfg_file = fs::path(tmp_dir) / std::format("compile_{}_out.config", target_mod);
-					pnr_args += " --textcfg " + fs_utils::escape_shell_arg(cfg_file.string());
 					if (!cfg.device.empty()) {
 						std::string safe_dev;
 						std::string dev_err;
@@ -1636,9 +1654,9 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 							set_failure(ctx, std::format("Invalid device: {}", dev_err));
 							return std::format("Error: Invalid `device` in project configuration: {}", dev_err);
 						}
-						pnr_args += " " + safe_dev;
+						base_pnr_args += " " + safe_dev;
 					} else {
-						pnr_args += " --25k";
+						base_pnr_args += " --25k";
 					}
 					if (!cfg.package.empty()) {
 						std::string safe_pkg;
@@ -1647,7 +1665,7 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 							set_failure(ctx, std::format("Invalid package: {}", pkg_err));
 							return std::format("Error: Invalid `package` in project configuration: {}", pkg_err);
 						}
-						pnr_args += " " + safe_pkg;
+						base_pnr_args += " " + safe_pkg;
 					}
 					if (!cfg.pcf_file.empty()) {
 						std::string safe_pcf;
@@ -1658,22 +1676,15 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 							return std::format("Error: Invalid `pcf_file` in project configuration: {}",
 							                   pcf_err.empty() ? cfg.pcf_file : pcf_err);
 						}
-						pnr_args += " --lpf " + fs_utils::escape_shell_arg(safe_pcf);
+						base_pnr_args += " --lpf " + fs_utils::escape_shell_arg(safe_pcf);
 					}
 					if (cfg.freq_mhz > 0.0) {
-						pnr_args += std::format(" --freq {:.1f}", cfg.freq_mhz);
+						base_pnr_args += std::format(" --freq {:.1f}", cfg.freq_mhz);
 					}
 				} else if (is_xc7_target) {
-					if (args_.emit_fasm) {
-						fs::path fasm_dir = fs::path(project_root) / "build";
-						std::error_code fasm_ec;
-						fs::create_directories(fasm_dir, fasm_ec);
-						requested_fasm_file = fasm_dir / std::format("{}.fasm", target_mod);
-					}
+					himb_dev = verilog::fpga_project_settings::resolve_himbaechel_xilinx_device(cfg.device, cfg.package);
 					if (use_himbaechel_xc7) {
-						const std::string himb_dev =
-						    verilog::fpga_project_settings::resolve_himbaechel_xilinx_device(cfg.device, cfg.package);
-						pnr_args += " --device " + fs_utils::escape_shell_arg(himb_dev);
+						base_pnr_args += " --device " + fs_utils::escape_shell_arg(himb_dev);
 						if (!cfg.pcf_file.empty()) {
 							std::string safe_pcf;
 							std::string pcf_err;
@@ -1683,18 +1694,15 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 								return std::format("Error: Invalid `pcf_file` in project configuration: {}",
 								                   pcf_err.empty() ? cfg.pcf_file : pcf_err);
 							}
-							pnr_args += " -o " + fs_utils::escape_shell_arg("xdc=" + safe_pcf);
+							base_pnr_args += " -o " + fs_utils::escape_shell_arg("xdc=" + safe_pcf);
 						} else {
 							fs::path auto_pins = fs::path(tmp_dir) / std::format("compile_{}_autopins.py", target_mod);
 							if (verilog::fpga_project_settings::generate_himbaechel_autopins_script(auto_pins.string())) {
-								pnr_args += " --pre-pack " + fs_utils::escape_shell_arg(auto_pins.string());
+								base_pnr_args += " --pre-pack " + fs_utils::escape_shell_arg(auto_pins.string());
 							}
 						}
-						if (!requested_fasm_file.empty()) {
-							pnr_args += " -o " + fs_utils::escape_shell_arg("fasm=" + requested_fasm_file.string());
-						}
 					} else {
-						pnr_args += " --chipdb " + fs_utils::escape_shell_arg(xc7_chipdb);
+						base_pnr_args += " --chipdb " + fs_utils::escape_shell_arg(xc7_chipdb);
 						if (!cfg.pcf_file.empty()) {
 							std::string safe_pcf;
 							std::string pcf_err;
@@ -1704,25 +1712,22 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 								return std::format("Error: Invalid `pcf_file` in project configuration: {}",
 								                   pcf_err.empty() ? cfg.pcf_file : pcf_err);
 							}
-							pnr_args += " --xdc " + fs_utils::escape_shell_arg(safe_pcf);
+							base_pnr_args += " --xdc " + fs_utils::escape_shell_arg(safe_pcf);
 						} else {
 							fs::path auto_xdc = fs::path(tmp_dir) / std::format("compile_{}_auto.xdc", target_mod);
 							if (verilog::fpga_project_settings::generate_default_xilinx_xdc(
 							        synth_json.string(), target_mod, auto_xdc.string())) {
-								pnr_args += " --xdc " + fs_utils::escape_shell_arg(auto_xdc.string());
+								base_pnr_args += " --xdc " + fs_utils::escape_shell_arg(auto_xdc.string());
 							}
 						}
-						if (!requested_fasm_file.empty()) {
-							pnr_args += " --fasm " + fs_utils::escape_shell_arg(requested_fasm_file.string());
-						}
 					}
 					if (cfg.freq_mhz > 0.0) {
-						pnr_args += std::format(" --freq {:.1f}", cfg.freq_mhz);
+						base_pnr_args += std::format(" --freq {:.1f}", cfg.freq_mhz);
 					}
 				} else if (cfg.target == "generic") {
-					pnr_args += " --uarch example";
+					base_pnr_args += " --uarch example";
 					if (cfg.freq_mhz > 0.0) {
-						pnr_args += std::format(" --freq {:.1f}", cfg.freq_mhz);
+						base_pnr_args += std::format(" --freq {:.1f}", cfg.freq_mhz);
 					}
 				}
 
@@ -1734,83 +1739,428 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 						return std::format("Error: Invalid `nextpnr_args` in project configuration: {}", cli_err);
 					}
 				}
+				const int num_seeds = std::clamp(args_.seeds, 1, 8);
 				if (cfg.target == "ice40" || cfg.target == "ecp5") {
 					const size_t host_workers = std::max<size_t>(1, fs_utils::get_max_parallel_jobs());
+					const size_t per_seed_threads = std::max<size_t>(1, host_workers / static_cast<size_t>(num_seeds));
 					if (safe_extra_pnr.find("--threads") == std::string::npos) {
-						pnr_args += std::format(" --threads {}", host_workers);
+						base_pnr_args += std::format(" --threads {}", per_seed_threads);
 					}
 					if (safe_extra_pnr.find("--parallel-refine") == std::string::npos) {
-						pnr_args += " --parallel-refine";
+						base_pnr_args += " --parallel-refine";
 					}
 				}
 				if (!safe_extra_pnr.empty()) {
-					pnr_args += " " + safe_extra_pnr;
+					base_pnr_args += " " + safe_extra_pnr;
 				}
 
-				std::string full_pnr_cmd = std::format("{} {} --seed 1 --report {}",
-				                                       fs_utils::escape_shell_arg(pnr_bin), pnr_args,
-				                                       fs_utils::escape_shell_arg(timing_json.string()));
-				auto last_pnr_emit = std::chrono::steady_clock::now() - std::chrono::seconds(1);
-				std::string p_out = fs_utils::execute_command_sync(
-				    full_pnr_cmd,
-				    args_.timeout_sec,
-				    [&handle]() { return handle.is_cancelled(); },
-				    [&handle, &last_pnr_emit](std::string_view line) {
-					    std::string status = verilog::nextpnr_timing_analyzer::parse_nextpnr_progress_line(line);
-					    if (status.empty()) {
-						    return;
-					    }
-					    auto now = std::chrono::steady_clock::now();
-					    if (now - last_pnr_emit < std::chrono::milliseconds(250)) {
-						    return;
-					    }
-					    last_pnr_emit = now;
-					    handle.set_progress(0, 1, std::format("PnR: {}", status));
-				    });
+				struct pnr_seed_run {
+					int seed{1};
+					bool ok{false};
+					bool timing_pass{true};
+					double score{-1.0};
+					double worst_ach{0.0};
+					double worst_con{0.0};
+					std::string worst_dom;
+					fs::path out_file;
+					fs::path timing_json;
+					std::string cmd;
+					std::string raw_out;
+					parsed_pnr_diagnostics diag;
+					std::map<std::string, std::pair<double, double>> domain_fmax;
+				};
 
-				combined_raw_log += "================================================================================\n";
-				combined_raw_log += "=== Stage 3: nextpnr Place-and-Route (" + target_mod + ")\n";
-				combined_raw_log += "=== Command: " + full_pnr_cmd + "\n";
-				combined_raw_log += "================================================================================\n";
-				combined_raw_log += p_out + "\n";
+				auto run_one_seed = [&](int seed_val, bool emit_progress) -> pnr_seed_run {
+					pnr_seed_run res;
+					res.seed = seed_val;
+					std::error_code ec_local;
+					res.timing_json = fs::path(tmp_dir) / std::format("compile_{}_s{}_timing.json", target_mod, seed_val);
+					fs::remove(res.timing_json, ec_local);
+
+					std::string seed_args = base_pnr_args;
+					if (cfg.target == "ice40") {
+						res.out_file = (num_seeds == 1)
+						                   ? final_asc_file
+						                   : (fs::path(tmp_dir) / std::format("compile_{}_s{}.asc", target_mod, seed_val));
+						seed_args += " --asc " + fs_utils::escape_shell_arg(res.out_file.string());
+					} else if (cfg.target == "ecp5") {
+						res.out_file = (num_seeds == 1)
+						                   ? final_cfg_file
+						                   : (fs::path(tmp_dir) / std::format("compile_{}_s{}.config", target_mod, seed_val));
+						seed_args += " --textcfg " + fs_utils::escape_shell_arg(res.out_file.string());
+					} else if (want_fasm) {
+						res.out_file = (num_seeds == 1)
+						                   ? requested_fasm_file
+						                   : (fs::path(tmp_dir) / std::format("compile_{}_s{}.fasm", target_mod, seed_val));
+						if (use_himbaechel_xc7) {
+							seed_args += " -o " + fs_utils::escape_shell_arg("fasm=" + res.out_file.string());
+						} else {
+							seed_args += " --fasm " + fs_utils::escape_shell_arg(res.out_file.string());
+						}
+					}
+
+					res.cmd = std::format("{} {} --seed {} --report {}",
+					                      fs_utils::escape_shell_arg(pnr_bin), seed_args, seed_val,
+					                      fs_utils::escape_shell_arg(res.timing_json.string()));
+					auto last_pnr_emit = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+					res.raw_out = fs_utils::execute_command_sync(
+					    res.cmd,
+					    args_.timeout_sec,
+					    [&handle]() { return handle.is_cancelled(); },
+					    [&handle, &last_pnr_emit, emit_progress](std::string_view line) {
+						    if (!emit_progress) return;
+						    std::string status = verilog::nextpnr_timing_analyzer::parse_nextpnr_progress_line(line);
+						    if (status.empty()) return;
+						    auto now = std::chrono::steady_clock::now();
+						    if (now - last_pnr_emit < std::chrono::milliseconds(250)) return;
+						    last_pnr_emit = now;
+						    handle.set_progress(0, 1, std::format("PnR: {}", status));
+					    });
+
+					res.diag = parse_nextpnr_output(res.raw_out);
+					res.ok = fs::exists(res.timing_json, ec_local) && res.diag.errors.empty();
+					if (!res.ok && res.diag.errors.empty()) {
+						if (res.raw_out.find("Command timed out after ") != std::string::npos) {
+							res.diag.errors.push_back(std::format("nextpnr timed out after {}s (raise timeout_sec if needed)", args_.timeout_sec));
+						} else if (res.raw_out.find("Command cancelled") != std::string::npos) {
+							res.diag.errors.push_back("nextpnr was cancelled");
+						} else {
+							res.diag.errors.push_back(std::format("nextpnr exited without writing timing report (see {})", args_.requested_output_file));
+						}
+					}
+
+					if (fs::exists(res.timing_json, ec_local)) {
+						mapped_file mf;
+						std::string map_err;
+						if (mf.open(res.timing_json.string(), map_err, /*populate=*/true)) {
+							try {
+								nlohmann::json tj = nlohmann::json::parse(mf.string_view());
+								if (tj.contains("fmax") && tj["fmax"].is_object()) {
+									for (const auto &[dom, f_obj] : tj["fmax"].items()) {
+										if (f_obj.is_object() && f_obj.contains("achieved") && f_obj["achieved"].is_number()) {
+											double ach = f_obj["achieved"].get<double>();
+											double con = (f_obj.contains("constraint") && f_obj["constraint"].is_number())
+											             ? f_obj["constraint"].get<double>()
+											             : cfg.freq_mhz;
+											res.domain_fmax[dom] = {ach, con};
+										}
+									}
+								}
+							} catch (...) {
+							}
+						}
+					}
+
+					// Score by worst-case clock ratio (achieved/constraint) across all domains
+					double worst_ratio = std::numeric_limits<double>::infinity();
+					for (const auto &[dom, fpair] : res.domain_fmax) {
+						const double ach = fpair.first;
+						const double con = fpair.second;
+						if (con > 0.0 && ach < con) {
+							res.timing_pass = false;
+						}
+						const double ratio = (con > 0.0) ? (ach / con) : ach;
+						if (ratio < worst_ratio) {
+							worst_ratio = ratio;
+							res.worst_dom = dom;
+							res.worst_ach = ach;
+							res.worst_con = con;
+						}
+					}
+					if (std::isfinite(worst_ratio)) {
+						res.score = worst_ratio;
+					}
+					return res;
+				};
+
+				std::vector<pnr_seed_run> seed_runs;
+				if (num_seeds == 1) {
+					seed_runs.push_back(run_one_seed(args_.seed, /*emit_progress=*/true));
+				} else {
+					handle.set_progress(0, num_seeds, std::format("PnR: running {} seeds ({}..{}) in parallel",
+					                                              num_seeds, args_.seed, args_.seed + num_seeds - 1));
+					std::vector<std::future<pnr_seed_run>> futs;
+					futs.reserve(static_cast<size_t>(num_seeds));
+					for (int i = 0; i < num_seeds; ++i) {
+						const int s = args_.seed + i;
+						futs.push_back(std::async(std::launch::async, [&, s]() {
+							return run_one_seed(s, /*emit_progress=*/false);
+						}));
+					}
+					for (auto &f : futs) {
+						seed_runs.push_back(f.get());
+					}
+				}
+
+				// Pick winning seed: passing PnR > passing timing > highest score > lowest seed
+				size_t best_idx = 0;
+				for (size_t i = 1; i < seed_runs.size(); ++i) {
+					const auto &a = seed_runs[best_idx];
+					const auto &b = seed_runs[i];
+					bool b_better = false;
+					if (b.ok != a.ok) {
+						b_better = b.ok;
+					} else if (b.timing_pass != a.timing_pass) {
+						b_better = b.timing_pass;
+					} else if (b.score != a.score) {
+						b_better = b.score > a.score;
+					}
+					if (b_better) {
+						best_idx = i;
+					}
+				}
+
+				const auto &winner = seed_runs[best_idx];
+				winning_seed = winner.seed;
+				p_diag = winner.diag;
+				domain_fmax = winner.domain_fmax;
+				pnr_ok = winner.ok;
+
+				// Promote winning seed's output artifact to canonical path & clean up losing seed temps
+				if (num_seeds > 1) {
+					fs::path canonical_out;
+					if (cfg.target == "ice40") canonical_out = final_asc_file;
+					else if (cfg.target == "ecp5") canonical_out = final_cfg_file;
+					else if (want_fasm) canonical_out = requested_fasm_file;
+
+					if (!canonical_out.empty() && !winner.out_file.empty() && fs::exists(winner.out_file, ec_rm)) {
+						fs::remove(canonical_out, ec_rm);
+						ec_rm.clear();
+						fs::rename(winner.out_file, canonical_out, ec_rm);
+						if (ec_rm) {
+							ec_rm.clear();
+							fs::copy_file(winner.out_file, canonical_out, fs::copy_options::overwrite_existing, ec_rm);
+							fs::remove(winner.out_file, ec_rm);
+						}
+					}
+					for (size_t i = 0; i < seed_runs.size(); ++i) {
+						if (i != best_idx && !seed_runs[i].out_file.empty()) {
+							fs::remove(seed_runs[i].out_file, ec_rm);
+						}
+					}
+
+					// Build compact Multi-Seed PnR Summary table
+					multi_seed_summary_md = std::format("## Multi-Seed PnR Summary ({} seeds, winner: Seed {})\n\n",
+					                                    num_seeds, winning_seed);
+					multi_seed_summary_md += "| Seed | Status | Worst Clock Domain | Achieved | Target | Winner |\n";
+					multi_seed_summary_md += "| ---: | :--- | :--- | ---: | ---: | :---: |\n";
+					for (size_t i = 0; i < seed_runs.size(); ++i) {
+						const auto &r = seed_runs[i];
+						std::string st = !r.ok ? "FAIL" : (r.timing_pass ? "PASS" : "TIMING");
+						std::string dom_col = r.worst_dom.empty() ? "—" : std::format("`{}`", r.worst_dom);
+						std::string ach_col = r.worst_dom.empty() ? "—" : std::format("{:.2f} MHz", r.worst_ach);
+						std::string con_col = (r.worst_con > 0.0) ? std::format("{:.1f} MHz", r.worst_con) : "—";
+						multi_seed_summary_md += std::format("| {} | {} | {} | {} | {} | {} |\n",
+						                                     r.seed, st, dom_col, ach_col, con_col,
+						                                     (i == best_idx) ? "**YES**" : "");
+					}
+				}
+
+				for (const auto &r : seed_runs) {
+					combined_raw_log += "================================================================================\n";
+					combined_raw_log += std::format("=== Stage 3: nextpnr Place-and-Route ({}, Seed {})\n", target_mod, r.seed);
+					combined_raw_log += "=== Command: " + r.cmd + "\n";
+					combined_raw_log += "================================================================================\n";
+					combined_raw_log += r.raw_out + "\n";
+				}
 				if (is_xc7_target) {
-					xdc_hints_md = verilog::fpga_project_settings::format_xdc_unsupported_hints(p_out);
+					xdc_hints_md = verilog::fpga_project_settings::format_xdc_unsupported_hints(winner.raw_out);
 					if (!requested_fasm_file.empty() && fs::exists(requested_fasm_file, ec_rm)) {
 						fasm_output_path = requested_fasm_file.string();
 					}
 				}
 
-				p_diag = parse_nextpnr_output(p_out);
-				pnr_ok = fs::exists(timing_json) && p_diag.errors.empty();
-				if (!pnr_ok && p_diag.errors.empty()) {
-					if (p_out.find("Command timed out after ") != std::string::npos) {
-						p_diag.errors.push_back(std::format("nextpnr timed out after {}s (raise timeout_sec if needed)", args_.timeout_sec));
-					} else if (p_out.find("Command cancelled") != std::string::npos) {
-						p_diag.errors.push_back("nextpnr was cancelled");
-					} else {
-						p_diag.errors.push_back(std::format("nextpnr exited without writing timing report (see {})", args_.requested_output_file));
-					}
-				}
+				// =========================================================================
+				// Stage 4: Optional Post-FASM Hook & Bitstream Packing (`emit_bitstream`)
+				// =========================================================================
+				if (pnr_ok && args_.emit_bitstream) {
+					bitstream_ran = true;
+					fs::path bit_dir = fs::path(project_root) / "build";
+					std::error_code bit_ec;
+					fs::create_directories(bit_dir, bit_ec);
 
-				if (fs::exists(timing_json)) {
-					mapped_file mf;
-					std::string map_err;
-					if (mf.open(timing_json.string(), map_err, /*populate=*/true)) {
-						try {
-							nlohmann::json tj = nlohmann::json::parse(mf.string_view());
-							if (tj.contains("fmax") && tj["fmax"].is_object()) {
-								for (const auto &[dom, f_obj] : tj["fmax"].items()) {
-									if (f_obj.is_object() && f_obj.contains("achieved") && f_obj["achieved"].is_number()) {
-										double ach = f_obj["achieved"].get<double>();
-										double con = (f_obj.contains("constraint") && f_obj["constraint"].is_number())
-										             ? f_obj["constraint"].get<double>()
-										             : cfg.freq_mhz;
-										domain_fmax[dom] = {ach, con};
+					if (is_xc7_target) {
+						if (fasm_output_path.empty() || !fs::is_regular_file(fasm_output_path, bit_ec)) {
+							bitstream_ok = false;
+							bitstream_errors.push_back("nextpnr did not produce a `.fasm` file for XC7 bitstream packing.");
+						}
+
+						// 4a. Optional board-specific post_fasm_script hook (fail-closed)
+						if (bitstream_ok && !cfg.post_fasm_script.empty()) {
+							std::string safe_script;
+							std::string script_err;
+							if (!ctx.fs_security.validate_access(cfg.post_fasm_script, agentlib::access_type::read, safe_script, script_err) ||
+							    !fs_utils::is_regular_file(safe_script) ||
+							    !fs_utils::is_path_within_root(safe_script, project_root)) {
+								bitstream_ok = false;
+								bitstream_errors.push_back(std::format(
+								    "Invalid `post_fasm_script` (`{}`): {}", cfg.post_fasm_script,
+								    script_err.empty() ? "must be a regular file inside the workspace" : script_err));
+							} else {
+								handle.set_progress(0, 1, "Bitstream: running post_fasm_script");
+								std::string hook_cmd = std::format(
+								    "cd {} && PART={} bash {} {} && printf '\\n__TURBOSTAR_OK__\\n'",
+								    fs_utils::escape_shell_arg(project_root),
+								    fs_utils::escape_shell_arg(himb_dev),
+								    fs_utils::escape_shell_arg(safe_script),
+								    fs_utils::escape_shell_arg(fasm_output_path));
+								std::string hook_out = fs_utils::execute_command_sync(
+								    hook_cmd, std::min(args_.timeout_sec, 120), [&handle]() { return handle.is_cancelled(); });
+								combined_raw_log += "================================================================================\n";
+								combined_raw_log += "=== Stage 4a: post_fasm_script (" + cfg.post_fasm_script + ")\n";
+								combined_raw_log += "=== Command: " + hook_cmd + "\n";
+								combined_raw_log += "================================================================================\n";
+								combined_raw_log += hook_out + "\n";
+								if (hook_out.find("__TURBOSTAR_OK__") == std::string::npos) {
+									bitstream_ok = false;
+									std::string snippet = hook_out;
+									if (snippet.size() > 600) snippet = snippet.substr(snippet.size() - 600);
+									bitstream_errors.push_back(std::format(
+									    "`post_fasm_script` (`{}`) failed (aborted before bitstream packing): {}",
+									    cfg.post_fasm_script, snippet));
+								}
+							}
+						}
+
+						// 4b. fasm2frames + xc7frames2bit
+						if (bitstream_ok) {
+							const std::string &f2f = sys_tools.fasm2frames_path;
+							const std::string &f2b = sys_tools.xc7frames2bit_path;
+							const std::string db_root = !cfg.prjxray_db.empty() ? cfg.prjxray_db : sys_tools.prjxray_db_dir;
+							std::string family_db;
+							std::string part_yaml;
+							if (f2f.empty()) {
+								bitstream_ok = false;
+								bitstream_errors.push_back("`fasm2frames` not found (install Project X-Ray or set `PRJXRAY_DIR`).");
+							}
+							if (f2b.empty()) {
+								bitstream_ok = false;
+								bitstream_errors.push_back("`xc7frames2bit` not found in PATH.");
+							}
+							if (db_root.empty() ||
+							    !verilog::fpga_project_settings::resolve_prjxray_family_db(db_root, himb_dev, family_db, part_yaml)) {
+								bitstream_ok = false;
+								bitstream_errors.push_back(std::format(
+								    "Project X-Ray database `part.yaml` not found for `{}` (db_root: `{}`; set `fpga.prjxray_db` or `$PRJXRAY_DB`).",
+								    himb_dev, db_root.empty() ? "<unset>" : db_root));
+							}
+
+							if (bitstream_ok) {
+								fs::path frames_file = fs::path(tmp_dir) / std::format("compile_{}.frames", target_mod);
+								fs::path bit_file = bit_dir / std::format("{}.bit", target_mod);
+								fs::remove(frames_file, bit_ec);
+								fs::remove(bit_file, bit_ec);
+
+								handle.set_progress(0, 1, "Bitstream: fasm2frames");
+								std::string f2f_cmd;
+								if (f2f.ends_with(".py")) {
+									const std::string prjxray_root = fs::path(f2f).parent_path().parent_path().string();
+									const std::string args_tail = std::format(
+									    "{} --part {} --db-root {} {} {}",
+									    fs_utils::escape_shell_arg(f2f),
+									    fs_utils::escape_shell_arg(himb_dev),
+									    fs_utils::escape_shell_arg(family_db),
+									    fs_utils::escape_shell_arg(fasm_output_path),
+									    fs_utils::escape_shell_arg(frames_file.string()));
+									f2f_cmd = std::format(
+									    "if PYTHONPATH={} python3 -c 'import fasm' >/dev/null 2>&1; then "
+									    "PYTHONPATH={} python3 {}; "
+									    "elif command -v uv >/dev/null 2>&1; then "
+									    "PYTHONPATH={} uv run --with fasm --with simplejson --with pyyaml --with intervaltree python3 {}; "
+									    "else echo 'ERROR: python3 fasm module and uv are both missing' >&2; exit 1; fi && printf '\\n__TURBOSTAR_OK__\\n'",
+									    fs_utils::escape_shell_arg(prjxray_root),
+									    fs_utils::escape_shell_arg(prjxray_root), args_tail,
+									    fs_utils::escape_shell_arg(prjxray_root), args_tail);
+								} else {
+									f2f_cmd = std::format(
+									    "{} --part {} --db-root {} {} {} && printf '\\n__TURBOSTAR_OK__\\n'",
+									    fs_utils::escape_shell_arg(f2f),
+									    fs_utils::escape_shell_arg(himb_dev),
+									    fs_utils::escape_shell_arg(family_db),
+									    fs_utils::escape_shell_arg(fasm_output_path),
+									    fs_utils::escape_shell_arg(frames_file.string()));
+								}
+								std::string f2f_out = fs_utils::execute_command_sync(
+								    f2f_cmd, args_.timeout_sec, [&handle]() { return handle.is_cancelled(); });
+								combined_raw_log += "================================================================================\n";
+								combined_raw_log += "=== Stage 4b: fasm2frames (" + himb_dev + ")\n";
+								combined_raw_log += "=== Command: " + f2f_cmd + "\n";
+								combined_raw_log += "================================================================================\n";
+								combined_raw_log += f2f_out + "\n";
+								if (f2f_out.find("__TURBOSTAR_OK__") == std::string::npos || !fs::is_regular_file(frames_file, bit_ec)) {
+									bitstream_ok = false;
+									bitstream_errors.push_back(std::format("`fasm2frames` failed (see `{}` for details).", args_.requested_output_file));
+								} else {
+									handle.set_progress(0, 1, "Bitstream: xc7frames2bit");
+									std::string f2b_cmd = std::format(
+									    "{} --part_file {} --part_name {} --frm_file {} --output_file {} && printf '\\n__TURBOSTAR_OK__\\n'",
+									    fs_utils::escape_shell_arg(f2b),
+									    fs_utils::escape_shell_arg(part_yaml),
+									    fs_utils::escape_shell_arg(himb_dev),
+									    fs_utils::escape_shell_arg(frames_file.string()),
+									    fs_utils::escape_shell_arg(bit_file.string()));
+									std::string f2b_out = fs_utils::execute_command_sync(
+									    f2b_cmd, args_.timeout_sec, [&handle]() { return handle.is_cancelled(); });
+									combined_raw_log += "================================================================================\n";
+									combined_raw_log += "=== Stage 4c: xc7frames2bit (" + himb_dev + ")\n";
+									combined_raw_log += "=== Command: " + f2b_cmd + "\n";
+									combined_raw_log += "================================================================================\n";
+									combined_raw_log += f2b_out + "\n";
+									if (f2b_out.find("__TURBOSTAR_OK__") == std::string::npos || !fs::is_regular_file(bit_file, bit_ec)) {
+										bitstream_ok = false;
+										bitstream_errors.push_back(std::format("`xc7frames2bit` failed (see `{}` for details).", args_.requested_output_file));
+									} else {
+										bitstream_output_path = bit_file.string();
+										bitstream_size_bytes = fs::file_size(bit_file, bit_ec);
 									}
 								}
 							}
-						} catch (...) {
 						}
+					} else if (cfg.target == "ice40") {
+						if (sys_tools.icepack_path.empty()) {
+							bitstream_ok = false;
+							bitstream_errors.push_back("`icepack` not found in PATH for iCE40 bitstream packing.");
+						} else {
+							fs::path bin_file = bit_dir / std::format("{}.bin", target_mod);
+							std::string cmd = std::format("{} {} {} && printf '\\n__TURBOSTAR_OK__\\n'",
+							                              fs_utils::escape_shell_arg(sys_tools.icepack_path),
+							                              fs_utils::escape_shell_arg(final_asc_file.string()),
+							                              fs_utils::escape_shell_arg(bin_file.string()));
+							std::string pack_out = fs_utils::execute_command_sync(
+							    cmd, std::min(args_.timeout_sec, 120), [&handle]() { return handle.is_cancelled(); });
+							combined_raw_log += "=== Stage 4: icepack ===\n" + pack_out + "\n";
+							if (pack_out.find("__TURBOSTAR_OK__") == std::string::npos || !fs::is_regular_file(bin_file, bit_ec)) {
+								bitstream_ok = false;
+								bitstream_errors.push_back("`icepack` failed to pack iCE40 bitstream.");
+							} else {
+								bitstream_output_path = bin_file.string();
+								bitstream_size_bytes = fs::file_size(bin_file, bit_ec);
+							}
+						}
+					} else if (cfg.target == "ecp5") {
+						if (sys_tools.ecppack_path.empty()) {
+							bitstream_ok = false;
+							bitstream_errors.push_back("`ecppack` not found in PATH for ECP5 bitstream packing.");
+						} else {
+							fs::path bit_file = bit_dir / std::format("{}.bit", target_mod);
+							std::string cmd = std::format("{} {} {} && printf '\\n__TURBOSTAR_OK__\\n'",
+							                              fs_utils::escape_shell_arg(sys_tools.ecppack_path),
+							                              fs_utils::escape_shell_arg(final_cfg_file.string()),
+							                              fs_utils::escape_shell_arg(bit_file.string()));
+							std::string pack_out = fs_utils::execute_command_sync(
+							    cmd, std::min(args_.timeout_sec, 120), [&handle]() { return handle.is_cancelled(); });
+							combined_raw_log += "=== Stage 4: ecppack ===\n" + pack_out + "\n";
+							if (pack_out.find("__TURBOSTAR_OK__") == std::string::npos || !fs::is_regular_file(bit_file, bit_ec)) {
+								bitstream_ok = false;
+								bitstream_errors.push_back("`ecppack` failed to pack ECP5 bitstream.");
+							} else {
+								bitstream_output_path = bit_file.string();
+								bitstream_size_bytes = fs::file_size(bit_file, bit_ec);
+							}
+						}
+					} else {
+						bitstream_ok = false;
+						bitstream_errors.push_back(std::format("`emit_bitstream=true` is not supported for target `{}`.", cfg.target));
 					}
 				}
 			}
@@ -1835,9 +2185,16 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 	if (pnr_ran) {
 		stages_str += " + nextpnr Place-and-Route";
 	}
+	if (bitstream_ran) {
+		stages_str += " + Bitstream Pack";
+	}
 
+	const bool all_ok = pnr_ok && bitstream_ok;
+	const std::string status_label = !pnr_ok          ? "FAILED (nextpnr Place-and-Route)"
+	                                 : !bitstream_ok  ? "FAILED (Bitstream Pack / Post-FASM)"
+	                                                  : "PASSED";
 	std::string out = std::format("# Verilog Compile Report: `{}`\n\n", target_mod);
-	out += std::format("- **Status**: **{}** ({}, {:.2f}s)\n", pnr_ok ? "PASSED" : "FAILED (nextpnr Place-and-Route)", stages_str, elapsed_s);
+	out += std::format("- **Status**: **{}** ({}, {:.2f}s)\n", status_label, stages_str, elapsed_s);
 	out += std::format("- **Target Scope**: {}\n", scope_summary);
 	out += std::format("- **Full Log**: `fs_read_lines(path=\"{}\")` ({} lines, {} bytes; latest also at `{}`)\n",
 	                   sidecar_uri, total_lines, combined_raw_log.size(), display_log_uri);
@@ -1867,10 +2224,16 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 		loop_summary += std::format(" ({} abc9-internal SCC note; final check: 0 problems)", abc9_note_entries.size());
 	}
 	out += std::format("- **Diagnostics Summary**: {} error(s), {} correctness/synthesis warning(s), {} style/unused note(s), {} inferred latch note(s), {}\n",
-	                   p_diag.errors.size(), corr_warnings, v_diag.style_warnings.size(), y_diag.latch_notes.size(), loop_summary);
+	                   p_diag.errors.size() + bitstream_errors.size(), corr_warnings, v_diag.style_warnings.size(), y_diag.latch_notes.size(), loop_summary);
 
 	if (!fasm_output_path.empty()) {
 		out += std::format("- **FASM Output**: `{}`\n", fasm_output_path);
+	}
+	if (!bitstream_output_path.empty()) {
+		out += std::format("- **Bitstream Output**: `{}` ({} bytes)\n", bitstream_output_path, bitstream_size_bytes);
+		if (!sys_tools.openfpgaloader_path.empty()) {
+			out += std::format("- **Program Hint**: `openFPGALoader -b <board> {}`\n", bitstream_output_path);
+		}
 	}
 	if (!xdc_hints_md.empty()) {
 		out += "\n" + xdc_hints_md;
@@ -1880,6 +2243,12 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 		out += "\n## Place-and-Route Errors\n\n";
 		for (const auto &e : p_diag.errors) {
 			out += std::format("- `{}`\n", e);
+		}
+	}
+	if (!bitstream_errors.empty()) {
+		out += "\n## Bitstream / Post-FASM Errors\n\n";
+		for (const auto &e : bitstream_errors) {
+			out += std::format("- {}\n", e);
 		}
 	}
 
@@ -1907,8 +2276,12 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 		out += std::format("\n## Synthesis Cell Statistics (`{}`)\n\n```text\n{}```\n", target_mod, y_diag.stat_block);
 	}
 
+	if (!multi_seed_summary_md.empty()) {
+		out += "\n" + multi_seed_summary_md;
+	}
+
 	if (pnr_ran && (!p_diag.utilization.empty() || !domain_fmax.empty())) {
-		out += "\n## Place-and-Route Utilization & Timing (Seed 1)\n\n";
+		out += std::format("\n## Place-and-Route Utilization & Timing (Seed {})\n\n", winning_seed);
 		for (const auto &[dom, fpair] : domain_fmax) {
 			double ach = fpair.first;
 			double con = fpair.second;
@@ -1929,9 +2302,9 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 		out += pnr_skip_guidance + "\n";
 	}
 
-	if (!pnr_ok) {
+	if (!all_ok) {
 		out_ok = false;
-		out_summary = "nextpnr place-and-route failed";
+		out_summary = !pnr_ok ? "nextpnr place-and-route failed" : "Bitstream generation failed";
 		set_failure(ctx, out_summary);
 	} else {
 		out_ok = true;

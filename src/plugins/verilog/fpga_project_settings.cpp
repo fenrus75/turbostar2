@@ -513,6 +513,278 @@ std::string fpga_project_settings::yosys_xilinx_slang_flags(std::string_view tar
 	return out;
 }
 
+std::string fpga_project_settings::yosys_xilinx_real_param_setparam_cmd(
+    std::string_view target,
+    std::span<const std::string> source_files)
+{
+	if (!is_xc7_target(target) || source_files.empty()) {
+		return "";
+	}
+
+	auto is_ident_char = [](unsigned char c) noexcept {
+		return std::isalnum(c) != 0 || c == '_' || c == '$';
+	};
+	auto is_xc7_real_prim = [](std::string_view tok) noexcept {
+		return tok == "PLLE2_BASE" || tok == "PLLE2_ADV" ||
+		       tok == "MMCME2_BASE" || tok == "MMCME2_ADV" ||
+		       tok == "IDELAYE2" || tok == "ODELAYE2";
+	};
+	auto is_xc7_real_param = [](std::string_view p) noexcept {
+		return p == "CLKFBOUT_MULT_F" || p == "CLKFBOUT_PHASE" ||
+		       p == "CLKIN1_PERIOD" || p == "CLKIN2_PERIOD" ||
+		       p == "CLKOUT0_DIVIDE_F" ||
+		       p == "CLKOUT0_DUTY_CYCLE" || p == "CLKOUT1_DUTY_CYCLE" ||
+		       p == "CLKOUT2_DUTY_CYCLE" || p == "CLKOUT3_DUTY_CYCLE" ||
+		       p == "CLKOUT4_DUTY_CYCLE" || p == "CLKOUT5_DUTY_CYCLE" ||
+		       p == "CLKOUT6_DUTY_CYCLE" ||
+		       p == "CLKOUT0_PHASE" || p == "CLKOUT1_PHASE" ||
+		       p == "CLKOUT2_PHASE" || p == "CLKOUT3_PHASE" ||
+		       p == "CLKOUT4_PHASE" || p == "CLKOUT5_PHASE" ||
+		       p == "CLKOUT6_PHASE" ||
+		       p == "REF_JITTER1" || p == "REF_JITTER2" ||
+		       p == "REFCLK_FREQUENCY";
+	};
+	auto parse_clean_real_literal = [](std::string_view raw) -> std::string {
+		// Trim whitespace
+		size_t b = 0;
+		size_t e = raw.size();
+		while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) ++b;
+		while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
+		std::string_view s = raw.substr(b, e - b);
+		if (s.empty()) {
+			return "";
+		}
+		std::string clean;
+		clean.reserve(s.size());
+		size_t i = 0;
+		if (s[i] == '+' || s[i] == '-') {
+			clean.push_back(s[i++]);
+		}
+		bool saw_digit = false;
+		bool saw_dot = false;
+		bool saw_exp = false;
+		while (i < s.size()) {
+			char c = s[i++];
+			if (c == '_') {
+				continue;
+			}
+			if (std::isdigit(static_cast<unsigned char>(c))) {
+				saw_digit = true;
+				clean.push_back(c);
+			} else if (c == '.' && !saw_dot && !saw_exp) {
+				saw_dot = true;
+				clean.push_back(c);
+			} else if ((c == 'e' || c == 'E') && saw_digit && !saw_exp) {
+				saw_exp = true;
+				saw_digit = false;
+				clean.push_back(c);
+				if (i < s.size() && (s[i] == '+' || s[i] == '-')) {
+					clean.push_back(s[i++]);
+				}
+			} else {
+				return "";
+			}
+		}
+		if (!saw_digit) {
+			return "";
+		}
+		return clean;
+	};
+
+	std::string out;
+	std::set<std::string> emitted;
+	for (const auto &src_path : source_files) {
+		std::ifstream ifs(src_path, std::ios::binary);
+		if (!ifs.is_open()) {
+			continue;
+		}
+		std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+		if (raw.find("PLLE2_") == std::string::npos &&
+		    raw.find("MMCME2_") == std::string::npos &&
+		    raw.find("IDELAYE2") == std::string::npos &&
+		    raw.find("ODELAYE2") == std::string::npos) {
+			continue;
+		}
+
+		// Strip // and /* ... */ comments while preserving string literals
+		std::string clean;
+		clean.reserve(raw.size());
+		for (size_t i = 0; i < raw.size();) {
+			if (raw[i] == '"') {
+				clean.push_back(raw[i++]);
+				while (i < raw.size()) {
+					if (raw[i] == '\\' && i + 1 < raw.size()) {
+						clean.push_back(raw[i++]);
+						clean.push_back(raw[i++]);
+					} else if (raw[i] == '"') {
+						clean.push_back(raw[i++]);
+						break;
+					} else {
+						clean.push_back(raw[i++]);
+					}
+				}
+			} else if (i + 1 < raw.size() && raw[i] == '/' && raw[i + 1] == '/') {
+				i += 2;
+				while (i < raw.size() && raw[i] != '\n') ++i;
+			} else if (i + 1 < raw.size() && raw[i] == '/' && raw[i + 1] == '*') {
+				i += 2;
+				while (i + 1 < raw.size() && !(raw[i] == '*' && raw[i + 1] == '/')) ++i;
+				if (i + 1 < raw.size()) i += 2;
+				clean.push_back(' ');
+			} else {
+				clean.push_back(raw[i++]);
+			}
+		}
+
+		auto skip_ws = [&](size_t &pos) {
+			while (pos < clean.size() && std::isspace(static_cast<unsigned char>(clean[pos]))) {
+				++pos;
+			}
+		};
+
+		for (size_t i = 0; i < clean.size();) {
+			if (!is_ident_char(static_cast<unsigned char>(clean[i]))) {
+				++i;
+				continue;
+			}
+			size_t tok_start = i;
+			while (i < clean.size() && is_ident_char(static_cast<unsigned char>(clean[i]))) {
+				++i;
+			}
+			std::string_view prim(clean.data() + tok_start, i - tok_start);
+			if (!is_xc7_real_prim(prim)) {
+				continue;
+			}
+			size_t p = i;
+			skip_ws(p);
+			if (p >= clean.size() || clean[p] != '#') {
+				continue;
+			}
+			++p;
+			skip_ws(p);
+			if (p >= clean.size() || clean[p] != '(') {
+				continue;
+			}
+			const size_t param_body_start = p + 1;
+			int depth = 1;
+			++p;
+			while (p < clean.size() && depth > 0) {
+				if (clean[p] == '(') ++depth;
+				else if (clean[p] == ')') --depth;
+				++p;
+			}
+			if (depth != 0) {
+				continue;
+			}
+			const size_t param_body_end = p - 1;
+			skip_ws(p);
+			if (p >= clean.size() || !is_ident_char(static_cast<unsigned char>(clean[p]))) {
+				continue;
+			}
+			const size_t inst_start = p;
+			while (p < clean.size() && is_ident_char(static_cast<unsigned char>(clean[p]))) {
+				++p;
+			}
+			std::string_view inst_name(clean.data() + inst_start, p - inst_start);
+			if (!is_valid_verilog_identifier(inst_name)) {
+				continue;
+			}
+
+			// Parse .PARAM(VAL) pairs inside param_body
+			size_t q = param_body_start;
+			while (q < param_body_end) {
+				if (clean[q] != '.') {
+					++q;
+					continue;
+				}
+				++q;
+				skip_ws(q);
+				const size_t pname_start = q;
+				while (q < param_body_end && is_ident_char(static_cast<unsigned char>(clean[q]))) {
+					++q;
+				}
+				std::string_view pname(clean.data() + pname_start, q - pname_start);
+				skip_ws(q);
+				if (q >= param_body_end || clean[q] != '(') {
+					continue;
+				}
+				const size_t val_start = q + 1;
+				int vdepth = 1;
+				++q;
+				while (q < param_body_end && vdepth > 0) {
+					if (clean[q] == '(') ++vdepth;
+					else if (clean[q] == ')') --vdepth;
+					++q;
+				}
+				if (vdepth != 0) {
+					break;
+				}
+				const size_t val_end = q - 1;
+				if (!is_xc7_real_param(pname)) {
+					continue;
+				}
+				std::string lit = parse_clean_real_literal(
+				    std::string_view(clean.data() + val_start, val_end - val_start));
+				if (lit.empty()) {
+					continue;
+				}
+				std::string cmd = std::format(
+				    "setparam -set {} \"{}\" */c:{} */c:*.{} %u */t:{} %i; ",
+				    pname, lit, inst_name, inst_name, prim);
+				if (emitted.insert(cmd).second) {
+					out += cmd;
+				}
+			}
+			i = p;
+		}
+	}
+	return out;
+}
+
+bool fpga_project_settings::resolve_prjxray_family_db(
+    std::string_view db_root,
+    std::string_view part,
+    std::string &out_family_db,
+    std::string &out_part_yaml)
+{
+	out_family_db.clear();
+	out_part_yaml.clear();
+	if (db_root.empty() || part.empty()) {
+		return false;
+	}
+	std::string lower_part;
+	lower_part.reserve(part.size());
+	for (unsigned char c : part) {
+		lower_part.push_back(static_cast<char>(std::tolower(c)));
+	}
+	std::string_view family = "artix7";
+	if (lower_part.starts_with("xc7s")) {
+		family = "spartan7";
+	} else if (lower_part.starts_with("xc7z")) {
+		family = "zynq7";
+	} else if (lower_part.starts_with("xc7k")) {
+		family = "kintex7";
+	}
+
+	std::error_code ec;
+	fs::path base(db_root);
+	std::vector<fs::path> candidates;
+	// If db_root already points at the family directory (e.g. .../prjxray-db/artix7), check it first
+	candidates.push_back(base);
+	candidates.push_back(base / family);
+
+	for (const auto &fam_dir : candidates) {
+		fs::path part_yaml = fam_dir / lower_part / "part.yaml";
+		if (fs::is_regular_file(part_yaml, ec)) {
+			out_family_db = fam_dir.string();
+			out_part_yaml = part_yaml.string();
+			return true;
+		}
+		ec.clear();
+	}
+	return false;
+}
+
 std::vector<std::string> fpga_project_settings::expand_extra_sources(
     std::string_view project_root,
     std::span<const std::string> extra_sources)
@@ -2092,6 +2364,12 @@ bool fpga_project_settings::load_from_project(std::string_view project_root, fpg
 			break;
 		}
 	}
+	if (fpga.contains("post_fasm_script") && fpga["post_fasm_script"].is_string()) {
+		out_cfg.post_fasm_script = fpga["post_fasm_script"].get<std::string>();
+	}
+	if (fpga.contains("prjxray_db") && fpga["prjxray_db"].is_string()) {
+		out_cfg.prjxray_db = fpga["prjxray_db"].get<std::string>();
+	}
 	return true;
 }
 
@@ -2176,6 +2454,8 @@ bool fpga_project_settings::save_to_project(std::string_view project_root, const
 		fpga_obj.erase("synth_sources");
 		fpga_obj.erase("board_sources");
 	}
+	set_or_erase("post_fasm_script", cfg.post_fasm_script);
+	set_or_erase("prjxray_db", cfg.prjxray_db);
 
 	j["fpga"] = fpga_obj;
 
@@ -2237,6 +2517,12 @@ std::string fpga_project_settings::format_summary(const fpga_target_config &cfg,
 	}
 	if (!cfg.sby_path.empty()) {
 		md += std::format("- **SymbiYosys Path (`sby_path`)**: `{}`\n", cfg.sby_path);
+	}
+	if (!cfg.post_fasm_script.empty()) {
+		md += std::format("- **Post-FASM Hook (`post_fasm_script`)**: `{}`\n", cfg.post_fasm_script);
+	}
+	if (!cfg.prjxray_db.empty()) {
+		md += std::format("- **Project X-Ray DB Override (`prjxray_db`)**: `{}`\n", cfg.prjxray_db);
 	}
 	md += std::format("- **Toggle Activity Reporting (`toggle_info`)**: `{}`\n",
 	                  cfg.toggle_info.empty() ? "coverage" : cfg.toggle_info);

@@ -20,6 +20,9 @@ struct verilog_compile_args {
 	bool synth_only{false};
 	bool style{false};
 	bool emit_fasm{false};          // For XC7/Artix-7: emit .fasm from nextpnr-himbaechel / nextpnr-xilinx
+	bool emit_bitstream{false};     // Pack flashable bitstream into build/<module>.{bit,bin} (implies emit_fasm on XC7)
+	int seed{1};                    // Starting placement seed passed to nextpnr --seed (range 1..1000000)
+	int seeds{1};                   // Number of placement seeds to run in parallel for best-of-N selection (range 1..8)
 	std::optional<bool> no_flatten; // Overrides turbostar.json fpga.no_flatten when set
 	std::optional<bool> no_abc9;    // Overrides turbostar.json fpga.no_abc9 when set
 	std::string requested_output_file{"tmp://synthesis.log"};

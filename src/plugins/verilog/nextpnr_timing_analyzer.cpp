@@ -1172,6 +1172,9 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 	if (!ran_ooc) {
 		const std::string_view xc7_pre_read = fpga_project_settings::yosys_xilinx_pre_read_cmd(cfg.target);
 		const std::string xc7_slang_flags = fpga_project_settings::yosys_xilinx_slang_flags(cfg.target, yosys_bin);
+		const std::string xc7_real_setparam =
+		    use_slang ? fpga_project_settings::yosys_xilinx_real_param_setparam_cmd(cfg.target, rtl_sources)
+		              : std::string{};
 		const std::string yosys_read_cmd =
 		    use_slang
 		        ? std::format("{}read_slang --single-unit{}{}{} --top {}{}",
@@ -1181,7 +1184,7 @@ bool nextpnr_timing_analyzer::synthesize_and_route(const fpga_target_config &cfg
 		std::string yosys_cmd = std::format("{}{} -p {}",
 		                                    fs_utils::escape_shell_arg(yosys_bin),
 		                                    use_slang ? fpga_project_settings::yosys_slang_cli_flag(yosys_bin) : std::string_view{},
-		                                    fs_utils::escape_shell_arg(std::format("{}; {}", yosys_read_cmd, synth_pass)));
+		                                    fs_utils::escape_shell_arg(std::format("{}; {}{}", yosys_read_cmd, xc7_real_setparam, synth_pass)));
 
 		{
 			verilog_sim_build_cache::scoped_eda_permit permit(verilog_sim_build_cache::get_instance());

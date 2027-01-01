@@ -21,9 +21,10 @@ The `verilog` plugin (`src/plugins/verilog/`) and standalone CLI (`turbostar-ver
 ## 2. RTL Linting, Synthesis Triage, Simulation & Formal Verification (`verilog_compile`, `verilog_simulate`, `verilog_formal`)
 
 - **Hierarchy-Scoped Compilation & Synthesis Triage (`verilog_compile_tool`)**:
-  - Combines fast Verilator static linting (`lint_only=true`) with Yosys RTL synthesis and optional `nextpnr` place-and-route verification.
+  - Combines fast Verilator static linting (`lint_only=true`) with Yosys RTL synthesis and optional `nextpnr` place-and-route verification (including `seed` / best-of-N parallel `seeds` timing selection).
   - Automatically scopes source files to the requested `module`'s dependency hierarchy so unrelated modules or testbenches do not cause duplicate symbol errors.
   - Categorizes diagnostics into correctness/synthesis hazards (combinational loops, inferred latches, multi-driven nets) vs. style and unused-resource notes (`UNUSEDPARAM`, `UNUSEDSIGNAL`, `PINMISSING`) while saving full compiler output to `tmp://synthesis.log`.
+  - Supports unified bitstream generation (`emit_bitstream=true`) into `build/<module>.{bit,bin}` across XC7/Artix-7 (Project X-Ray `fasm2frames` + `xc7frames2bit`, optional fail-closed `fpga.post_fasm_script` hook, and `fpga.prjxray_db` override), iCE40 (`icepack`), and ECP5 (`ecppack`), and preserves `parameter real` overrides on Xilinx 7-Series hard primitives (`PLLE2_*`, `MMCME2_*`, `IDELAYE2`, `ODELAYE2`) via post-`read_slang` `setparam` injection.
 
 - **Tiered & Parallel Simulation (`verilog_simulate_tool`, `verilog_configure_testbench_tool`)**:
   - Associates one or more testbenches with each RTL module in `turbostar.json` (with `hierarchical=true` support for bottom-up submodule + top-level regression suites) and supports one-command workspace auto-registration via `scan=true` / `turbostar-verilog config --scan`, which discovers all workspace testbenches, binds them to their instantiated DUT modules, and enables `hierarchical=true` on composite parent modules.

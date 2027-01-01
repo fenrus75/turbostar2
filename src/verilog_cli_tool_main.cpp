@@ -667,9 +667,17 @@ int main(int argc, char **argv)
 	std::string cmp_module, cmp_output;
 	bool cmp_lint_only = false;
 	bool cmp_synth_only = false;
+	bool cmp_emit_fasm = false;
+	bool cmp_emit_bitstream = false;
+	int cmp_seed = 1;
+	int cmp_seeds = 1;
 	sub_compile->add_option("module,-m,--module", cmp_module, "Target RTL module name or source file (default: top_module)");
 	sub_compile->add_flag("-l,--lint-only", cmp_lint_only, "Run fast Verilator static lint only");
 	sub_compile->add_flag("-s,--synth-only", cmp_synth_only, "Run Verilator lint + Yosys synthesis without nextpnr");
+	sub_compile->add_flag("--emit-fasm,--fasm", cmp_emit_fasm, "Emit build/<module>.fasm from nextpnr (XC7/Artix-7)");
+	sub_compile->add_flag("--emit-bitstream,--bitstream", cmp_emit_bitstream, "Pack flashable build/<module>.{bit,bin} (XC7/iCE40/ECP5)");
+	sub_compile->add_option("--seed", cmp_seed, "Starting placement seed for nextpnr (default: 1)");
+	sub_compile->add_option("--seeds", cmp_seeds, "Number of placement seeds to run in parallel (default: 1, range 1..8)");
 	sub_compile->add_option("-o,--output", cmp_output, "Path to write full raw compilation log");
 
 	// Subcommand: area (verilog_area_info)
@@ -1291,6 +1299,10 @@ int main(int argc, char **argv)
 		if (!cmp_module.empty()) j["module"] = cmp_module;
 		if (cmp_lint_only) j["lint_only"] = true;
 		if (cmp_synth_only) j["synth_only"] = true;
+		if (cmp_emit_fasm) j["emit_fasm"] = true;
+		if (cmp_emit_bitstream) j["emit_bitstream"] = true;
+		if (cmp_seed != 1) j["seed"] = cmp_seed;
+		if (cmp_seeds != 1) j["seeds"] = cmp_seeds;
 		if (!cmp_output.empty()) j["output_file"] = cmp_output;
 		return run_validator_tool<tools::verilog_compile_validator>(j, cwd_str, framed_tables);
 	}

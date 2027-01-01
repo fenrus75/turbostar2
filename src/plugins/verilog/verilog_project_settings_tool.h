@@ -28,6 +28,8 @@ struct verilog_project_settings_args {
 	bool force{false};                  // When init=true, overwrite existing files
 	std::string project_name;           // Optional @@PROJECT_NAME@@ for init=true
 	std::optional<std::vector<std::string>> extra_sources; // Additional project-relative board/IP files or dirs for synthesis/PnR/area
+	std::optional<std::string> post_fasm_script;           // Optional project-relative script run on <mod>.fasm before bitstream packing ("" clears)
+	std::optional<std::string> prjxray_db;                 // Optional explicit Project X-Ray database directory override ("" clears)
 };
 
 class verilog_project_settings_tool : public agentlib::llm_tool_action

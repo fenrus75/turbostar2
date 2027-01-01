@@ -29,6 +29,8 @@ struct fpga_target_config {
 	bool no_abc9{false};                 // Replace abc9 with classic abc -lut {4,6} by splitting synth_<target> around map_luts
 	std::string liberty_file;            // Optional explicit standard-cell .lib path for ASIC targets (auto-resolved if empty)
 	std::vector<std::string> extra_sources; // Additional project-relative board/IP files or dirs for synthesis/PnR/area (excluded from unit sim/formal)
+	std::string post_fasm_script;           // Optional project-relative script executed on <mod>.fasm before bitstream packing (fail-closed)
+	std::string prjxray_db;                 // Optional explicit Project X-Ray database directory override (auto-detected if empty)
 	std::string active_config_file; // Source file path loaded from or written to
 };
 
@@ -184,6 +186,23 @@ public:
 	// integer/string parameter overrides are preserved through `synth_xilinx` into `nextpnr-himbaechel`.
 	[[nodiscard]] static std::string yosys_xilinx_slang_flags(std::string_view target,
 	                                                          std::string_view yosys_bin);
+
+	// Scan RTL source files for Xilinx 7-Series primitive instantiations (PLLE2_BASE, PLLE2_ADV,
+	// MMCME2_BASE, MMCME2_ADV, IDELAYE2, ODELAYE2) that override `parameter real` parameters
+	// (dropped by `read_slang` because `cells_xtra_slang.v` strips `parameter real` declarations).
+	// Returns a Yosys `setparam` command sequence to run right after `read_slang` so `nextpnr-himbaechel`
+	// receives exact float parameters (e.g. CLKOUT3_PHASE=90.0, CLKIN1_PERIOD=10.0, REFCLK_FREQUENCY=200.0).
+	[[nodiscard]] static std::string yosys_xilinx_real_param_setparam_cmd(
+	    std::string_view target,
+	    std::span<const std::string> source_files);
+
+	// Resolve Project X-Ray family database directory (e.g. <db_root>/artix7) and part.yaml path
+	// for a Xilinx 7-Series part name (e.g. "xc7a100tftg256-1"). Returns true if part.yaml exists.
+	[[nodiscard]] static bool resolve_prjxray_family_db(
+	    std::string_view db_root,
+	    std::string_view part,
+	    std::string &out_family_db,
+	    std::string &out_part_yaml);
 
 	// Expand project-relative `extra_sources` entries (files or directories) into deduplicated
 	// synthesizable `.sv`/`.v` file paths inside `project_root`.

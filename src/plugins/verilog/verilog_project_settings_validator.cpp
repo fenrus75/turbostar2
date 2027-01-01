@@ -108,6 +108,14 @@ nlohmann::json verilog_project_settings_validator::get_parameters_schema() const
 				{"type", "array"},
 				{"items", {{"type", "string"}}},
 				{"description", "Optional list of project-relative board top-level or vendored IP files/directories outside sv_path (e.g. ['boards/alchitry_au_plus', 'ip/uberddr3']) to include in Yosys synthesis, PnR, and area analysis without pulling them into unit testbenches or formal runs. Pass [] to clear."}
+			}},
+			{"post_fasm_script", {
+				{"type", "string"},
+				{"description", "Optional project-relative shell script executed on build/<module>.fasm before bitstream packing (receives FASM path as $1 and PART in env). Fails closed if the script exits non-zero (ideal for board-specific hardware checks like Bank VREF or PLL ratios). Pass \"\" to clear."}
+			}},
+			{"prjxray_db", {
+				{"type", "string"},
+				{"description", "Optional explicit path to Project X-Ray database directory (e.g. '/home/user/git/prjxray-db' or '.../artix7') for XC7 bitstream generation. Auto-detected when omitted. Pass \"\" to clear."}
 			}}
 		}},
 		{"required", nlohmann::json::array()}
@@ -307,6 +315,32 @@ bool verilog_project_settings_validator::validate_args_impl(const nlohmann::json
 		}
 		args_.extra_sources = std::move(validated_extra);
 	}
+	if (untrusted_args.contains("post_fasm_script") && untrusted_args["post_fasm_script"].is_string()) {
+		std::string untrusted_script = untrusted_args["post_fasm_script"].get<std::string>();
+		if (!untrusted_script.empty()) {
+			if (!fs_utils::is_safe_for_ui(untrusted_script)) {
+				out_error = "Invalid characters in 'post_fasm_script'";
+				return false;
+			}
+			std::string safe_script;
+			if (!ctx.fs_security.validate_access(untrusted_script, agentlib::access_type::read, safe_script, out_error)) {
+				return false;
+			}
+			if (!fs_utils::is_regular_file(safe_script)) {
+				out_error = "post_fasm_script is not a regular file: " + untrusted_script;
+				return false;
+			}
+		}
+		args_.post_fasm_script = std::move(untrusted_script);
+	}
+	if (untrusted_args.contains("prjxray_db") && untrusted_args["prjxray_db"].is_string()) {
+		std::string untrusted_db = untrusted_args["prjxray_db"].get<std::string>();
+		if (!untrusted_db.empty() && !fs_utils::is_safe_for_ui(untrusted_db)) {
+			out_error = "Invalid characters in 'prjxray_db'";
+			return false;
+		}
+		args_.prjxray_db = std::move(untrusted_db);
+	}
 
 	const bool is_set_action = args_.init || (args_.action == "set") ||
 	                           !args_.target.empty() || !args_.device.empty() || args_.package.has_value() ||
@@ -315,7 +349,8 @@ bool verilog_project_settings_validator::validate_args_impl(const nlohmann::json
 	                           args_.nextpnr_args.has_value() || args_.sby_path.has_value() ||
 	                           !args_.toggle_info.empty() || args_.port_depth_goal.has_value() ||
 	                           args_.no_flatten.has_value() || args_.no_abc9.has_value() ||
-	                           args_.extra_sources.has_value();
+	                           args_.extra_sources.has_value() || args_.post_fasm_script.has_value() ||
+	                           args_.prjxray_db.has_value();
 	if (is_set_action) {
 		std::string safe_cfg;
 		if (!ctx.fs_security.validate_access("turbostar.json", agentlib::access_type::write, safe_cfg, out_error)) {
