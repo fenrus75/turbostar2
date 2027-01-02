@@ -1740,9 +1740,10 @@ std::string verilog_compile_tool::execute_with_handle(agentlib::tool_context &ct
 					}
 				}
 				const int num_seeds = std::clamp(args_.seeds, 1, 8);
-				if (cfg.target == "ice40" || cfg.target == "ecp5") {
+				if (cfg.target == "ice40" || cfg.target == "ecp5" || use_himbaechel_xc7) {
 					const size_t host_workers = std::max<size_t>(1, fs_utils::get_max_parallel_jobs());
-					const size_t per_seed_threads = std::max<size_t>(1, host_workers / static_cast<size_t>(num_seeds));
+					const size_t per_seed_threads =
+					    std::clamp<size_t>(host_workers / static_cast<size_t>(num_seeds), 1, 16);
 					if (safe_extra_pnr.find("--threads") == std::string::npos) {
 						base_pnr_args += std::format(" --threads {}", per_seed_threads);
 					}
